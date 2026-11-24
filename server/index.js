@@ -11,6 +11,10 @@ import { z } from 'zod';
 import { apply, demoUsers, seed, emptyState } from '../shared/domain.js';
 import { authDatabaseError, installAuth } from './auth.js';
 const demo = process.env.DEMO_MODE === 'true';
+const demoAuthBypass = process.env.DEMO_AUTH_BYPASS === 'true';
+if (demoAuthBypass && (!demo || process.env.NODE_ENV === 'production')) throw new Error('DEMO_AUTH_BYPASS requires DEMO_MODE=true and is not available in production');
+const demoUser = demoUsers.find(user => user.id === (process.env.DEMO_USER_ID || 'author'));
+if (demoAuthBypass && !demoUser) throw new Error(`DEMO_USER_ID is invalid: ${process.env.DEMO_USER_ID}`);
 const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KEY;
 if (!demo && (!url || !key)) throw new Error('Configure Supabase or explicitly set DEMO_MODE=true in .env');
 const db = demo ? null : createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
@@ -19,7 +23,7 @@ app.set('trust proxy', 1);
 app.use(helmet({ referrerPolicy: { policy: 'no-referrer' } })); app.use(cors({ origin: demo ? (process.env.CLIENT_ORIGIN || 'http://127.0.0.1:5173').split(',').map(s => s.trim()) : process.env.AUTH_ORIGIN, credentials: true }));
 app.use('/api/auth', express.json({ limit: '32kb' })); app.use(express.json({ limit: '8mb' })); app.use('/api', rateLimit({ windowMs: 60000, limit: 180, standardHeaders: 'draft-8', legacyHeaders: false }));
 app.get('/api/health', (_, res) => res.json({ ok: true, mode: demo ? 'demo' : 'supabase' }));
-app.get('/api/config', (_, res) => res.json({ demo, authMode: demo ? 'demo' : 'passkey', hostingProvider: process.env.DEPLOYMENT_PROVIDER || 'other' }));
+app.get('/api/config', (_, res) => res.json({ demo, authMode: demoAuthBypass ? 'local-bypass' : demo ? 'demo' : 'passkey', localAuthBypass: demoAuthBypass, hostingProvider: process.env.DEPLOYMENT_PROVIDER || 'other' }));
 if (!demo) installAuth(app, db);
 function createSession(session) {
     const token = randomBytes(32).toString('hex');
@@ -29,6 +33,7 @@ function createSession(session) {
 app.post('/api/login', rateLimit({ windowMs: 60000, limit: 15 }), async (req, res, next) => {
     try {
         if (demo) {
+            if (demoAuthBypass) return res.status(410).json({ error: 'ローカル認証バイパス中のためログインは不要です。' });
             const user = demoUsers.find(u => u.id === req.body.userId);
             if (!user || req.body.password !== (process.env.DEMO_PASSWORD || 'knowledge-demo')) return res.status(401).json({ error: 'ログイン情報が違います。' });
             return res.json({ token: createSession({ user, project: 'demo' }) });
@@ -42,7 +47,7 @@ app.post('/api/register', rateLimit({ windowMs: 60000, limit: 10 }), async (req,
 app.use('/api', async (req, res, next) => {
     try {
         const token = (req.headers.authorization || '').replace(/^Bearer /, '');
-        const session = demo ? sessions.get(token) : req.authSession;
+        const session = demoAuthBypass ? { user: demoUser, project: 'demo', expires: Number.POSITIVE_INFINITY } : demo ? sessions.get(token) : req.authSession;
         if (!session || (demo ? session.expires < Date.now() : !session.user_id)) { if (demo) sessions.delete(token); return res.status(401).json({ error: 'ログインしてください。' }); }
         if (demo) { req.demoSession = session; req.actor = session.user; req.project = 'demo'; req.users = demoUsers; }
         else {
@@ -88,7 +93,7 @@ app.post('/api/profile/name', async (req, res, next) => {
     } catch (error) { next(error); }
 });
 const file = z.object({ name: z.string().max(180), type: z.string().max(120), size: z.number().max(2 * 1024 * 1024), data: z.string().max(2800000).regex(/^data:[^;]*;base64,[A-Za-z0-9+/=]*$/) });
-const schema = z.object({ command: z.enum(['create', 'submit', 'revise', 'decide', 'candidate']), revision: z.number().int().nonnegative(), payload: z.object({ id: z.string().max(80).optional(), version: z.number().int().optional(), text: z.string().max(50000).optional(), files: z.array(file).max(2).optional(), consent: z.boolean().optional(), problem: z.string().max(500).optional(), route: z.array(z.object({ type: z.enum(['review', 'final']), label: z.string().max(80), assignees: z.array(z.string().max(80)).max(2) })).max(8).optional(), decision: z.enum(['approve', 'return', 'reject']).optional(), reason: z.string().max(2000).optional(), importance: z.string().max(10).optional(), priority: z.string().max(5).optional(), category: z.string().max(10).optional() }) });
+const schema = z.object({ command: z.enum(['create', 'submit', 'revise', 'decide', 'candidate', 'correct']), revision: z.number().int().nonnegative(), payload: z.object({ id: z.string().max(80).optional(), version: z.number().int().optional(), text: z.string().max(50000).optional(), files: z.array(file).max(2).optional(), consent: z.boolean().optional(), problem: z.string().max(500).optional(), route: z.array(z.object({ type: z.enum(['review', 'final']), label: z.string().max(80), assignees: z.array(z.string().max(80)).max(2) })).max(8).optional(), decision: z.enum(['approve', 'return', 'reject']).optional(), reason: z.string().max(2000).optional(), scope: z.string().max(500).optional(), keywords: z.array(z.string().max(160)).max(80).optional(), importance: z.string().max(10).optional(), priority: z.string().max(5).optional(), category: z.string().max(10).optional() }) });
 const directiveImportSchema = z.object({
     command: z.literal('import_directives'),
     revision: z.number().int().nonnegative(),

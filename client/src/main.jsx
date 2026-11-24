@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { startRegistration, startAuthentication, browserSupportsWebAuthn } from '@simplewebauthn/browser';
-import { LayoutDashboard, Plus, Inbox, Layers, Database, ShieldCheck, Search, ArrowRight, ChevronRight, Check, FileText, MessageSquare, PenTool, Image, Upload, LogOut, Menu, X, History, ArrowUp, ArrowDown, RefreshCw, AlertCircle, BookOpen, Download, Lock, CheckCircle2 } from 'lucide-react';
+import { LayoutDashboard, Plus, Inbox, Layers, Database, ShieldCheck, Search, ArrowRight, ChevronRight, Check, FileText, MessageSquare, PenTool, Image, Upload, LogOut, Menu, X, History, ArrowUp, ArrowDown, RefreshCw, AlertCircle, BookOpen, Download, Lock, CheckCircle2, GitFork } from 'lucide-react';
 import DirectiveImport, { DirectiveFields, matchesCard } from './DirectiveImport.jsx';
+import KnowledgeGraph from './KnowledgeGraph.jsx';
 import './style.css';
 const API = import.meta.env.VITE_API_URL || '';
 const COMPANY_EMAIL_SUFFIX = '@abist.co.jp';
@@ -70,7 +71,8 @@ function PersonalSettings({ user, logout, busy, refresh, run, config }) {
         <section className="panel personal-account" aria-label="アカウント情報">
             <span className="avatar">{user.name[0]}</span>
             <div><strong>{user.name}</strong><p>{roles[user.role]}</p></div>
-            <button className="secondary" disabled={busy} onClick={logout}><LogOut size={16} />ログアウト</button>
+            {!config.localAuthBypass && <button className="secondary" disabled={busy} onClick={logout}><LogOut size={16} />ログアウト</button>}
+            {config.localAuthBypass && <span className="badge">ローカル認証バイパス</span>}
         </section>
         {!config.demo && <div className="profile-edit-grid">
             <ProfileNameSettings user={user} run={run} busy={busy} refresh={refresh} />
@@ -87,7 +89,7 @@ function App() {
     const [importedDirectiveIds, setImportedDirectiveIds] = useState(null);
     const [config, setConfig] = useState(null), [data, setData] = useState(null), [page, setPage] = useState(new URLSearchParams(location.search).has('state') ? 'profile' : 'dashboard'), [selected, setSelected] = useState(null), [error, setError] = useState(''), [notice, setNotice] = useState(''), [busy, setBusy] = useState(false), [menu, setMenu] = useState(false), [query, setQuery] = useState('');
     async function refresh() { const d = await request('/state'); setData(d); return d; }
-    useEffect(() => { sessionStorage.removeItem('app-token'); const expired = () => setData(null); window.addEventListener('session-expired', expired); request('/config').then(async c => { if (!c.demo) { if (API && new URL(API, location.origin).origin !== location.origin) throw new Error('パスキー認証には同一オリジンのフロントエンドとAPIが必要です。VITE_API_URLを空にしてください。'); sessionStorage.removeItem('demo-token'); const current = await session(); if (current.authenticated) await refresh(); } else if (sessionStorage.getItem('demo-token')) try { await refresh(); } catch { sessionStorage.removeItem('demo-token'); } setConfig(c); }).catch(e => setError(e.message)); return () => window.removeEventListener('session-expired', expired); }, []);
+    useEffect(() => { sessionStorage.removeItem('app-token'); const expired = () => setData(null); window.addEventListener('session-expired', expired); request('/config').then(async c => { if (c.localAuthBypass) await refresh(); else if (!c.demo) { if (API && new URL(API, location.origin).origin !== location.origin) throw new Error('パスキー認証には同一オリジンのフロントエンドとAPIが必要です。VITE_API_URLを空にしてください。'); sessionStorage.removeItem('demo-token'); const current = await session(); if (current.authenticated) await refresh(); } else if (sessionStorage.getItem('demo-token')) try { await refresh(); } catch { sessionStorage.removeItem('demo-token'); } setConfig(c); }).catch(e => setError(e.message)); return () => window.removeEventListener('session-expired', expired); }, []);
     async function run(fn) { setError(''); setBusy(true); try { return await fn(); } catch (e) { setError(e.message); return null; } finally { setBusy(false); } }
     async function command(command, payload) { return run(async () => { const r = await request('/commands', { method: 'POST', body: JSON.stringify({ command, payload, revision: data.revision }) }); await refresh(); if (command !== 'import_directives') { setNotice('保存しました'); setTimeout(() => setNotice(''), 2500); } return r; }); }
     function navigate(p, directiveIds = null) { setPage(p); setSelected(null); setMenu(false); setQuery(''); setError(''); setImportedDirectiveIds(directiveIds); }
@@ -95,13 +97,14 @@ function App() {
     if (!config) return <div className="loading"><Layers size={32} /><p>{error || 'ワークスペースを準備しています…'}</p><button onClick={() => location.reload()}>再試行</button></div>;
     if (!data) { const LoginForm = !config.demo && !enrollmentToken ? EmployeeLogin : Login; return <LoginForm config={config} error={error} busy={busy} run={run} login={body => run(async () => { if (config.demo) { const result = await request('/login', { method: 'POST', body: JSON.stringify(body) }); sessionStorage.setItem('demo-token', result.token); } else if (body.token) { await addPasskey(body.token, body.name); enrollmentToken = ''; } else await passkeyLogin(); await refresh(); })} />; }
     const { payload: s, user, users } = data; const card = s.cards.find(c => c.id === selected); const pending = s.cards.filter(c => c.status === 'review'); const mine = isApprover(user) ? pending.filter(c => c.route[c.step]?.assignees.includes(user.id) && !c.votes.includes(user.id)) : [];
-    const nav = [['dashboard', LayoutDashboard, 'ホーム'], ['new', Plus, '新規登録'], ['reviews', Inbox, '承認タスク', mine.length], ['cards', Layers, '知識カード'], ['core', Database, 'コアナレッジ'], ['raw', FileText, '原資料ライブラリ'], ['history', History, '操作履歴'], ['settings', ShieldCheck, '管理・セキュリティ']];
+    const nav = [['dashboard', LayoutDashboard, 'ホーム'], ['new', Plus, '新規登録'], ['reviews', Inbox, '承認タスク', mine.length], ['graph', GitFork, '知識ネットワーク'], ['cards', Layers, '知識カード'], ['core', Database, 'コアナレッジ'], ['raw', FileText, '原資料ライブラリ'], ['history', History, '操作履歴'], ['settings', ShieldCheck, '管理・セキュリティ']];
     const title = page === 'profile' ? '個人設定' : nav.find(n => n[0] === page)?.[2] || 'ホーム';
     return <div className="shell"><aside className={menu ? 'sidebar open' : 'sidebar'}><a className="brand" onClick={() => navigate('dashboard')}><span className="brand-icon"><Layers /></span><span>設計ナレッジ</span></a><div className="workspace-tag"><span className="org">設</span><div>設計事業部<small>共有ワークスペース</small></div><ChevronRight size={16} /></div><nav>{nav.map(([id, Icon, label, count]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => navigate(id)}><Icon size={19} /><span>{label}</span>{!!count && <b>{count}</b>}</button>)}</nav><div className="sidebar-bottom"><button className="profile" onClick={() => navigate('profile')}><span className="avatar">{user.name[0]}</span><span>{user.name}<small>{roles[user.role]} · 個人設定</small></span><ChevronRight size={16} /></button></div></aside>{menu && <div className="scrim" onClick={() => setMenu(false)} />}
         <main><header><div className="crumb"><button className="mobile-menu icon-button" onClick={() => setMenu(!menu)} aria-label="メニュー"><Menu /></button><span>設計事業部</span><ChevronRight size={14} /><strong>{title}</strong></div><div className="header-right"><span className="mode-dot" />{config.demo ? 'DEMO' : '接続済み'}<button className="icon-button" onClick={() => run(refresh)} aria-label="再読み込み"><RefreshCw size={16} /></button><button type="button" className="avatar small profile-avatar" aria-label="個人設定を開く" onClick={() => navigate('profile')}>{user.name[0]}</button></div></header><div className="content">{error && <div role="alert" className="alert"><AlertCircle size={18} />{error}<button onClick={() => setError('')} aria-label="閉じる"><X size={16} /></button></div>}{notice && <div role="status" className="toast"><Check size={16} />{notice}</div>}
             {card ? <Detail key={card.id} c={card} s={s} users={users} user={user} command={command} busy={busy} back={() => setSelected(null)} /> :
-                page === 'profile' ? <PersonalSettings user={user} logout={logout} busy={busy} refresh={refresh} run={run} config={config} /> : page === 'new' ? <Create users={users} user={user} s={s} command={command} busy={busy} showCards={ids => navigate('cards', ids)} open={id => { setSelected(id); setPage('cards'); }} /> :
+                page === 'profile' ? <PersonalSettings user={user} logout={logout} busy={busy} refresh={refresh} run={run} config={config} /> : page === 'new' ? <Create users={users} user={user} s={s} command={command} busy={busy} showCards={ids => navigate('cards', ids)} showGraph={ids => navigate('graph', ids)} open={id => { setSelected(id); setPage('cards'); }} /> :
                     page === 'dashboard' ? <Workbench s={s} user={user} users={users} mine={mine} pending={pending} open={setSelected} navigate={navigate} /> :
+                        page === 'graph' ? <KnowledgeGraph cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
                         ['cards', 'reviews', 'core'].includes(page) ? <>
                             <div className="page-heading"><div><h1>{title}</h1></div></div>
                             {page === 'cards' && importedDirectiveIds && <div className="hint import-filter"><span>今回の台帳に含まれるカードを表示中</span><button type="button" className="text-button" onClick={() => setImportedDirectiveIds(null)}>絞り込みを解除</button></div>}
@@ -188,7 +191,7 @@ function PasskeySettings({ run, busy }) {
 function Empty({ text }) { return <div className="empty"><BookOpen size={30} /><p>{text || '該当する項目はありません'}</p></div>; }
 function CardList({ cards, open, users }) { return cards.length ? <div className="card-list">{cards.map(c => <button className="card-row" key={c.id} onClick={() => open(c.id)}><span className="document-icon"><FileText size={21} /></span><div><div className="card-meta">{c.id} <span>· v{c.version}</span></div><h3>{c.title}</h3><small>{users.find(u => u.id === c.owner)?.name} · 案件内</small></div><Badge status={c.status} /><ChevronRight size={17} /></button>)}</div> : <Empty />; }
 function Attachments({ files = [] }) { return <div className="attachments">{files.map((f, i) => <button key={i} className="secondary" onClick={() => { const bytes = atob(f.data.split(',')[1]); const blob = new Blob([Uint8Array.from(bytes, c => c.charCodeAt(0))], { type: 'application/octet-stream' }); const u = URL.createObjectURL(blob); const a = document.createElement('a'); a.href = u; a.download = f.name; a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }}><Download size={15} />{f.name}</button>)}</div>; }
-function Create({ showCards, ...props }) {
+function Create({ showCards, showGraph, ...props }) {
     const [importOpen, setImportOpen] = useState(false);
     return <>
         <div hidden={importOpen}>
@@ -196,7 +199,7 @@ function Create({ showCards, ...props }) {
         </div>
         {importOpen && <>
             <div className="page-heading"><h1>新規登録</h1></div>
-            <DirectiveImport command={props.command} busy={props.busy} showCards={showCards} back={() => setImportOpen(false)} />
+            <DirectiveImport command={props.command} busy={props.busy} showCards={showCards} showGraph={showGraph} back={() => setImportOpen(false)} />
         </>}
     </>;
 }
@@ -244,6 +247,7 @@ function Detail({ c, s, users, user, command, busy, back }) {
             <section className="panel source-panel"><div className="section-title"><h2><MessageSquare size={18} /> 元の資料</h2><small>{r.id}</small></div><pre>{r.text || '添付資料を参照してください。'}</pre><Attachments files={r.files} /></section>
         </div>
         {c.route.length > 0 && <section className="panel"><div className="section-title"><h2>承認フロー</h2><small>最終承認 {c.votes.length} / 2</small></div><div className="approval-track">{c.route.map((r, i) => <div className={i < c.step || c.status === 'core' ? 'done' : i === c.step ? 'now' : ''} key={i}><span className="number">{i < c.step || c.status === 'core' ? <Check size={15} /> : i + 1}</span><b>{r.label}</b><small>{r.assignees.map(id => users.find(u => u.id === id)?.name || id).join(' ＋ ')}</small></div>)}</div></section>}
+        {c.pendingCorrection && <section className="panel correction-preview"><div className="section-title"><h2>台帳修正案</h2><span className="badge">最終承認後に原文へ反映</span></div><p className="muted">{c.pendingCorrection.reason}</p><div className="correction-compare"><div><small>現在の原文</small><p>{c.directive.text}</p></div><ArrowRight size={18} /><div><small>修正案</small><p>{c.pendingCorrection.directive.text}</p></div></div><div className="tags">{c.pendingCorrection.directive.topics.map(topic => <span key={topic}>{topic}</span>)}</div></section>}
         {can && <section className="panel decision">
             <h2>{step.type === 'final' ? '重要度の選定・最終入庫' : '内容確認'}</h2>
             {step.type === 'final' && <div className="select-grid">{[[importance, setImportance, ['重要', '標準', '参考'], '重要度'], [priority, setPriority, ['P1', 'P2', 'P3'], '優先度'], [category, setCategory, ['主知識', '副知識'], '区分']].map(([value, set, options, label]) => <label key={label}>{label}<select disabled={c.votes.length > 0} value={value} onChange={e => set(e.target.value)}>{options.map(v => <option key={v}>{v}</option>)}</select></label>)}</div>}
@@ -259,7 +263,7 @@ function Detail({ c, s, users, user, command, busy, back }) {
             <button className="primary" disabled={busy || !c.resolved || (!c.directive && c.problem === 'hold') || c.status === 'returned'} onClick={() => command('submit', { id: c.id, version: c.version, problem: c.directive ? undefined : c.problem, route })}>申請 <ArrowRight size={17} /></button>
             {c.status === 'returned' && <p className="muted">追加資料を保存して再申請</p>}
         </section>}
-        {c.owner === user.id && ['returned', 'core', 'draft'].includes(c.status) && <section className="panel"><h2>追加資料・改訂</h2><p className="muted">保存後、新しい版で再承認</p><textarea aria-label="追加資料" rows={3} value={supplement} onChange={e => setSupplement(e.target.value)} placeholder="追加の根拠・確認結果を記載してください。" /><button className="secondary" disabled={busy || !supplement.trim()} onClick={async () => { const r = await command('revise', { id: c.id, version: c.version, text: supplement }); if (r) setSupplement(''); }}>新しい版として保存</button></section>}
+        {c.owner === user.id && !c.directive && ['returned', 'core', 'draft'].includes(c.status) && <section className="panel"><h2>追加資料・改訂</h2><p className="muted">保存後、新しい版で再承認</p><textarea aria-label="追加資料" rows={3} value={supplement} onChange={e => setSupplement(e.target.value)} placeholder="追加の根拠・確認結果を記載してください。" /><button className="secondary" disabled={busy || !supplement.trim()} onClick={async () => { const r = await command('revise', { id: c.id, version: c.version, text: supplement }); if (r) setSupplement(''); }}>新しい版として保存</button></section>}
         <section className="panel"><h2>このカードの履歴</h2>{s.events.filter(e => e.target === c.id).map(e => <div className="event" key={e.id}><span className="event-dot" /><div><b>{e.action}</b><p>{e.actor} {e.detail && ' / ' + e.detail}</p></div><time>{new Date(e.time).toLocaleString('ja-JP')}</time></div>)}{c.versions.map(v => <details key={v.version}><summary>保存された過去の版 v{v.version}</summary><Fields c={v} /></details>)}</section>
     </>;
 }

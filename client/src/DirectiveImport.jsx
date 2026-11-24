@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, Upload } from 'lucide-react';
 import { MAX_LEDGER_BYTES, directiveKinds, parseLedger } from '../../shared/directives.js';
 
-export default function DirectiveImport({ command, busy, showCards, back }) {
+export default function DirectiveImport({ command, busy, showCards, showGraph, back }) {
     const [json, setJson] = useState(''), [filename, setFilename] = useState('');
     const [pasteOpen, setPasteOpen] = useState(false);
     const [consent, setConsent] = useState(false), [reading, setReading] = useState(false);
@@ -50,7 +50,8 @@ export default function DirectiveImport({ command, busy, showCards, back }) {
         </div>
         <div className="form-bottom">
             <button type="button" className="secondary" onClick={() => setResult(null)}>続けて取り込む</button>
-            <button type="button" className="primary" onClick={() => showCards(new Set(result.directiveIds))}>今回の知識カードを確認 <ArrowRight size={17} /></button>
+            <button type="button" className="secondary" onClick={() => showCards(new Set(result.directiveIds))}>今回の知識カードを確認</button>
+            <button type="button" className="primary" onClick={() => showGraph(new Set(result.directiveIds))}>知識ネットワークを確認 <ArrowRight size={17} /></button>
         </div>
     </section>;
     return <form className="panel create-panel directive-import" onSubmit={submit}>

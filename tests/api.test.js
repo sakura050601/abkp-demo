@@ -51,3 +51,16 @@ test('HTTP: auth, permissions, CAS, full approval and logout',async t=>{
  assert.equal(state.payload.cards.find(card=>card.id===imported.id).status,'review');assert.equal(state.payload.cores.length,1);
  await req('/logout',tokens.author,{});assert.equal((await req('/state',tokens.author)).status,401);
 });
+
+test('HTTP: local demo auth bypass enters without token only in demo mode',async t=>{
+ const dir=await mkdtemp(join(tmpdir(),'knowledge-bypass-test-'));
+ const child=spawn(process.execPath,['server/index.js'],{env:{...process.env,PORT:'3120',DEMO_MODE:'true',DEMO_AUTH_BYPASS:'true',DEMO_USER_ID:'reviewer',DATA_DIR:dir},stdio:['ignore','pipe','pipe']});
+ t.after(async()=>{child.kill();await new Promise(r=>child.once('exit',r));await rm(dir,{recursive:true,force:true});});
+ await new Promise((resolve,reject)=>{const timer=setTimeout(()=>reject(new Error('server timeout')),10000);child.stdout.on('data',d=>{if(d.toString().includes('API ready')){clearTimeout(timer);resolve();}});child.once('exit',()=>reject(new Error('startup failed')));});
+ const config=await (await fetch('http://127.0.0.1:3120/api/config')).json();
+ assert.equal(config.localAuthBypass,true);
+ assert.equal(config.authMode,'local-bypass');
+ const state=await fetch('http://127.0.0.1:3120/api/state');
+ assert.equal(state.status,200);
+ assert.equal((await state.json()).user.id,'reviewer');
+});

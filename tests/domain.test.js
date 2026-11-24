@@ -44,3 +44,30 @@ test('a final approval cannot complete using a vote from a member who changed to
     assert.throws(() => apply(s, u[2], users, 'decide', { id: c.id, version: 1, decision: 'approve', ...terms }), /担当者/);
     assert.equal(s.cores.length, 0);
 });
+
+test('approved directive corrections update the source and preserve node versions', () => {
+    const s = seed();
+    const directive = { id: 'ledger-1', kind: 'rule', text: '作業前に工具を確認する。', scope: '組付け', source: '作業標準 1.2', topics: ['工具'], match: ['tool'] };
+    apply(s, u[0], u, 'import_directives', { ledger: JSON.stringify({ directives: [directive] }), filename: 'ledger.json', consent: true });
+    const c = s.cards.find(card => card.directive?.id === directive.id);
+    const raw = s.raw.find(item => item.id === c.rawId);
+    apply(s, u[0], u, 'correct', { id: c.id, version: 1, text: '作業前に工具と締付けトルクを確認する。', scope: '組付け工程', keywords: ['工具', '締付け'], reason: '現場で確認済み' });
+    assert.equal(c.version, 2);
+    assert.equal(c.pendingCorrection.directive.text, '作業前に工具と締付けトルクを確認する。');
+    assert.equal(c.directive.text, directive.text);
+    assert.equal(JSON.parse(raw.text).text, directive.text);
+    assert.equal(c.versions[0].directive.text, directive.text);
+
+    apply(s, u[0], u, 'submit', { id: c.id, version: 2, route: route() });
+    for (const actor of [u[0], u[0], u[1], u[2]]) decide(s, c, actor);
+
+    assert.equal(c.status, 'core');
+    assert.equal(c.directive.text, '作業前に工具と締付けトルクを確認する。');
+    assert.equal(c.pendingCorrection, undefined);
+    assert.equal(raw.revision, 2);
+    assert.equal(JSON.parse(raw.text).text, c.directive.text);
+    assert.equal(JSON.parse(raw.versions[0].text).text, directive.text);
+    assert.equal(c.versions[0].version, 1);
+    assert.equal(s.cores[0].snapshot.version, 2);
+    assert.equal(s.cores[0].snapshot.directive.text, c.directive.text);
+});

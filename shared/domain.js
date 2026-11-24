@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { parseLedger } from './directives.js';
 export const demoUsers = [{ id: 'author', name: '藤井 美咲', role: 'designer' }, { id: 'reviewer', name: '田中 健一', role: 'designer' }, { id: 'senior', name: '佐藤 直樹', role: 'senior' }, { id: 'manager', name: '山本 葵', role: 'supervisor' }, { id: 'it', name: '伊藤 遥', role: 'it' }];
 export const sampleText = '[01] 藤井：接続部の変更で周辺部品との干渉が心配です。\n[02] 田中：関連図面を洗い出して、組付けと工具の操作空間を確認しましょう。\n[03] 佐藤：単一部品の変更でも組付けに影響します。工具の種類と必要寸法は未確認です。';
-export const emptyState = () => ({ raw: [], cards: [], cores: [], events: [] });
+export const emptyState = () => ({ raw: [], cards: [], cores: [], events: [], directiveImports: [] });
 export const canApprove = role => ['designer', 'senior', 'supervisor'].includes(role);
 const fail = (msg, status = 400) => { throw Object.assign(new Error(msg), { status }); };
 const event = (s, actor, action, id, detail = '') => s.events.unshift({ id: randomUUID(), actor: actor.name, action, target: id, detail, time: new Date().toISOString() });
@@ -35,7 +35,7 @@ export function apply(s, actor, users, command, p) {
         if (conflicts.length) fail(`既存の指示と内容が異なります（上書きしません）: ${conflicts.slice(0, 8).join(', ')}${conflicts.length > 8 ? ` ほか ${conflicts.length - 8} 件` : ''}`, 409);
         if (!fresh.length) return { imported: 0, skipped };
         const importedAt = new Date().toISOString();
-        const batch = { id: randomUUID(), filename: p.filename || '', importedAt, ...metadata };
+        const batch = { id: randomUUID(), filename: p.filename || '', importedAt, directiveIds: fresh.map(directive => directive.id), ...metadata };
         (s.directiveImports ??= []).unshift(batch);
         const rows = fresh.map(directive => {
             const raw = { id: 'RAW-' + randomUUID(), owner: actor.id, text: JSON.stringify(directive, null, 2), files: [], revision: 1, scope: 'project', createdAt: importedAt, source: { provider: 'directive-ledger', batchId: batch.id } };
@@ -63,6 +63,26 @@ export function apply(s, actor, users, command, p) {
     }
     const c = s.cards.find(c => c.id === p.id); if (!c) fail('カードが見つかりません。', 404);
     if (p.version !== c.version) fail('版が更新されました。再読み込みしてください。', 409);
+    if (command === 'correct') {
+        if (!c.directive || c.owner !== actor.id || !['returned', 'core', 'draft'].includes(c.status)) fail('この台帳知識の修正案は作成できません。', 403);
+        const text = typeof p.text === 'string' ? p.text.trim() : '';
+        const scope = typeof p.scope === 'string' ? p.scope.trim() : '';
+        const reason = typeof p.reason === 'string' ? p.reason.trim() : '';
+        const keywords = Array.isArray(p.keywords) ? [...new Set(p.keywords.map(keyword => typeof keyword === 'string' ? keyword.trim() : '').filter(Boolean))] : c.directive.topics;
+        if (!text || text.length > 12000 || !scope || scope.length > 500 || !reason || reason.length > 2000) fail('修正内容・適用範囲・理由を確認してください。');
+        if (keywords.length > 80 || keywords.some(keyword => keyword.length > 160)) fail('キーワードは80件まで、各160文字以内にしてください。');
+        const directive = { ...c.directive, text, scope, ...(keywords.length ? { topics: keywords } : { topics: [] }) };
+        if (isDeepStrictEqual(directive, c.directive)) fail('現在の内容と同じため、修正案を作成できません。');
+        c.versions.push(structuredClone({ ...c, versions: [] }));
+        c.version++;
+        c.status = 'draft';
+        c.step = 0;
+        c.votes = [];
+        c.route = [];
+        c.pendingCorrection = { directive, reason, createdAt: new Date().toISOString(), actorId: actor.id };
+        event(s, actor, '台帳修正案を作成', c.id, `v${c.version} / ${reason}`);
+        return c.id;
+    }
     if (command === 'candidate') {
         if (c.owner !== actor.id || c.status !== 'draft' || c.directive) fail('このカードの候補は変更できません。', 403);
         if (!['変更の影響範囲', '図面の更新管理', 'hold'].includes(p.problem)) fail('候補が無効です。');
@@ -78,6 +98,7 @@ export function apply(s, actor, users, command, p) {
     }
     if (command === 'revise') {
         if (c.owner !== actor.id || !['returned', 'core', 'draft'].includes(c.status)) fail('このカードは改訂できません。', 403);
+        if (c.directive) fail('台帳知識は知識ネットワークから修正案を作成してください。', 400);
         if (!p.text?.trim()) fail('追加資料を入力してください。');
         c.versions.push(structuredClone({ ...c, versions: [] })); c.version++; c.status = 'draft'; c.step = 0; c.votes = [];
         const r = s.raw.find(r => r.id === c.rawId); r.versions ??= []; r.versions.push({ revision: r.revision, text: r.text }); r.revision++; r.text += '\n\n[追加資料 ' + r.revision + ']\n' + p.text;
@@ -99,7 +120,29 @@ export function apply(s, actor, users, command, p) {
         const terms = { importance: p.importance, priority: p.priority, category: p.category };
         if (c.votes.length && Object.keys(terms).some(k => terms[k] !== c[k])) fail('先の承認者と同じ選定基準への合意が必要です。');
         Object.assign(c, terms); c.votes.push(actor.id); event(s, actor, '最終承認', c.id, `v${c.version} / ${c.votes.length}/2`);
-        if (c.votes.length === 2) { c.status = 'core'; s.cores.unshift({ id: 'CORE-' + randomUUID().slice(0, 8), cardId: c.id, approvedVersion: c.version, snapshot: structuredClone(c), approvers: [...c.votes], approvedAt: new Date().toISOString() }); event(s, actor, 'コアDB登録', c.id); }
+        if (c.votes.length === 2) {
+            if (c.pendingCorrection) {
+                const r = s.raw.find(raw => raw.id === c.rawId);
+                if (!r) fail('取込元の台帳原文が見つかりません。', 409);
+                r.versions ??= [];
+                r.versions.push({ revision: r.revision, text: r.text, recordedAt: new Date().toISOString() });
+                r.revision++;
+                r.text = JSON.stringify(c.pendingCorrection.directive, null, 2);
+                c.directive = structuredClone(c.pendingCorrection.directive);
+                const title = Array.from(c.directive.text.replace(/\s+/g, ' '));
+                c.title = title.slice(0, 90).join('') + (title.length > 90 ? '…' : '');
+                c.problem = c.directive.scope;
+                c.conditions = c.directive.scope;
+                c.action = c.directive.text;
+                c.evidence = c.directive.source;
+                c.rawRevision = r.revision;
+                c.pendingCorrection = undefined;
+                event(s, actor, '承認済み修正を台帳原文へ反映', c.id, `v${c.version}`);
+            }
+            c.status = 'core';
+            s.cores.unshift({ id: 'CORE-' + randomUUID().slice(0, 8), cardId: c.id, approvedVersion: c.version, snapshot: structuredClone(c), approvers: [...c.votes], approvedAt: new Date().toISOString() });
+            event(s, actor, 'コアDB登録', c.id);
+        }
     } else { c.step++; c.votes = []; event(s, actor, step.label + ' 承認', c.id); }
     return c.id;
 }
