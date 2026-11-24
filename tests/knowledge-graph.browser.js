@@ -131,9 +131,11 @@ test(
       .getByLabel("修正後の指示", { exact: true })
       .fill("テスト用の修正内容。承認後にのみ反映する。");
     await page
-      .getByRole("button", { name: "修正案を保存", exact: true })
+      .getByRole("button", { name: "保存して承認経路を設定", exact: true })
       .click();
     await expect(page.locator(".correction-preview")).toBeVisible();
+  await expect(page.getByRole("region",{name:"承認経路の設定"})).toBeFocused();
+  await expect(page.getByRole("heading",{name:"承認経路を設定して申請"})).toBeInViewport();
     await page
       .getByRole("navigation")
       .getByRole("button", { name: "知識ネットワーク", exact: true })

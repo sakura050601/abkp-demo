@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { startRegistration, startAuthentication, browserSupportsWebAuthn } from '@simplewebauthn/browser';
 import { LayoutDashboard, Plus, Inbox, Layers, Database, ShieldCheck, Search, ArrowRight, ChevronRight, Check, FileText, MessageSquare, PenTool, Image, Upload, LogOut, Menu, X, History, ArrowUp, ArrowDown, RefreshCw, AlertCircle, BookOpen, Download, Lock, CheckCircle2, GitFork } from 'lucide-react';
@@ -87,12 +87,13 @@ function PersonalSettings({ user, logout, busy, refresh, run, config }) {
 }
 function App() {
     const [importedDirectiveIds, setImportedDirectiveIds] = useState(null);
+    const [approvalTarget, setApprovalTarget] = useState(null);
     const [config, setConfig] = useState(null), [data, setData] = useState(null), [page, setPage] = useState(new URLSearchParams(location.search).has('state') ? 'profile' : 'dashboard'), [selected, setSelected] = useState(null), [error, setError] = useState(''), [notice, setNotice] = useState(''), [busy, setBusy] = useState(false), [menu, setMenu] = useState(false), [query, setQuery] = useState('');
     async function refresh() { const d = await request('/state'); setData(d); return d; }
     useEffect(() => { sessionStorage.removeItem('app-token'); const expired = () => setData(null); window.addEventListener('session-expired', expired); request('/config').then(async c => { if (c.localAuthBypass) await refresh(); else if (!c.demo) { if (API && new URL(API, location.origin).origin !== location.origin) throw new Error('パスキー認証には同一オリジンのフロントエンドとAPIが必要です。VITE_API_URLを空にしてください。'); sessionStorage.removeItem('demo-token'); const current = await session(); if (current.authenticated) await refresh(); } else if (sessionStorage.getItem('demo-token')) try { await refresh(); } catch { sessionStorage.removeItem('demo-token'); } setConfig(c); }).catch(e => setError(e.message)); return () => window.removeEventListener('session-expired', expired); }, []);
     async function run(fn) { setError(''); setBusy(true); try { return await fn(); } catch (e) { setError(e.message); return null; } finally { setBusy(false); } }
     async function command(command, payload) { return run(async () => { const r = await request('/commands', { method: 'POST', body: JSON.stringify({ command, payload, revision: data.revision }) }); await refresh(); if (command !== 'import_directives') { setNotice('保存しました'); setTimeout(() => setNotice(''), 2500); } return r; }); }
-    function navigate(p, directiveIds = null) { setPage(p); setSelected(null); setMenu(false); setQuery(''); setError(''); setImportedDirectiveIds(directiveIds); }
+    function navigate(p, directiveIds = null) { setApprovalTarget(null); setPage(p); setSelected(null); setMenu(false); setQuery(''); setError(''); setImportedDirectiveIds(directiveIds); }
     async function logout() { await run(async () => { await request(config.demo ? '/logout' : '/auth/logout', { method: 'POST', body: '{}' }); sessionStorage.removeItem('demo-token'); clearSession(); setData(null); }); }
     if (!config) return <div className="loading"><Layers size={32} /><p>{error || 'ワークスペースを準備しています…'}</p><button onClick={() => location.reload()}>再試行</button></div>;
     if (!data) { const LoginForm = !config.demo && !enrollmentToken ? EmployeeLogin : Login; return <LoginForm config={config} error={error} busy={busy} run={run} login={body => run(async () => { if (config.demo) { const result = await request('/login', { method: 'POST', body: JSON.stringify(body) }); sessionStorage.setItem('demo-token', result.token); } else if (body.token) { await addPasskey(body.token, body.name); enrollmentToken = ''; } else await passkeyLogin(); await refresh(); })} />; }
@@ -101,10 +102,10 @@ function App() {
     const title = page === 'profile' ? '個人設定' : nav.find(n => n[0] === page)?.[2] || 'ホーム';
     return <div className="shell"><aside className={menu ? 'sidebar open' : 'sidebar'}><a className="brand" onClick={() => navigate('dashboard')}><span className="brand-icon"><Layers /></span><span>設計ナレッジ</span></a><div className="workspace-tag"><span className="org">設</span><div>設計事業部<small>共有ワークスペース</small></div><ChevronRight size={16} /></div><nav>{nav.map(([id, Icon, label, count]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => navigate(id)}><Icon size={19} /><span>{label}</span>{!!count && <b>{count}</b>}</button>)}</nav><div className="sidebar-bottom"><button className="profile" onClick={() => navigate('profile')}><span className="avatar">{user.name[0]}</span><span>{user.name}<small>{roles[user.role]} · 個人設定</small></span><ChevronRight size={16} /></button></div></aside>{menu && <div className="scrim" onClick={() => setMenu(false)} />}
         <main><header><div className="crumb"><button className="mobile-menu icon-button" onClick={() => setMenu(!menu)} aria-label="メニュー"><Menu /></button><span>設計事業部</span><ChevronRight size={14} /><strong>{title}</strong></div><div className="header-right"><span className="mode-dot" />{config.demo ? 'DEMO' : '接続済み'}<button className="icon-button" onClick={() => run(refresh)} aria-label="再読み込み"><RefreshCw size={16} /></button><button type="button" className="avatar small profile-avatar" aria-label="個人設定を開く" onClick={() => navigate('profile')}>{user.name[0]}</button></div></header><div className="content">{error && <div role="alert" className="alert"><AlertCircle size={18} />{error}<button onClick={() => setError('')} aria-label="閉じる"><X size={16} /></button></div>}{notice && <div role="status" className="toast"><Check size={16} />{notice}</div>}
-            {card ? <Detail key={card.id} c={card} s={s} users={users} user={user} command={command} busy={busy} back={() => setSelected(null)} /> :
+            {card ? <Detail focusApproval={approvalTarget === card.id} key={card.id} c={card} s={s} users={users} user={user} command={command} busy={busy} back={() => { setSelected(null); setApprovalTarget(null); }} /> :
                 page === 'profile' ? <PersonalSettings user={user} logout={logout} busy={busy} refresh={refresh} run={run} config={config} /> : page === 'new' ? <Create users={users} user={user} s={s} command={command} busy={busy} showCards={ids => navigate('cards', ids)} showGraph={ids => navigate('graph', ids)} open={id => { setSelected(id); setPage('cards'); }} /> :
                     page === 'dashboard' ? <Workbench s={s} user={user} users={users} mine={mine} pending={pending} open={setSelected} navigate={navigate} /> :
-                        page === 'graph' ? <KnowledgeGraph imports={s.directiveImports || []} raw={s.raw} cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
+                        page === 'graph' ? <KnowledgeGraph commandError={error} onCorrectionSaved={id => { setApprovalTarget(id); setSelected(id); }} imports={s.directiveImports || []} raw={s.raw} cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
                         ['cards', 'reviews', 'core'].includes(page) ? <>
                             <div className="page-heading"><div><h1>{title}</h1></div></div>
                             {page === 'cards' && importedDirectiveIds && <div className="hint import-filter"><span>今回の台帳に含まれるカードを表示中</span><button type="button" className="text-button" onClick={() => setImportedDirectiveIds(null)}>絞り込みを解除</button></div>}
@@ -226,7 +227,9 @@ function Fields({ c, batch }) {
     if (c.directive) return <><DirectiveFields directive={c.directive} batch={batch} />{c.limits && <dl className="fields"><dt>追加資料・確認結果</dt><dd>{c.limits}</dd></dl>}</>;
     return <dl className="fields">{[['使える条件', c.conditions], ['判断・対処', c.action], ['判断理由', c.rationale], ['根拠', c.evidence], ['適用限界・未確認', c.limits]].map(([k, v]) => <React.Fragment key={k}><dt>{k}</dt><dd>{v}</dd></React.Fragment>)}</dl>;
 }
-function Detail({ c, s, users, user, command, busy, back }) {
+function Detail({ c, s, users, user, command, busy, back, focusApproval = false }) {
+    const approvalSection = useRef(null);
+    useEffect(() => { if (focusApproval && c.status === "draft") { approvalSection.current?.scrollIntoView({ block: "start" }); approvalSection.current?.focus({ preventScroll: true }); } }, [focusApproval, c.id, c.status]);
     const [reason, setReason] = useState(''), [supplement, setSupplement] = useState('');
     const [importance, setImportance] = useState(c.importance), [priority, setPriority] = useState(c.priority), [category, setCategory] = useState(c.category);
     const reviewer = users.find(member => member.id === c.owner && isApprover(member))?.id || users.find(isApprover)?.id || '';
@@ -255,8 +258,8 @@ function Detail({ c, s, users, user, command, busy, back }) {
             <div className="decision-actions"><button className="danger" disabled={busy || !reason.trim()} onClick={() => command('decide', { id: c.id, version: c.version, decision: 'reject', reason })}>却下</button><button className="secondary" disabled={busy || !reason.trim()} onClick={() => command('decide', { id: c.id, version: c.version, decision: 'return', reason })}>差戻し</button><button className="primary" disabled={busy} onClick={() => command('decide', { id: c.id, version: c.version, decision: 'approve', importance, priority, category })}><Check size={17} />承認</button></div>
         </section>}
         {c.status === 'review' && !can && <div className="hint">{c.votes.includes(user.id) ? '承認済み · 他の担当者の確認待ち' : '担当者の確認待ち'}</div>}
-        {c.owner === user.id && ['draft', 'returned'].includes(c.status) && <section className="panel">
-            <h2>承認経路を設定して申請</h2>
+        {c.owner === user.id && ['draft', 'returned'].includes(c.status) && <section ref={approvalSection} tabIndex={-1} className="panel approval-setup" aria-label="承認経路の設定">
+            <h2>承認経路を設定して申請</h2>{focusApproval && <p className="hint">修正案を保存しました。次に担当者を選択し、「申請」を押してください。まだ承認依頼は送信されていません。</p>}
             {!c.directive && c.status === 'draft' && c.resolved && <label>課題の候補<select value={c.problem} disabled={busy} onChange={e => command('candidate', { id: c.id, version: c.version, problem: e.target.value })}><option>変更の影響範囲</option><option>図面の更新管理</option><option value="hold">どちらでもない・保留</option></select></label>}
             {!c.resolved && <div className="hint">抽出未接続：サンプルでお試しください。</div>}
             <RouteEditor route={route} setRoute={setRoute} users={users.filter(u => isApprover(u))} />

@@ -51,6 +51,8 @@ export default function KnowledgeGraph({
   command,
   busy,
   open,
+  commandError,
+  onCorrectionSaved,
 }) {
   const [query, setQuery] = useState(""),
     [batch, setBatch] = useState(""),
@@ -781,7 +783,8 @@ export default function KnowledgeGraph({
                   command={command}
                   busy={busy}
                   cancel={() => setEditing(false)}
-                  complete={() => open(card.id)}
+                  complete={() => (onCorrectionSaved || open)(card.id)}
+                  commandError={commandError}
                   comparisonReason={
                     compared.length === 2
                       ? `関連知識 ${compared.map((c) => c.directive.id).join(" / ")} の食い違いを確認：\n`
@@ -901,6 +904,7 @@ function CorrectionForm({
   cancel,
   complete,
   comparisonReason = "",
+  commandError,
 }) {
   const directive = card.pendingCorrection?.directive || card.directive;
   const [text, setText] = useState(directive.text);
@@ -909,8 +913,10 @@ function CorrectionForm({
   const [reason, setReason] = useState(
     card.pendingCorrection?.reason || comparisonReason,
   );
+  const [saveError,setSaveError]=useState("");
   async function submit(event) {
     event.preventDefault();
+    setSaveError("");
     const result = await command("correct", {
       id: card.id,
       version: card.version,
@@ -923,12 +929,13 @@ function CorrectionForm({
       reason,
     });
     if (result) complete();
+    else setSaveError("保存できませんでした。入力内容と下記のエラーを確認してください。");
   }
   return (
     <form className="correction-form" onSubmit={submit}>
       <h3>修正案を作成</h3>
       <p className="muted">
-        保存後は草案になります。最終承認が完了すると台帳原文へ反映されます。
+        保存後、承認経路の設定へ進みます。最終承認が完了すると台帳原文へ反映されます。修正理由だけでなく、本文・適用範囲・キーワードのいずれかを変更してください。
       </p>
       <label>
         修正後の指示
@@ -967,6 +974,7 @@ function CorrectionForm({
           required
         />
       </label>
+      {(saveError || commandError) && <div role="alert" className="correction-error">{commandError || saveError}</div>}
       <div className="inspector-actions">
         <button type="button" className="text-button" onClick={cancel}>
           キャンセル
@@ -976,7 +984,7 @@ function CorrectionForm({
           disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}
         >
           <Check size={16} />
-          修正案を保存
+          保存して承認経路を設定
         </button>
       </div>
     </form>

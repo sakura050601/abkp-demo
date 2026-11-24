@@ -3150,3 +3150,6 @@ header {
 .conflict-compare {width:100%;display:block;margin-top:8px;border:1px solid #d8b991;background:#fffdf8;color:#825322;border-radius:6px;padding:9px;text-align:left;font-size:13px;cursor:pointer;}
 @media(max-width:900px){.network-canvas .knowledge-graph{height:540px;}.network-canvas{min-height:540px;}.network-ledger{flex-shrink:1;}}
 @media(max-width:600px){.network-space-tools{top:108px;gap:8px;}.network-space-tools>span{display:none;}.network-canvas-footer{font-size:11px;}.network-canvas .knowledge-graph{height:570px;}.network-canvas{min-height:570px;}}
+.correction-error {margin:14px 0;padding:12px;background:#fff1ed;border:1px solid #edb4a8;border-radius:7px;color:#a13e2b;font-size:14px;line-height:1.7;}
+.approval-setup {scroll-margin-top:24px;}
+.approval-setup:focus {outline:2px solid #6daca8;outline-offset:3px;}

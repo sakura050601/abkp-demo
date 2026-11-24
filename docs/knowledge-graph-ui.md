@@ -27,3 +27,9 @@ Before production deployment, verify graph overview, neighborhood navigation, tw
 - Records with later 決着 statements retain a separate resolution notice and excerpt. This flag means a conclusion was mentioned, not that every issue in the record is resolved.
 - Referenced directive IDs link to the existing side-by-side comparison, correction draft, and approval flow. Orange graph rings mean issue/resolution wording exists, not a confirmed unresolved contradiction.
 - New math tests verify actual depth, camera rotation, group movement preserving relative positions, single-node mode, and real-ledger resolution notices. Browser launch remains blocked by the execution environment; interactive visual acceptance is pending.
+
+## Correction save handoff
+
+Saving a correction now explicitly opens and focuses the approval-route section. The button reads 保存して承認経路を設定. Failed saves show their server error beside the form instead of only at the page top. A reason-only edit is still rejected by the existing domain rule; the directive text, scope, or keywords must actually change. Successful saves remain drafts until the owner selects approvers and presses 申請.
+
+Validation: production build and 42 existing tests passed; the added reason-only rejection / changed-content draft regression also passed separately. Browser acceptance remains pending due to the environment restriction noted above.
