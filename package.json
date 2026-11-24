@@ -18,7 +18,8 @@
         "auth:init": "node --env-file-if-exists=.env server/auth-admin.js --init",
         "auth:recover": "node --env-file-if-exists=.env server/auth-admin.js --recover",
         "test:browser": "npm run build && node --test tests/auth.browser.js",
-        "test": "node --test tests/*.test.js"
+        "test": "node --test tests/*.test.js",
+        "test:graph:browser": "npm run build && node --test tests/knowledge-graph.browser.js"
     },
     "dependencies": {
         "@simplewebauthn/browser": "^14.0.0",

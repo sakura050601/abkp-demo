@@ -1,287 +1,757 @@
-import React, { useMemo, useRef, useState } from 'react';
-import { ArrowRight, Check, GitFork, Search, ZoomIn, ZoomOut } from 'lucide-react';
-
-const WIDTH = 960;
-const HEIGHT = 580;
-const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
-const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
-const keywordLabel = value => String(value).replace(/\s+/g, ' ').trim();
-const stableNumber = value => [...String(value)].reduce((total, char) => ((total * 31) + char.charCodeAt(0)) >>> 0, 0);
-
-export function buildKnowledgeGraph(cards) {
-    const knowledge = cards.filter(card => card.directive);
-    const keywordMap = new Map();
-    const edges = [];
-    knowledge.forEach(card => {
-        const keywords = [...new Set([...(card.directive.topics || []), ...(card.directive.match || [])].map(keywordLabel).filter(Boolean))];
-        keywords.forEach(label => {
-            if (!keywordMap.has(label)) keywordMap.set(label, { id: `keyword:${label}`, type: 'keyword', label, cardIds: [] });
-            keywordMap.get(label).cardIds.push(card.id);
-            edges.push({ source: `keyword:${label}`, target: card.id });
-        });
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Check,
+  GitFork,
+  Search,
+  ZoomIn,
+  ZoomOut,
+  Maximize2,
+  X,
+  Focus,
+  History,
+} from "lucide-react";
+import {
+  buildKnowledgeGraph,
+  projectGraph,
+  layoutGraph,
+  terms,
+} from "./knowledgeGraphModel.js";
+export { buildKnowledgeGraph } from "./knowledgeGraphModel.js";
+const W = 960,
+  H = 580,
+  clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const short = (s, n = 48) =>
+  [...String(s || "")].slice(0, n).join("") +
+  ([...String(s || "")].length > n ? "…" : "");
+const status = (c) =>
+  c.pendingCorrection
+    ? "修正案あり"
+    : {
+        core: "承認済み",
+        review: "承認中",
+        returned: "差戻し",
+        rejected: "却下",
+      }[c.status] || "草案";
+export default function KnowledgeGraph({
+  cards,
+  imports = [],
+  raw = [],
+  directiveIds,
+  clearFilter,
+  user,
+  command,
+  busy,
+  open,
+}) {
+  const [query, setQuery] = useState(""),
+    [batch, setBatch] = useState(""),
+    [selected, setSelected] = useState(null),
+    [focus, setFocus] = useState(null),
+    [hover, setHover] = useState(null),
+    [editing, setEditing] = useState(false),
+    [compare, setCompare] = useState([]),
+    [showCompare, setShowCompare] = useState(false),
+    [listPage, setListPage] = useState(0);
+  const [view, setView] = useState({ x: 0, y: 0, scale: 1 }),
+    [overrides, setOverrides] = useState({});
+  const svg = useRef(null),
+    drag = useRef(null),
+    moved = useRef(false),
+    inspector = useRef(null),
+    comparisonPanel = useRef(null);
+  const batchByRaw = useMemo(
+    () => new Map(raw.map((r) => [r.id, r.source?.batchId])),
+    [raw],
+  );
+  const visibleCards = useMemo(
+    () =>
+      cards.filter(
+        (c) =>
+          c.directive &&
+          (!directiveIds || directiveIds.has(c.directive.id)) &&
+          (!batch || batchByRaw.get(c.rawId) === batch) &&
+          [c.directive.id, c.directive.text, c.directive.scope, ...terms(c)]
+            .join(" ")
+            .toLowerCase()
+            .includes(query.trim().toLowerCase()),
+      ),
+    [cards, directiveIds, batch, batchByRaw, query],
+  );
+  const graph = useMemo(
+    () => buildKnowledgeGraph(visibleCards),
+    [visibleCards],
+  );
+  const projection = useMemo(() => projectGraph(graph, focus), [graph, focus]);
+  const basePositions = useMemo(() => layoutGraph(projection), [projection]);
+  const positions = new Map(
+    [...basePositions].map(([id, p]) => [id, { ...p, ...overrides[id] }]),
+  );
+  const node = graph.nodes.find((n) => n.id === selected),
+    card = visibleCards.find((c) => c.id === selected);
+  const related = useMemo(
+    () =>
+      node?.type === "keyword"
+        ? visibleCards.filter((c) => node.cardIds.includes(c.id))
+        : card
+          ? visibleCards.filter(
+              (c) =>
+                c.id !== card.id &&
+                terms(c).some((t) => terms(card).includes(t)),
+            )
+          : visibleCards,
+    [node, card, visibleCards],
+  );
+  const highlight = hover || selected,
+    neighbors = new Set(
+      projection.edges
+        .filter((e) => e.source === highlight || e.target === highlight)
+        .flatMap((e) => [e.source, e.target]),
+    );
+  const compared = cards.filter((c) => compare.includes(c.id));
+  const canEdit = (c) =>
+    c?.owner === user.id && ["draft", "returned", "core"].includes(c.status);
+  useEffect(() => {
+    setSelected(null);
+    setFocus(null);
+    setEditing(false);
+    setOverrides({});
+    setView({ x: 0, y: 0, scale: 1 });
+    setListPage(0);
+    setCompare([]);
+    setShowCompare(false);
+  }, [query, batch, directiveIds]);
+  useEffect(() => {
+    if (editing)
+      inspector.current
+        ?.querySelector(".correction-form")
+        ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }, [editing, selected]);
+  useEffect(() => {
+    if (showCompare)
+      comparisonPanel.current?.scrollIntoView({
+        block: "nearest",
+        behavior: "smooth",
+      });
+  }, [showCompare]);
+  function choose(id) {
+    setSelected(id);
+    setEditing(false);
+    setListPage(0);
+  }
+  function expand(id) {
+    setFocus(id);
+    choose(id);
+    setOverrides({});
+    setView({ x: 0, y: 0, scale: 1 });
+  }
+  function overview() {
+    setFocus(null);
+    setOverrides({});
+    setView({ x: 0, y: 0, scale: 1 });
+  }
+  function point(e) {
+    const p = svg.current.createSVGPoint();
+    p.x = e.clientX;
+    p.y = e.clientY;
+    return p.matrixTransform(svg.current.getScreenCTM().inverse());
+  }
+  function zoom(delta, anchor = { x: W / 2, y: H / 2 }) {
+    setView((v) => {
+      const scale = clamp(v.scale * delta, 0.5, 4);
+      return {
+        scale,
+        x: anchor.x - ((anchor.x - v.x) * scale) / v.scale,
+        y: anchor.y - ((anchor.y - v.y) * scale) / v.scale,
+      };
     });
-    const keywords = [...keywordMap.values()].sort((a, b) => b.cardIds.length - a.cardIds.length || a.label.localeCompare(b.label, 'ja'));
-    const nodeCards = knowledge.map((card, index) => ({
-        id: card.id,
-        type: 'knowledge',
-        label: card.directive.id,
-        title: card.title,
-        status: card.status,
-        version: card.version,
-        frequency: edges.filter(edge => edge.target === card.id).length,
-        angle: (index * GOLDEN_ANGLE) % (Math.PI * 2)
-    }));
-    const keywordNodes = keywords.map((node, index) => ({
-        ...node,
-        frequency: node.cardIds.length,
-        angle: (index * GOLDEN_ANGLE + 1.2) % (Math.PI * 2)
-    }));
-    return {
-        cards: nodeCards,
-        keywords: keywordNodes,
-        edges,
-        nodes: [...nodeCards, ...keywordNodes]
+  }
+  useEffect(() => {
+    const el = svg.current;
+    if (!el) return;
+    const wheel = (e) => {
+      e.preventDefault();
+      zoom(e.deltaY < 0 ? 1.12 : 1 / 1.12, point(e));
     };
-}
-
-function connectedNeighborhood(graph, selectedId) {
-    const direct = new Set();
-    const selectedEdges = graph.edges.filter(edge => edge.source === selectedId || edge.target === selectedId);
-    selectedEdges.forEach(edge => {
-        direct.add(edge.source);
-        direct.add(edge.target);
-    });
-    const nearKnowledge = new Set();
-    direct.forEach(id => {
-        const node = graph.nodes.find(item => item.id === id);
-        if (node?.type === 'knowledge') nearKnowledge.add(id);
-        if (node?.type === 'keyword') node.cardIds.forEach(cardId => nearKnowledge.add(cardId));
-    });
-    selectedEdges.forEach(edge => {
-        if (edge.source === selectedId || edge.target === selectedId) return;
-        nearKnowledge.add(edge.source);
-        nearKnowledge.add(edge.target);
-    });
-    const near = new Set(direct);
-    nearKnowledge.forEach(id => near.add(id));
-    near.delete(selectedId);
-    return near;
-}
-
-function graphPositions(graph, selectedId, overrides) {
-    const near = selectedId ? connectedNeighborhood(graph, selectedId) : new Set();
-    const selected = graph.nodes.find(node => node.id === selectedId);
-    const positions = new Map();
-    const farNodes = graph.nodes.filter(node => node.id !== selectedId && !near.has(node.id));
-    const nearNodes = graph.nodes.filter(node => near.has(node.id));
-    const maximumFrequency = Math.max(1, ...graph.nodes.map(node => node.frequency));
-
-    function place(node, x, y, distance = 'base') {
-        const override = overrides[node.id];
-        const baseRadius = node.type === 'keyword' ? 8 : 10;
-        positions.set(node.id, {
-            x: override?.x ?? x,
-            y: override?.y ?? y,
-            radius: (baseRadius + Math.sqrt(node.frequency) * (node.type === 'keyword' ? 3.3 : 2.5) + (node.id === selectedId ? 5 : 0)),
-            distance
-        });
+    el.addEventListener("wheel", wheel, { passive: false });
+    return () => el.removeEventListener("wheel", wheel);
+  }, [visibleCards.length]);
+  function down(e, id) {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    const p = point(e);
+    drag.current = { id, p, view, pos: id ? positions.get(id) : null };
+    moved.current = false;
+    svg.current.setPointerCapture(e.pointerId);
+  }
+  function move(e) {
+    if (!drag.current) return;
+    const p = point(e),
+      d = drag.current,
+      dx = p.x - d.p.x,
+      dy = p.y - d.p.y;
+    if (Math.hypot(dx, dy) > 3) moved.current = true;
+    if (d.id)
+      setOverrides((o) => ({
+        ...o,
+        [d.id]: {
+          x: d.pos.x + dx / d.view.scale,
+          y: d.pos.y + dy / d.view.scale,
+        },
+      }));
+    else setView({ ...d.view, x: d.view.x + dx, y: d.view.y + dy });
+  }
+  function up(e) {
+    const d = drag.current;
+    if (d && !moved.current) {
+      if (d.id) choose(d.id);
+      else {
+        setSelected(null);
+        setEditing(false);
+      }
     }
-
-    if (selected) place(selected, WIDTH / 2, HEIGHT / 2, 'selected');
-    nearNodes.forEach((node, index) => {
-        const angle = nearNodes.length === 1 ? -Math.PI / 2 : index / nearNodes.length * Math.PI * 2 - Math.PI / 2;
-        const radius = 125 + (node.type === 'knowledge' ? 28 : 0);
-        place(node, WIDTH / 2 + Math.cos(angle) * radius, HEIGHT / 2 + Math.sin(angle) * radius * .72, 'near');
-    });
-    farNodes.forEach((node, index) => {
-        const weight = Math.max(.12, node.frequency / maximumFrequency);
-        const ring = selected ? 365 : 120 + (1 - weight) * 300;
-        const angle = selected
-            ? index / Math.max(farNodes.length, 1) * Math.PI * 2 - Math.PI / 2
-            : node.angle + (stableNumber(node.id) % 13) / 100;
-        const jitter = (stableNumber(node.id) % 48) - 24;
-        place(node, WIDTH / 2 + Math.cos(angle) * (ring + jitter), HEIGHT / 2 + Math.sin(angle) * (ring * .58 + jitter * .4), selected ? 'far' : 'base');
-    });
-    return { positions, near, maximumFrequency };
-}
-
-function short(value, length = 16) {
-    const text = String(value || '');
-    return text.length > length ? `${text.slice(0, length)}…` : text;
-}
-
-export default function KnowledgeGraph({ cards, directiveIds, clearFilter, user, command, busy, open }) {
-    const [query, setQuery] = useState('');
-    const [selected, setSelected] = useState(null);
-    const [editing, setEditing] = useState(false);
-    const [view, setView] = useState({ x: 0, y: 0, scale: 1 });
-    const [overrides, setOverrides] = useState({});
-    const svg = useRef(null);
-    const pan = useRef(null);
-    const nodeDrag = useRef(null);
-    const movedNode = useRef(false);
-    const visibleCards = useMemo(() => cards.filter(card => {
-        if (!card.directive || (directiveIds && !directiveIds.has(card.directive.id))) return false;
-        const haystack = [card.title, card.directive.id, card.directive.text, card.directive.scope, ...card.directive.topics, ...(card.directive.match || [])].join(' ').toLowerCase();
-        return haystack.includes(query.trim().toLowerCase());
-    }), [cards, directiveIds, query]);
-    const graph = useMemo(() => buildKnowledgeGraph(visibleCards), [visibleCards]);
-    const selectedNode = graph.nodes.find(node => node.id === selected);
-    const selectedCard = selectedNode?.type === 'knowledge' ? visibleCards.find(card => card.id === selectedNode.id) : null;
-    const selectedKeyword = selectedNode?.type === 'keyword' ? selectedNode : null;
-    const relatedCards = selectedKeyword
-        ? visibleCards.filter(card => selectedKeyword.cardIds.includes(card.id))
-        : selectedCard
-            ? visibleCards.filter(card => card.id !== selectedCard.id && [...new Set([...(card.directive?.topics || []), ...(card.directive?.match || [])])].some(keyword =>
-                [...new Set([...(selectedCard.directive.topics || []), ...(selectedCard.directive.match || [])])].includes(keyword)))
-            : [];
-    const { positions, near } = graphPositions(graph, selected, overrides);
-    function choose(nodeId) { if (movedNode.current) return; setSelected(nodeId); setOverrides({}); setEditing(false); }
-    function zoom(delta) { setView(current => ({ ...current, scale: clamp(current.scale + delta, .55, 2.4) })); }
-    function wheel(event) {
-        event.preventDefault();
-        zoom(event.deltaY < 0 ? .1 : -.1);
-    }
-    function pointerDown(event) {
-        if (event.button !== 0 || nodeDrag.current) return;
-        pan.current = { x: event.clientX, y: event.clientY, startX: view.x, startY: view.y };
-        event.currentTarget.setPointerCapture(event.pointerId);
-    }
-    function pointerMove(event) {
-        if (nodeDrag.current && svg.current) {
-            const bounds = svg.current.getBoundingClientRect();
-            const svgX = (event.clientX - bounds.left) / bounds.width * WIDTH;
-            const svgY = (event.clientY - bounds.top) / bounds.height * HEIGHT;
-            const worldX = (svgX - view.x) / view.scale;
-            const worldY = (svgY - view.y) / view.scale;
-            const distance = Math.hypot(event.clientX - nodeDrag.current.clientX, event.clientY - nodeDrag.current.clientY);
-            if (distance > 3) movedNode.current = true;
-            setOverrides(current => ({
-                ...current,
-                [nodeDrag.current.id]: {
-                    x: worldX - nodeDrag.current.offsetX,
-                    y: worldY - nodeDrag.current.offsetY
-                }
-            }));
-            return;
-        }
-        if (!pan.current) return;
-        setView(current => ({
-            ...current,
-            x: pan.current.startX + event.clientX - pan.current.x,
-            y: pan.current.startY + event.clientY - pan.current.y
-        }));
-    }
-    function pointerUp() {
-        pan.current = null;
-        nodeDrag.current = null;
-        setTimeout(() => { movedNode.current = false; }, 0);
-    }
-    function startNodeDrag(event, node) {
-        if (event.button !== 0 || !svg.current) return;
-        event.stopPropagation();
-        const position = positions.get(node.id);
-        const bounds = svg.current.getBoundingClientRect();
-        const svgX = (event.clientX - bounds.left) / bounds.width * WIDTH;
-        const svgY = (event.clientY - bounds.top) / bounds.height * HEIGHT;
-        nodeDrag.current = {
-            id: node.id,
-            clientX: event.clientX,
-            clientY: event.clientY,
-            offsetX: (svgX - view.x) / view.scale - position.x,
-            offsetY: (svgY - view.y) / view.scale - position.y
-        };
-        event.currentTarget.setPointerCapture(event.pointerId);
-    }
-    return <>
-        <div className="page-heading graph-heading"><div><h1>知識ネットワーク</h1><p>接続の多い重要ノードを大きく表示。選択したノードと近い知識を中央へ集め、ノードは個別にドラッグできます。</p></div><button className="secondary" onClick={() => { setQuery(''); setSelected(null); setOverrides({}); setView({ x: 0, y: 0, scale: 1 }); }}>表示をリセット</button></div>
-        <div className="graph-toolbar">
-            <label className="search"><Search size={18} /><input aria-label="知識ネットワークを検索" placeholder="指示 ID・内容・キーワードで検索" value={query} onChange={event => { setQuery(event.target.value); setSelected(null); setOverrides({}); }} /></label>
-            <div className="graph-stats"><span><b>{visibleCards.length}</b> 知識</span><span><b>{graph.keywords.length}</b> キーワード</span><span><b>{graph.edges.length}</b> 関連</span></div>
+    drag.current = null;
+    if (svg.current.hasPointerCapture(e.pointerId))
+      svg.current.releasePointerCapture(e.pointerId);
+  }
+  function toggle(id) {
+    setCompare((v) =>
+      v.includes(id)
+        ? v.filter((x) => x !== id)
+        : v.length < 2
+          ? [...v, id]
+          : v,
+    );
+  }
+  function correction(c) {
+    choose(c.id);
+    setEditing(true);
+    setShowCompare(false);
+  }
+  function item(c) {
+    return (
+      <div className="network-result" key={c.id}>
+        <button onClick={() => choose(c.id)}>
+          <small>
+            {c.directive.id} · {status(c)}
+          </small>
+          <strong>{short(c.directive.text, 64)}</strong>
+        </button>
+        <label title="食い違いを比較する">
+          <input
+            type="checkbox"
+            aria-label={`${c.directive.id} を比較に追加`}
+            checked={compare.includes(c.id)}
+            disabled={!compare.includes(c.id) && compare.length >= 2}
+            onChange={() => toggle(c.id)}
+          />
+          比較
+        </label>
+      </div>
+    );
+  }
+  return (
+    <>
+      <div className="page-heading graph-heading">
+        <div>
+          <span className="eyebrow">LEDGER EXPLORER</span>
+          <h1>知識ネットワーク</h1>
+          <p>
+            キーワードから知識をたどる。食い違いを比較し、承認を経て台帳を更新します。
+          </p>
         </div>
-        {directiveIds && <div className="hint import-filter"><span>今回の台帳に含まれる知識を表示中</span><button type="button" className="text-button" onClick={clearFilter}>すべての知識ネットワークを表示</button></div>}
-        <div className="graph-layout">
-            <section className="panel graph-canvas-wrap" aria-label="知識ネットワーク図">
-                {!visibleCards.length ? <div className="empty"><GitFork size={32} /><p>{query ? '該当する知識がありません' : '台帳から取り込まれた知識がありません'}</p></div> : <svg ref={svg} className="knowledge-graph" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} onWheel={wheel} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp}>
-                    <defs><pattern id="graph-grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#dce6e8" /></pattern></defs>
-                    <rect width={WIDTH} height={HEIGHT} fill="url(#graph-grid)" />
-                    <g transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}>
-                        {graph.edges.map((edge, index) => {
-                            const from = positions.get(edge.source), to = positions.get(edge.target);
-                            const active = edge.source === selected || edge.target === selected;
-                            const focused = selected && (near.has(edge.source) || near.has(edge.target));
-                            return <line key={`${edge.source}-${edge.target}-${index}`} className={`graph-edge${active ? ' active' : ''}${selected && !focused ? ' distant' : ''}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} />;
-                        })}
-                        {graph.nodes.map(node => {
-                            const pos = positions.get(node.id);
-                            const active = node.id === selected;
-                            return <g
-                                key={node.id}
-                                className={`graph-node ${node.type} ${active ? 'selected' : ''} ${selected && near.has(node.id) ? 'near' : selected && node.id !== selected ? 'distant' : ''} ${node.status || ''}`}
-                                transform={`translate(${pos.x} ${pos.y})`}
-                                role="button"
-                                tabIndex={0}
-                                aria-label={`${node.type === 'keyword' ? 'キーワード' : '知識'} ${node.label}`}
-                                onPointerDown={event => startNodeDrag(event, node)}
-                                onClick={event => { event.stopPropagation(); choose(node.id); }}
-                                onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(node.id); } }}
-                            >
-                                <circle r={pos.radius} />
-                                <text x={0} y={pos.radius + 14} textAnchor="middle">{short(node.label, node.type === 'keyword' ? 20 : 18)}</text>
-                                {node.frequency > 1 && <title>{`${node.label}: ${node.frequency} 件の関連`}</title>}
-                                {node.type === 'knowledge' && <title>{node.title}</title>}
-                            </g>;
-                        })}
+      </div>
+      <div className="graph-toolbar">
+        <label className="search">
+          <Search size={18} />
+          <input
+            aria-label="知識ネットワークを検索"
+            placeholder="キーワード・指示 ID・本文を検索"
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </label>
+        <label className="network-ledger">
+          台帳
+          <select
+            aria-label="表示する台帳"
+            value={batch}
+            onChange={(e) => setBatch(e.target.value)}
+          >
+            <option value="">すべての台帳</option>
+            {imports.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.filename || "名称未設定"} · {b.importedAt?.slice(0, 10)}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      {directiveIds && (
+        <div className="hint import-filter">
+          今回取り込んだ知識を表示中{" "}
+          <button className="text-button" onClick={clearFilter}>
+            すべての台帳へ
+          </button>
+        </div>
+      )}
+      <div className="network-summary">
+        <span>
+          {visibleCards.length} 知識 / {graph.keywords.length} キーワード
+        </span>
+        <span>
+          関連は共通キーワードを示します。矛盾の自動判定ではありません。
+        </span>
+      </div>
+      <div className="graph-layout network-workspace">
+        <section
+          className="panel graph-canvas-wrap network-canvas"
+          aria-label="知識ネットワーク図"
+        >
+          <div className="network-breadcrumb">
+            <button className={!focus ? "active" : ""} onClick={overview}>
+              キーワード全体
+            </button>
+            {focus && (
+              <span>
+                {" "}
+                / {short(
+                  graph.nodes.find((n) => n.id === focus)?.label,
+                  22,
+                )}{" "}
+                の周辺
+              </span>
+            )}
+          </div>
+          {!visibleCards.length ? (
+            <div className="empty">
+              <GitFork />
+              <p>該当する知識がありません</p>
+              <button
+                className="secondary"
+                onClick={() => {
+                  setQuery("");
+                  setBatch("");
+                  clearFilter?.();
+                }}
+              >
+                絞り込みを解除
+              </button>
+            </div>
+          ) : (
+            <svg
+              ref={svg}
+              className="knowledge-graph"
+              viewBox={`0 0 ${W} ${H}`}
+              onPointerDown={(e) => down(e, null)}
+              onPointerMove={move}
+              onPointerUp={up}
+              onPointerCancel={() => {
+                drag.current = null;
+              }}
+              aria-label="キーワード関連図。右側の一覧からも知識を選択できます。"
+            >
+              <g
+                transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
+              >
+                {projection.edges.map((e) => {
+                  const a = positions.get(e.source),
+                    b = positions.get(e.target);
+                  return (
+                    <line
+                      key={JSON.stringify([e.source, e.target])}
+                      className={`graph-edge ${e.source === highlight || e.target === highlight ? "active" : highlight ? "distant" : ""}`}
+                      x1={a.x}
+                      y1={a.y}
+                      x2={b.x}
+                      y2={b.y}
+                    >
+                      <title>
+                        {focus
+                          ? "キーワードに関連する知識"
+                          : `${e.weight} 件の知識で共起`}
+                      </title>
+                    </line>
+                  );
+                })}
+                {projection.nodes.map((n) => {
+                  const p = positions.get(n.id),
+                    active = n.id === highlight,
+                    near = neighbors.has(n.id);
+                  return (
+                    <g
+                      key={n.id}
+                      transform={`translate(${p.x} ${p.y})`}
+                      className={`graph-node ${n.type} ${selected === n.id ? "selected" : ""} ${highlight && !active && !near ? "distant" : ""}`}
+                      role="button"
+                      tabIndex={0}
+                      aria-label={`${n.label}、関連 ${n.frequency} 件`}
+                      onPointerDown={(e) => down(e, n.id)}
+                      onPointerEnter={() => setHover(n.id)}
+                      onPointerLeave={() => setHover(null)}
+                      onFocus={() => setHover(n.id)}
+                      onBlur={() => setHover(null)}
+                      onKeyDown={(e) => {
+                        if (["Enter", " "].includes(e.key)) {
+                          e.preventDefault();
+                          choose(n.id);
+                        }
+                      }}
+                      onDoubleClick={() => expand(n.id)}
+                    >
+                      <circle
+                        className="graph-hit-area"
+                        r={Math.max(16, p.radius + 5)}
+                      />
+                      <circle r={p.radius} />
+                      {(active ||
+                        (!highlight && p.labelVisible) ||
+                        (near && view.scale > 1.7)) && (
+                        <text y={p.radius + 18} textAnchor="middle">
+                          {short(n.label, 14)}
+                        </text>
+                      )}
+                      <title>{n.title || n.label}</title>
                     </g>
-                </svg>}
-                <div className="graph-controls"><button className="icon-button" aria-label="縮小" onClick={() => zoom(-.15)}><ZoomOut size={17} /></button><span>{Math.round(view.scale * 100)}%</span><button className="icon-button" aria-label="拡大" onClick={() => zoom(.15)}><ZoomIn size={17} /></button></div>
-                <div className="graph-legend"><span><i className="keyword" />キーワード</span><span><i className="knowledge" />知識</span><span><i className="selected" />選択中</span></div>
-            </section>
-            <aside className="panel graph-inspector">
-                {!selectedNode ? <div className="graph-placeholder"><GitFork size={28} /><h2>ノードを選択</h2><p>キーワードまたは知識を選ぶと、関連する台帳の知識と版の状態が表示されます。</p></div> : selectedKeyword ? <>
-                    <span className="eyebrow">キーワード</span><h2>{selectedKeyword.label}</h2><p className="muted">関連する知識 {relatedCards.length} 件</p>
-                    <div className="related-list">{relatedCards.map(card => <button key={card.id} onClick={() => choose(card.id)}><span>{card.directive.id}</span><b>{short(card.title, 42)}</b><small>v{card.version} · {card.status === 'core' ? '承認済み' : card.status === 'review' ? '承認中' : '草案'}</small></button>)}</div>
-                </> : <>
-                    <div className="inspector-badge"><span className={`badge ${selectedCard.status}`}>{({ core: '承認済み', review: '承認中', returned: '差戻し', rejected: '却下' })[selectedCard.status] || '草案'}</span><small>v{selectedCard.version}</small></div>
-                    <span className="eyebrow">台帳指示</span><h2>{selectedCard.directive.id}</h2><p className="graph-card-text">{selectedCard.directive.text}</p>
-                    <div className="tags">{selectedCard.directive.topics.map(topic => <span key={topic}>{topic}</span>)}</div>
-                    <dl className="graph-meta"><dt>適用範囲</dt><dd>{selectedCard.directive.scope}</dd><dt>出典</dt><dd>{selectedCard.directive.source}</dd><dt>保存版</dt><dd>{selectedCard.versions.length + 1} 件</dd></dl>
-                    {editing ? <CorrectionForm card={selectedCard} command={command} busy={busy} cancel={() => setEditing(false)} complete={() => open(selectedCard.id)} /> : <div className="inspector-actions">
-                        <button className="primary" onClick={() => open(selectedCard.id)}>承認・詳細を見る <ArrowRight size={15} /></button>
-                        {selectedCard.owner === user.id && ['draft', 'returned', 'core'].includes(selectedCard.status) && <button className="secondary" onClick={() => setEditing(true)}>台帳内容を修正</button>}
-                    </div>}
-                    {relatedCards.length > 0 && <><h3>関連する知識</h3><div className="related-list compact">{relatedCards.map(card => <button key={card.id} onClick={() => choose(card.id)}><span>{card.directive.id}</span><b>{short(card.title, 34)}</b></button>)}</div></>}
-                </>}
-            </aside>
+                  );
+                })}
+              </g>
+            </svg>
+          )}
+          <div className="graph-controls">
+            <button
+              className="icon-button"
+              aria-label="縮小"
+              onClick={() => zoom(1 / 1.25)}
+            >
+              <ZoomOut size={18} />
+            </button>
+            <span>{Math.round(view.scale * 100)}%</span>
+            <button
+              className="icon-button"
+              aria-label="拡大"
+              onClick={() => zoom(1.25)}
+            >
+              <ZoomIn size={18} />
+            </button>
+            <button
+              className="icon-button"
+              aria-label="表示位置をリセット"
+              onClick={() => {
+                setView({ x: 0, y: 0, scale: 1 });
+                setOverrides({});
+              }}
+            >
+              <Maximize2 size={18} />
+            </button>
+          </div>
+          <div className="network-canvas-footer">
+            <span>
+              {focus ? "キーワードと知識" : "キーワード同士の関連"} ·{" "}
+              {projection.nodes.length} / {projection.total} ノード
+              {projection.totalEdges > projection.edges.length
+                ? " · 主な関連を表示"
+                : ""}
+            </span>
+            <span>ドラッグで移動 · ホイールで拡大</span>
+          </div>
+        </section>
+        <aside
+          ref={inspector}
+          className="panel graph-inspector network-inspector"
+        >
+          {node ? (
+            <>
+              <div className="network-inspector-top">
+                <span className="eyebrow">
+                  {card ? "台帳の知識" : "キーワード"}
+                </span>
+                <button
+                  className="icon-button"
+                  aria-label="選択を解除"
+                  onClick={() => {
+                    setSelected(null);
+                    setEditing(false);
+                  }}
+                >
+                  <X size={18} />
+                </button>
+              </div>
+              <h2>{node.label}</h2>
+              <button className="text-button" onClick={() => expand(node.id)}>
+                <Focus size={16} />
+                このノードの周辺を表示
+              </button>
+            </>
+          ) : (
+            <>
+              <span className="eyebrow">EXPLORE</span>
+              <h2>気になる知識から</h2>
+              <p className="muted">
+                ノードを選ぶと関連知識が表示されます。検索や一覧から、図に表示されていない知識にもアクセスできます。
+              </p>
+            </>
+          )}
+          {card && (
+            <>
+              <div className="inspector-badge">
+                <span className={`badge ${card.status}`}>{status(card)}</span>
+                <small>作業版 v{card.version}</small>
+              </div>
+              <p className="graph-card-text">{card.directive.text}</p>
+              <div className="tags">
+                {terms(card)
+                  .slice(0, 12)
+                  .map((t) => (
+                    <button
+                      className="network-topic"
+                      key={t}
+                      onClick={() => choose(`keyword:${t}`)}
+                    >
+                      {t}
+                    </button>
+                  ))}
+              </div>
+              <dl className="graph-meta">
+                <dt>適用範囲</dt>
+                <dd>{card.directive.scope}</dd>
+                <dt>出典</dt>
+                <dd>{card.directive.source}</dd>
+              </dl>
+              {card.pendingCorrection && (
+                <div className="hint">
+                  修正案があります。上の本文は反映前の内容です。最終承認後に更新されます。
+                </div>
+              )}
+              <div className="inspector-actions">
+                <button className="primary" onClick={() => open(card.id)}>
+                  承認・詳細を見る
+                </button>
+                {canEdit(card) && (
+                  <button
+                    className="secondary"
+                    onClick={() => correction(card)}
+                  >
+                    修正案を作成
+                  </button>
+                )}
+                <button
+                  className="text-button"
+                  disabled={!compare.includes(card.id) && compare.length >= 2}
+                  onClick={() => toggle(card.id)}
+                >
+                  {compare.includes(card.id) ? "比較から外す" : "比較に追加"}
+                </button>
+              </div>
+              {!canEdit(card) && (
+                <p className="muted">
+                  修正案は所有者が草案・差戻し・承認済みの状態で作成できます。
+                </p>
+              )}
+              {editing && (
+                <CorrectionForm
+                  key={`${card.id}:${card.version}`}
+                  card={card}
+                  command={command}
+                  busy={busy}
+                  cancel={() => setEditing(false)}
+                  complete={() => open(card.id)}
+                  comparisonReason={
+                    compared.length === 2
+                      ? `関連知識 ${compared.map((c) => c.directive.id).join(" / ")} の食い違いを確認：\n`
+                      : ""
+                  }
+                />
+              )}
+              <details className="network-history">
+                <summary>
+                  <History size={15} />
+                  版の履歴 ({(card.versions || []).length})
+                </summary>
+                {[...(card.versions || [])].reverse().map((v, i) => (
+                  <div key={`${v.version}-${i}`}>
+                    <b>
+                      v{v.version} · {status(v)}
+                    </b>
+                    <p>{v.directive?.text}</p>
+                    {v.pendingCorrection && (
+                      <p>
+                        修正案：{v.pendingCorrection.directive.text}
+                        <br />
+                        理由：{v.pendingCorrection.reason}
+                      </p>
+                    )}
+                  </div>
+                ))}
+              </details>
+            </>
+          )}
+          <h3>
+            {node ? "関連する知識" : "台帳の知識"}{" "}
+            <small>{related.length} 件</small>
+          </h3>
+          <div className="related-list">
+            {related.slice(listPage * 20, listPage * 20 + 20).map(item)}
+          </div>
+          {related.length > 20 && (
+            <div className="network-pagination">
+              <button
+                disabled={!listPage}
+                onClick={() => setListPage((p) => p - 1)}
+              >
+                前へ
+              </button>
+              <span>
+                {listPage + 1} / {Math.ceil(related.length / 20)}
+              </span>
+              <button
+                disabled={(listPage + 1) * 20 >= related.length}
+                onClick={() => setListPage((p) => p + 1)}
+              >
+                次へ
+              </button>
+            </div>
+          )}
+        </aside>
+      </div>
+      {compare.length > 0 && (
+        <div className="network-comparison-bar" role="status">
+          <span>
+            比較する知識 {compare.length}/2：
+            {compared.map((c) => c.directive.id).join(" / ")}
+          </span>
+          <button
+            className="primary"
+            disabled={compare.length !== 2}
+            onClick={() => setShowCompare((v) => !v)}
+          >
+            食い違いを比較
+          </button>
+          <button
+            className="text-button"
+            onClick={() => {
+              setCompare([]);
+              setShowCompare(false);
+            }}
+          >
+            解除
+          </button>
         </div>
-    </>;
+      )}
+      {showCompare && compared.length === 2 && (
+        <section ref={comparisonPanel} className="panel network-comparison">
+          <h2>知識を比較する</h2>
+          <p>
+            適用範囲と出典を確認し、修正する知識を選んでください。保存後は既存の承認フローへ進みます。
+          </p>
+          <div>
+            {compared.map((c) => (
+              <article key={c.id}>
+                <span className="eyebrow">
+                  {c.directive.id} · v{c.version}
+                </span>
+                <h3>{c.directive.scope}</h3>
+                <p>{c.directive.text}</p>
+                <small>出典：{c.directive.source}</small>
+                <button
+                  className="secondary"
+                  disabled={!canEdit(c)}
+                  onClick={() => correction(c)}
+                >
+                  この知識の修正案を作成
+                </button>
+              </article>
+            ))}
+          </div>
+        </section>
+      )}
+    </>
+  );
 }
-
-function CorrectionForm({ card, command, busy, cancel, complete }) {
-    const directive = card.pendingCorrection?.directive || card.directive;
-    const [text, setText] = useState(directive.text);
-    const [scope, setScope] = useState(directive.scope);
-    const [keywords, setKeywords] = useState(directive.topics.join(', '));
-    const [reason, setReason] = useState(card.pendingCorrection?.reason || '');
-    async function submit(event) {
-        event.preventDefault();
-        const result = await command('correct', {
-            id: card.id,
-            version: card.version,
-            text,
-            scope,
-            keywords: keywords.split(',').map(value => value.trim()).filter(Boolean),
-            reason
-        });
-        if (result) complete();
-    }
-    return <form className="correction-form" onSubmit={submit}>
-        <h3>修正案を作成</h3>
-        <p className="muted">保存後は草案になります。最終承認が完了すると台帳原文へ反映されます。</p>
-        <label>修正後の指示<textarea rows={5} maxLength={12000} value={text} onChange={event => setText(event.target.value)} required /></label>
-        <label>適用範囲<input maxLength={500} value={scope} onChange={event => setScope(event.target.value)} required /></label>
-        <label>キーワード<input value={keywords} onChange={event => setKeywords(event.target.value)} placeholder="カンマ区切り" /></label>
-        <label>修正理由<textarea rows={3} maxLength={2000} value={reason} onChange={event => setReason(event.target.value)} required /></label>
-        <div className="inspector-actions"><button type="button" className="text-button" onClick={cancel}>キャンセル</button><button className="primary" disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}><Check size={16} />修正案を保存</button></div>
-    </form>;
+function CorrectionForm({
+  card,
+  command,
+  busy,
+  cancel,
+  complete,
+  comparisonReason = "",
+}) {
+  const directive = card.pendingCorrection?.directive || card.directive;
+  const [text, setText] = useState(directive.text);
+  const [scope, setScope] = useState(directive.scope);
+  const [keywords, setKeywords] = useState(directive.topics.join(", "));
+  const [reason, setReason] = useState(
+    card.pendingCorrection?.reason || comparisonReason,
+  );
+  async function submit(event) {
+    event.preventDefault();
+    const result = await command("correct", {
+      id: card.id,
+      version: card.version,
+      text,
+      scope,
+      keywords: keywords
+        .split(",")
+        .map((value) => value.trim())
+        .filter(Boolean),
+      reason,
+    });
+    if (result) complete();
+  }
+  return (
+    <form className="correction-form" onSubmit={submit}>
+      <h3>修正案を作成</h3>
+      <p className="muted">
+        保存後は草案になります。最終承認が完了すると台帳原文へ反映されます。
+      </p>
+      <label>
+        修正後の指示
+        <textarea
+          rows={5}
+          maxLength={12000}
+          value={text}
+          onChange={(event) => setText(event.target.value)}
+          required
+        />
+      </label>
+      <label>
+        適用範囲
+        <input
+          maxLength={500}
+          value={scope}
+          onChange={(event) => setScope(event.target.value)}
+          required
+        />
+      </label>
+      <label>
+        キーワード
+        <input
+          value={keywords}
+          onChange={(event) => setKeywords(event.target.value)}
+          placeholder="カンマ区切り"
+        />
+      </label>
+      <label>
+        修正理由
+        <textarea
+          rows={3}
+          maxLength={2000}
+          value={reason}
+          onChange={(event) => setReason(event.target.value)}
+          required
+        />
+      </label>
+      <div className="inspector-actions">
+        <button type="button" className="text-button" onClick={cancel}>
+          キャンセル
+        </button>
+        <button
+          className="primary"
+          disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}
+        >
+          <Check size={16} />
+          修正案を保存
+        </button>
+      </div>
+    </form>
+  );
 }

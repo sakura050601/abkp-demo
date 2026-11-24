@@ -104,7 +104,7 @@ function App() {
             {card ? <Detail key={card.id} c={card} s={s} users={users} user={user} command={command} busy={busy} back={() => setSelected(null)} /> :
                 page === 'profile' ? <PersonalSettings user={user} logout={logout} busy={busy} refresh={refresh} run={run} config={config} /> : page === 'new' ? <Create users={users} user={user} s={s} command={command} busy={busy} showCards={ids => navigate('cards', ids)} showGraph={ids => navigate('graph', ids)} open={id => { setSelected(id); setPage('cards'); }} /> :
                     page === 'dashboard' ? <Workbench s={s} user={user} users={users} mine={mine} pending={pending} open={setSelected} navigate={navigate} /> :
-                        page === 'graph' ? <KnowledgeGraph cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
+                        page === 'graph' ? <KnowledgeGraph imports={s.directiveImports || []} raw={s.raw} cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
                         ['cards', 'reviews', 'core'].includes(page) ? <>
                             <div className="page-heading"><div><h1>{title}</h1></div></div>
                             {page === 'cards' && importedDirectiveIds && <div className="hint import-filter"><span>今回の台帳に含まれるカードを表示中</span><button type="button" className="text-button" onClick={() => setImportedDirectiveIds(null)}>絞り込みを解除</button></div>}
