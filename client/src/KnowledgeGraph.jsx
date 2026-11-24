@@ -9,13 +9,22 @@ import {
   X,
   Focus,
   History,
+  AlertTriangle,
+  RotateCcw,
+  Move,
 } from "lucide-react";
 import {
   buildKnowledgeGraph,
   projectGraph,
-  layoutGraph,
   terms,
 } from "./knowledgeGraphModel.js";
+import {
+  layoutSpace,
+  projectSpace,
+  dragNeighborhood,
+  conflictEvidence,
+  evidenceForSelection,
+} from "./graphSpace.js";
 export { buildKnowledgeGraph } from "./knowledgeGraphModel.js";
 const W = 960,
   H = 580,
@@ -51,9 +60,12 @@ export default function KnowledgeGraph({
     [editing, setEditing] = useState(false),
     [compare, setCompare] = useState([]),
     [showCompare, setShowCompare] = useState(false),
-    [listPage, setListPage] = useState(0);
+    [listPage, setListPage] = useState(0),
+    [evidenceLimit, setEvidenceLimit] = useState(8);
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 }),
     [overrides, setOverrides] = useState({});
+  const [rotation, setRotation] = useState({ yaw: 0, pitch: 0 }),
+    [dragMode, setDragMode] = useState("group");
   const svg = useRef(null),
     drag = useRef(null),
     moved = useRef(false),
@@ -82,12 +94,32 @@ export default function KnowledgeGraph({
     [visibleCards],
   );
   const projection = useMemo(() => projectGraph(graph, focus), [graph, focus]);
-  const basePositions = useMemo(() => layoutGraph(projection), [projection]);
-  const positions = new Map(
-    [...basePositions].map(([id, p]) => [id, { ...p, ...overrides[id] }]),
+  const basePositions = useMemo(() => layoutSpace(projection), [projection]);
+  const worldPositions = useMemo(
+    () =>
+      new Map(
+        [...basePositions].map(([id, p]) => [id, { ...p, ...overrides[id] }]),
+      ),
+    [basePositions, overrides],
+  );
+  const positions = useMemo(
+    () => projectSpace(worldPositions, rotation),
+    [worldPositions, rotation],
+  );
+  const evidence = useMemo(
+    () => conflictEvidence(visibleCards),
+    [visibleCards],
+  );
+  const issueIds = useMemo(
+    () => new Set(evidence.map((e) => e.card.id)),
+    [evidence],
   );
   const node = graph.nodes.find((n) => n.id === selected),
     card = visibleCards.find((c) => c.id === selected);
+  const selectedEvidence = useMemo(
+    () => evidenceForSelection(evidence, node, card),
+    [evidence, node, card],
+  );
   const related = useMemo(
     () =>
       node?.type === "keyword"
@@ -116,6 +148,7 @@ export default function KnowledgeGraph({
     setEditing(false);
     setOverrides({});
     setView({ x: 0, y: 0, scale: 1 });
+    setRotation({ yaw: 0, pitch: 0 });
     setListPage(0);
     setCompare([]);
     setShowCompare(false);
@@ -134,6 +167,7 @@ export default function KnowledgeGraph({
       });
   }, [showCompare]);
   function choose(id) {
+    setEvidenceLimit(8);
     setSelected(id);
     setEditing(false);
     setListPage(0);
@@ -143,11 +177,13 @@ export default function KnowledgeGraph({
     choose(id);
     setOverrides({});
     setView({ x: 0, y: 0, scale: 1 });
+    setRotation({ yaw: 0, pitch: 0 });
   }
   function overview() {
     setFocus(null);
     setOverrides({});
     setView({ x: 0, y: 0, scale: 1 });
+    setRotation({ yaw: 0, pitch: 0 });
   }
   function point(e) {
     const p = svg.current.createSVGPoint();
@@ -179,7 +215,16 @@ export default function KnowledgeGraph({
     if (e.button !== 0) return;
     e.stopPropagation();
     const p = point(e);
-    drag.current = { id, p, view, pos: id ? positions.get(id) : null };
+    drag.current = {
+      id,
+      p,
+      view,
+      rotation,
+      points: worldPositions,
+      overrides,
+      pan: e.shiftKey,
+      single: dragMode === "single" || e.altKey,
+    };
     moved.current = false;
     svg.current.setPointerCapture(e.pointerId);
   }
@@ -191,15 +236,26 @@ export default function KnowledgeGraph({
       dy = p.y - d.p.y;
     if (Math.hypot(dx, dy) > 3) moved.current = true;
     if (d.id)
-      setOverrides((o) => ({
-        ...o,
-        [d.id]: {
-          x: d.pos.x + dx / d.view.scale,
-          y: d.pos.y + dy / d.view.scale,
-        },
-      }));
-    else setView({ ...d.view, x: d.view.x + dx, y: d.view.y + dy });
+      setOverrides({
+        ...d.overrides,
+        ...dragNeighborhood(
+          d.points,
+          projection.edges,
+          d.id,
+          dx / d.view.scale,
+          dy / d.view.scale,
+          d.rotation,
+          d.single,
+        ),
+      });
+    else if (d.pan) setView({ ...d.view, x: d.view.x + dx, y: d.view.y + dy });
+    else
+      setRotation({
+        yaw: d.rotation.yaw + dx * 0.007,
+        pitch: clamp(d.rotation.pitch - dy * 0.007, -Math.PI / 2, Math.PI / 2),
+      });
   }
+
   function up(e) {
     const d = drag.current;
     if (d && !moved.current) {
@@ -221,6 +277,10 @@ export default function KnowledgeGraph({
           ? [...v, id]
           : v,
     );
+  }
+  function compareEvidence(entry, other) {
+    setCompare([entry.card.id, other.id]);
+    setShowCompare(true);
   }
   function correction(c) {
     choose(c.id);
@@ -322,6 +382,62 @@ export default function KnowledgeGraph({
               </span>
             )}
           </div>
+          <div className="network-space-tools">
+            <span>
+              <RotateCcw size={14} /> 3D · 空白をドラッグして回転
+            </span>
+            <label>
+              <Move size={14} />
+              <select
+                aria-label="ノードのドラッグ方法"
+                value={dragMode}
+                onChange={(e) => setDragMode(e.target.value)}
+              >
+                <option value="group">関連ノードも移動</option>
+                <option value="single">1 ノードだけ移動</option>
+              </select>
+            </label>
+            <div className="orbit-buttons">
+              <button
+                aria-label="左に回転"
+                onClick={() =>
+                  setRotation((r) => ({ ...r, yaw: r.yaw - 0.25 }))
+                }
+              >
+                ←
+              </button>
+              <button
+                aria-label="右に回転"
+                onClick={() =>
+                  setRotation((r) => ({ ...r, yaw: r.yaw + 0.25 }))
+                }
+              >
+                →
+              </button>
+              <button
+                aria-label="上に回転"
+                onClick={() =>
+                  setRotation((r) => ({
+                    ...r,
+                    pitch: clamp(r.pitch + 0.2, -Math.PI / 2, Math.PI / 2),
+                  }))
+                }
+              >
+                ↑
+              </button>
+              <button
+                aria-label="下に回転"
+                onClick={() =>
+                  setRotation((r) => ({
+                    ...r,
+                    pitch: clamp(r.pitch - 0.2, -Math.PI / 2, Math.PI / 2),
+                  }))
+                }
+              >
+                ↓
+              </button>
+            </div>
+          </div>
           {!visibleCards.length ? (
             <div className="empty">
               <GitFork />
@@ -350,6 +466,28 @@ export default function KnowledgeGraph({
               }}
               aria-label="キーワード関連図。右側の一覧からも知識を選択できます。"
             >
+              <defs>
+                <radialGradient id="graph-globe-light" cx="35%" cy="30%">
+                  <stop offset="0%" stopColor="#548d9d" stopOpacity=".14" />
+                  <stop offset="85%" stopColor="#31546a" stopOpacity=".04" />
+                  <stop offset="100%" stopColor="#66acb4" stopOpacity=".13" />
+                </radialGradient>
+              </defs>
+              <g
+                aria-hidden="true"
+                className="network-globe-guide"
+                transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
+                pointerEvents="none"
+              >
+                <circle
+                  cx="480"
+                  cy="290"
+                  r="238"
+                  fill="url(#graph-globe-light)"
+                />
+                <ellipse cx="480" cy="290" rx="238" ry="80" fill="none" />
+                <ellipse cx="480" cy="290" rx="90" ry="238" fill="none" />
+              </g>
               <g
                 transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
               >
@@ -360,6 +498,14 @@ export default function KnowledgeGraph({
                     <line
                       key={JSON.stringify([e.source, e.target])}
                       className={`graph-edge ${e.source === highlight || e.target === highlight ? "active" : highlight ? "distant" : ""}`}
+                      style={{
+                        opacity:
+                          (e.source === highlight || e.target === highlight
+                            ? 0.9
+                            : highlight
+                              ? 0.04
+                              : 0.22) * Math.min(a.opacity, b.opacity),
+                      }}
                       x1={a.x}
                       y1={a.y}
                       x2={b.x}
@@ -373,8 +519,8 @@ export default function KnowledgeGraph({
                     </line>
                   );
                 })}
-                {projection.nodes.map((n) => {
-                  const p = positions.get(n.id),
+                {[...positions].map(([id, p]) => {
+                  const n = projection.nodes.find((n) => n.id === id),
                     active = n.id === highlight,
                     near = neighbors.has(n.id);
                   return (
@@ -382,6 +528,10 @@ export default function KnowledgeGraph({
                       key={n.id}
                       transform={`translate(${p.x} ${p.y})`}
                       className={`graph-node ${n.type} ${selected === n.id ? "selected" : ""} ${highlight && !active && !near ? "distant" : ""}`}
+                      style={{
+                        opacity:
+                          highlight && !active && !near ? 0.14 : p.opacity,
+                      }}
                       role="button"
                       tabIndex={0}
                       aria-label={`${n.label}、関連 ${n.frequency} 件`}
@@ -403,6 +553,13 @@ export default function KnowledgeGraph({
                         r={Math.max(16, p.radius + 5)}
                       />
                       <circle r={p.radius} />
+                      {(n.type === "knowledge"
+                        ? issueIds.has(n.id)
+                        : n.cardIds?.some((id) => issueIds.has(id))) && (
+                        <circle className="graph-issue-ring" r={p.radius + 5}>
+                          <title>食い違い・決着の記載あり</title>
+                        </circle>
+                      )}
                       {(active ||
                         (!highlight && p.labelVisible) ||
                         (near && view.scale > 1.7)) && (
@@ -438,6 +595,7 @@ export default function KnowledgeGraph({
               aria-label="表示位置をリセット"
               onClick={() => {
                 setView({ x: 0, y: 0, scale: 1 });
+                setRotation({ yaw: 0, pitch: 0 });
                 setOverrides({});
               }}
             >
@@ -452,7 +610,10 @@ export default function KnowledgeGraph({
                 ? " · 主な関連を表示"
                 : ""}
             </span>
-            <span>ドラッグで移動 · ホイールで拡大</span>
+            <span>
+              空白：回転 · ノード：関連ごと移動 · Shift：平行移動 ·
+              ホイール：拡大
+            </span>
           </div>
         </section>
         <aside
@@ -490,6 +651,72 @@ export default function KnowledgeGraph({
                 ノードを選ぶと関連知識が表示されます。検索や一覧から、図に表示されていない知識にもアクセスできます。
               </p>
             </>
+          )}
+          {node && (
+            <section className="network-conflicts" aria-label="食い違いの確認">
+              <div className="conflict-title">
+                <AlertTriangle size={19} />
+                <h3>食い違い・確認ポイント</h3>
+                <b>{selectedEvidence.length}</b>
+              </div>
+              <p>
+                原文の記載を抽出しています。未解決かどうかは本文と後続の結論をご確認ください。
+              </p>
+              {!selectedEvidence.length && (
+                <div className="conflict-empty">
+                  明示的な食い違いの記載は見つかりませんでした。矛盾がないことを保証するものではありません。関連知識から手動でも比較できます。
+                </div>
+              )}
+              {selectedEvidence.slice(0, evidenceLimit).map((entry) => (
+                <article
+                  key={entry.card.id}
+                  className={entry.hasResolution ? "has-resolution" : ""}
+                >
+                  <div>
+                    <strong>{entry.card.directive.id}</strong>
+                    <span>
+                      {entry.hasResolution ? "決着の追記あり" : "要確認の記載"}
+                    </span>
+                  </div>
+                  <blockquote>{entry.snippets[0]}…</blockquote>
+                  {entry.hasResolution && (
+                    <details>
+                      <summary>後続の結論を読む</summary>
+                      <p>{entry.resolutionExcerpt}…</p>
+                    </details>
+                  )}
+                  <button
+                    className="text-button"
+                    onClick={() => choose(entry.card.id)}
+                  >
+                    この知識を読む
+                  </button>
+                  {entry.references.slice(0, 4).map((other) => (
+                    <button
+                      key={other.id}
+                      className="conflict-compare"
+                      onClick={() => compareEvidence(entry, other)}
+                    >
+                      {other.directive.id} と並べて確認 →
+                    </button>
+                  ))}
+                  {!entry.references.length && (
+                    <small>
+                      表示範囲内に対照先がありません。絞り込みを解除するか、関連知識から比較対象を選択してください。
+                    </small>
+                  )}
+                </article>
+              ))}
+              {selectedEvidence.length > evidenceLimit && (
+                <button
+                  className="conflict-compare"
+                  onClick={() => setEvidenceLimit((n) => n + 8)}
+                >
+                  さらに表示（残り {selectedEvidence.length - evidenceLimit}{" "}
+                  件）
+                </button>
+              )}
+            </section>
           )}
           {card && (
             <>

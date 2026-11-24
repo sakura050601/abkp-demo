@@ -13,8 +13,17 @@ The graph uses the imported ledger already stored in project state. No schema mi
 
 ## Verification
 
-- `npm test`: 39 tests passed, including graph limits/layout and existing correction approval/version preservation.
+- `npm test`: 42 tests passed, including graph limits/layout and existing correction approval/version preservation.
 - `npm run build`: passed.
 - `npm run test:graph:browser`: added full-ledger interaction coverage. Browser execution was blocked in the coding environment (`socket() failed: Operation not permitted`), so visual/mobile behavior still requires verification in an environment that permits Chromium. Set `CHROMIUM_PATH` if Chromium is not at `/usr/bin/chromium`.
 
 Before production deployment, verify graph overview, neighborhood navigation, two-record comparison, correction draft creation, version history, and narrow-screen layout. This branch does not deploy to AWS.
+
+## Spatial interaction update
+
+- Background drag or arrow controls orbit the real 3D layout. Perspective, node size, depth ordering, and opacity communicate front/back position.
+- Node dragging defaults to moving its visible one-hop neighborhood as a group. Switch to single-node mode (or hold Alt) to reposition only one node. Shift-drag the background to pan; scroll to zoom; reset restores camera and positions.
+- Selecting a keyword or knowledge record shows an orange evidence panel above the regular details. It extracts explicit 食い違い / 未解決の矛盾 / 未照合 wording from effective directive text and notes; it is not an AI contradiction detector.
+- Records with later 決着 statements retain a separate resolution notice and excerpt. This flag means a conclusion was mentioned, not that every issue in the record is resolved.
+- Referenced directive IDs link to the existing side-by-side comparison, correction draft, and approval flow. Orange graph rings mean issue/resolution wording exists, not a confirmed unresolved contradiction.
+- New math tests verify actual depth, camera rotation, group movement preserving relative positions, single-node mode, and real-ledger resolution notices. Browser launch remains blocked by the execution environment; interactive visual acceptance is pending.

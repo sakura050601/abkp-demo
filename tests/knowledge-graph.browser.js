@@ -74,6 +74,24 @@ test(
       path: "/tmp/abkp-graph-overview.png",
       fullPage: true,
     });
+    const firstId = await page
+      .locator(".graph-node")
+      .first()
+      .getAttribute("aria-label");
+    const initial = await page
+      .getByRole("button", { name: firstId, exact: true })
+      .getAttribute("transform");
+    await page.getByRole("button", { name: "右に回転", exact: true }).click();
+    assert.notEqual(
+      await page
+        .getByRole("button", { name: firstId, exact: true })
+        .getAttribute("transform"),
+      initial,
+    );
+    await page
+      .getByRole("button", { name: "表示位置をリセット", exact: true })
+      .click();
+    await expect(page.getByLabel("ノードのドラッグ方法")).toHaveValue("group");
     const node = page.locator(".graph-node").first(),
       before = await node.getAttribute("transform");
     await node.focus();
