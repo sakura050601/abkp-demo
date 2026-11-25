@@ -33,3 +33,7 @@ Before production deployment, verify graph overview, neighborhood navigation, tw
 Saving a correction now explicitly opens and focuses the approval-route section. The button reads 保存して承認経路を設定. Failed saves show their server error beside the form instead of only at the page top. A reason-only edit is still rejected by the existing domain rule; the directive text, scope, or keywords must actually change. Successful saves remain drafts until the owner selects approvers and presses 申請.
 
 Validation: production build and 42 existing tests passed; the added reason-only rejection / changed-content draft regression also passed separately. Browser acceptance remains pending due to the environment restriction noted above.
+
+## Organic spatial layout
+
+Removed the globe shell and guide ellipses. Nodes now start throughout a volume and settle through link attraction, repulsion, and gentle centering, without a target spherical radius. Camera rotation, depth cues, group dragging, and the evidence inspector remain available. Six graph tests and the production build passed for this layout change.

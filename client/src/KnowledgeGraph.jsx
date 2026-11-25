@@ -468,28 +468,6 @@ export default function KnowledgeGraph({
               }}
               aria-label="キーワード関連図。右側の一覧からも知識を選択できます。"
             >
-              <defs>
-                <radialGradient id="graph-globe-light" cx="35%" cy="30%">
-                  <stop offset="0%" stopColor="#548d9d" stopOpacity=".14" />
-                  <stop offset="85%" stopColor="#31546a" stopOpacity=".04" />
-                  <stop offset="100%" stopColor="#66acb4" stopOpacity=".13" />
-                </radialGradient>
-              </defs>
-              <g
-                aria-hidden="true"
-                className="network-globe-guide"
-                transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
-                pointerEvents="none"
-              >
-                <circle
-                  cx="480"
-                  cy="290"
-                  r="238"
-                  fill="url(#graph-globe-light)"
-                />
-                <ellipse cx="480" cy="290" rx="238" ry="80" fill="none" />
-                <ellipse cx="480" cy="290" rx="90" ry="238" fill="none" />
-              </g>
               <g
                 transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
               >

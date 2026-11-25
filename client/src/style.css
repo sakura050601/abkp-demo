@@ -3125,7 +3125,6 @@ header {
 
 /* Spatial explorer: depth cues and explicit evidence review. */
 .network-canvas .knowledge-graph {height:620px;min-height:0;}
-.network-globe-guide {stroke:#719eae;stroke-width:.7;stroke-opacity:.16;}
 .network-space-tools {position:absolute;z-index:2;left:22px;right:22px;top:66px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;color:#bfd6df;font-size:12px;}
 .network-space-tools>span,.network-space-tools label {display:flex;align-items:center;gap:6px;}
 .network-space-tools select {color:#d8e9ee;background:#1c3040;border:1px solid #42616f;border-radius:6px;padding:7px;max-width:180px;font-size:12px;}
@@ -3153,3 +3152,5 @@ header {
 .correction-error {margin:14px 0;padding:12px;background:#fff1ed;border:1px solid #edb4a8;border-radius:7px;color:#a13e2b;font-size:14px;line-height:1.7;}
 .approval-setup {scroll-margin-top:24px;}
 .approval-setup:focus {outline:2px solid #6daca8;outline-offset:3px;}
+
+.network-canvas .graph-node:hover > circle:not(.graph-hit-area):not(.graph-issue-ring) {filter:drop-shadow(0 0 5px #8bd4cf88);}

@@ -1,20 +1,21 @@
 // Genuine 3D coordinates, projected to SVG for accessible, dependency-free rendering.
 export function layoutSpace(graph) {
-  const golden = Math.PI * (3 - Math.sqrt(5));
-  const nodes = graph.nodes.map((n, i) => {
-    const y = 1 - (2 * (i + 0.5)) / Math.max(1, graph.nodes.length);
-    const r = Math.sqrt(1 - y * y),
-      angle = i * golden;
-    return {
-      ...n,
-      x: 220 * r * Math.cos(angle),
-      y: 220 * y,
-      z: 220 * r * Math.sin(angle),
-      radius: Math.min(12, 4 + Math.sqrt(n.frequency) * 1.1),
-    };
-  });
+  // Seed points throughout a volume, not on a sphere. Relationships shape the cloud.
+  const coordinate = (id, axis) => {
+    let hash = 2166136261;
+    for (const char of `${axis}:${id}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    hash ^= hash >>> 16;
+    hash = Math.imul(hash, 0x85ebca6b);
+    hash ^= hash >>> 13;
+    return ((hash >>> 0) / 4294967295 - .5) * 380;
+  };
+  const nodes = graph.nodes.map(n => ({
+    ...n,
+    x: coordinate(n.id, 'x'), y: coordinate(n.id, 'y'), z: coordinate(n.id, 'z'),
+    radius: Math.min(12, 4 + Math.sqrt(n.frequency) * 1.1),
+  }));
   const lookup = new Map(nodes.map((n) => [n.id, n]));
-  for (let step = 0; step < 140; step++) {
+  for (let step = 0; step < 220; step++) {
     const forces = new Map(nodes.map((n) => [n.id, { x: 0, y: 0, z: 0 }]));
     for (let i = 0; i < nodes.length; i++)
       for (let j = i + 1; j < nodes.length; j++) {
@@ -39,7 +40,7 @@ export function layoutSpace(graph) {
         b = lookup.get(edge.target);
       if (!a || !b) continue;
       const d = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)),
-        f = (d - 105) * 0.012;
+        f = (d - 90) * 0.012 * Math.min(2, Math.sqrt(edge.weight || 1));
       for (const axis of ["x", "y", "z"]) {
         const v = ((b[axis] - a[axis]) / d) * f;
         forces.get(a.id)[axis] += v;
@@ -47,14 +48,12 @@ export function layoutSpace(graph) {
       }
     }
     for (const n of nodes) {
-      const length = Math.max(1, Math.hypot(n.x, n.y, n.z));
+      // Gentle centering prevents drift; no target radius or spherical surface.
       for (const axis of ["x", "y", "z"])
-        n[axis] +=
-          (forces.get(n.id)[axis] +
-            (n[axis] / length) * (200 - length) * 0.018) *
-          0.65;
+        n[axis] += (forces.get(n.id)[axis] - n[axis] * .003) * .65;
     }
   }
+
   // Fit once, not after selection/dragging; retain depth rather than flattening.
   const extent = Math.max(1, ...nodes.map((n) => Math.hypot(n.x, n.y, n.z)));
   return new Map(
