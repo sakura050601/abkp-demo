@@ -37,3 +37,9 @@ Validation: production build and 42 existing tests passed; the added reason-only
 ## Organic spatial layout
 
 Removed the globe shell and guide ellipses. Nodes now start throughout a volume and settle through link attraction, repulsion, and gentle centering, without a target spherical radius. Camera rotation, depth cues, group dragging, and the evidence inspector remain available. Six graph tests and the production build passed for this layout change.
+
+## Click-to-focus
+
+Clicking a node now animates it into the center and enlarges it over 420 ms. Direct neighbors remain close and readable, second-hop neighbors occupy a middle distance, and other nodes move outward, shrink, and fade. The focus lens does not mutate the underlying 3D coordinates. Selecting a record from the knowledge list opens its neighborhood if it is not on the current canvas. Clear selection to restore the context view. Reduced-motion preferences skip the animation. This replaces the earlier click-keeps-screen-position behavior.
+
+Seven graph tests passed, including focus centering, hop classification, context scaling and immutability. Production build passed. Interactive browser acceptance remains pending in this environment.

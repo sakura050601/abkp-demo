@@ -7,6 +7,7 @@ import {
 } from "../client/src/knowledgeGraphModel.js";
 import {
   layoutSpace,
+  focusSpace,
   projectSpace,
   rotatePoint,
   dragNeighborhood,
@@ -98,4 +99,39 @@ test("extracts recorded issues and preserves resolution notices instead of inven
     0,
   );
   assert.deepEqual(evidenceForSelection(evidence, null), []);
+});
+
+test("focus centers and enlarges selection, separates two hops, and leaves world data untouched", () => {
+  const p = new Map(
+    ["a", "b", "c", "d"].map((id, i) => [
+      id,
+      {
+        x: 100 + i * 80,
+        y: 120 + i * 15,
+        radius: 7,
+        opacity: 0.8,
+        label: "node",
+        frequency: 1,
+      },
+    ]),
+  );
+  const before = structuredClone(p),
+    edges = [
+      { source: "a", target: "b" },
+      { source: "b", target: "c" },
+    ];
+  const focused = focusSpace(p, edges, "a");
+  assert.equal(focused.get("a").x, 480);
+  assert.equal(focused.get("a").y, 290);
+  assert.ok(focused.get("a").radius > p.get("a").radius);
+  assert.equal(focused.get("b").focusLevel, 1);
+  assert.equal(focused.get("c").focusLevel, 2);
+  assert.equal(focused.get("d").focusLevel, 3);
+  assert.ok(
+    focused.get("b").opacity > focused.get("c").opacity &&
+      focused.get("c").opacity > focused.get("d").opacity,
+  );
+  assert.ok(focused.get("d").radius < p.get("d").radius);
+  assert.deepEqual(p, before);
+  assert.equal(focusSpace(p, edges, null), p);
 });

@@ -92,15 +92,10 @@ test(
       .getByRole("button", { name: "表示位置をリセット", exact: true })
       .click();
     await expect(page.getByLabel("ノードのドラッグ方法")).toHaveValue("group");
-    const node = page.locator(".graph-node").first(),
-      before = await node.getAttribute("transform");
+    const node = page.locator(".graph-node").first();
     await node.focus();
     await page.keyboard.press("Enter");
-    assert.equal(
-      await node.getAttribute("transform"),
-      before,
-      "selection must not move nodes",
-    );
+    await expect(page.locator('.graph-node.selected')).toHaveAttribute('transform', 'translate(480 290)');
     await page
       .getByRole("button", { name: "このノードの周辺を表示", exact: true })
       .click();

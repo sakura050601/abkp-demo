@@ -21,6 +21,7 @@ import {
 import {
   layoutSpace,
   projectSpace,
+  focusSpace,
   dragNeighborhood,
   conflictEvidence,
   evidenceForSelection,
@@ -104,10 +105,16 @@ export default function KnowledgeGraph({
       ),
     [basePositions, overrides],
   );
-  const positions = useMemo(
-    () => projectSpace(worldPositions, rotation),
-    [worldPositions, rotation],
+  const targetPositions = useMemo(
+    () =>
+      focusSpace(
+        projectSpace(worldPositions, rotation),
+        projection.edges,
+        selected,
+      ),
+    [worldPositions, rotation, projection.edges, selected],
   );
+  const positions = useFocusTransition(targetPositions, selected);
   const evidence = useMemo(
     () => conflictEvidence(visibleCards),
     [visibleCards],
@@ -169,6 +176,11 @@ export default function KnowledgeGraph({
       });
   }, [showCompare]);
   function choose(id) {
+    if (id && !worldPositions.has(id)) {
+      setFocus(id);
+      setOverrides({});
+    }
+    setView({ x: 0, y: 0, scale: 1 });
     setEvidenceLimit(8);
     setSelected(id);
     setEditing(false);
@@ -480,7 +492,7 @@ export default function KnowledgeGraph({
                       className={`graph-edge ${e.source === highlight || e.target === highlight ? "active" : highlight ? "distant" : ""}`}
                       style={{
                         opacity:
-                          (e.source === highlight || e.target === highlight
+                          (selected ? 0.8 : e.source === highlight || e.target === highlight
                             ? 0.9
                             : highlight
                               ? 0.04
@@ -509,8 +521,11 @@ export default function KnowledgeGraph({
                       transform={`translate(${p.x} ${p.y})`}
                       className={`graph-node ${n.type} ${selected === n.id ? "selected" : ""} ${highlight && !active && !near ? "distant" : ""}`}
                       style={{
-                        opacity:
-                          highlight && !active && !near ? 0.14 : p.opacity,
+                        opacity: selected
+                          ? p.opacity
+                          : highlight && !active && !near
+                            ? 0.14
+                            : p.opacity,
                       }}
                       role="button"
                       tabIndex={0}
@@ -541,7 +556,7 @@ export default function KnowledgeGraph({
                         </circle>
                       )}
                       {(active ||
-                        (!highlight && p.labelVisible) ||
+                        ((selected || !highlight) && p.labelVisible) ||
                         (near && view.scale > 1.7)) && (
                         <text y={p.radius + 18} textAnchor="middle">
                           {short(n.label, 14)}
@@ -891,7 +906,7 @@ function CorrectionForm({
   const [reason, setReason] = useState(
     card.pendingCorrection?.reason || comparisonReason,
   );
-  const [saveError,setSaveError]=useState("");
+  const [saveError, setSaveError] = useState("");
   async function submit(event) {
     event.preventDefault();
     setSaveError("");
@@ -907,7 +922,10 @@ function CorrectionForm({
       reason,
     });
     if (result) complete();
-    else setSaveError("保存できませんでした。入力内容と下記のエラーを確認してください。");
+    else
+      setSaveError(
+        "保存できませんでした。入力内容と下記のエラーを確認してください。",
+      );
   }
   return (
     <form className="correction-form" onSubmit={submit}>
@@ -952,7 +970,11 @@ function CorrectionForm({
           required
         />
       </label>
-      {(saveError || commandError) && <div role="alert" className="correction-error">{commandError || saveError}</div>}
+      {(saveError || commandError) && (
+        <div role="alert" className="correction-error">
+          {commandError || saveError}
+        </div>
+      )}
       <div className="inspector-actions">
         <button type="button" className="text-button" onClick={cancel}>
           キャンセル
@@ -967,4 +989,50 @@ function CorrectionForm({
       </div>
     </form>
   );
+}
+
+function useFocusTransition(target, selected) {
+  const [positions, setPositions] = useState(target);
+  const displayed = useRef(target),
+    previousSelection = useRef(selected);
+  useEffect(() => {
+    const animate =
+      previousSelection.current !== selected &&
+      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    previousSelection.current = selected;
+    if (!animate) {
+      displayed.current = target;
+      setPositions(target);
+      return;
+    }
+    const from = displayed.current,
+      start = performance.now();
+    let frame;
+    function tick(now) {
+      const t = Math.min(1, (now - start) / 420),
+        ease = 1 - Math.pow(1 - t, 3);
+      const next = new Map(
+        [...target].map(([id, p]) => {
+          const old = from.get(id) || p;
+          return [
+            id,
+            {
+              ...p,
+              x: old.x + (p.x - old.x) * ease,
+              y: old.y + (p.y - old.y) * ease,
+              radius: old.radius + (p.radius - old.radius) * ease,
+              opacity: old.opacity + (p.opacity - old.opacity) * ease,
+            },
+          ];
+        }),
+      );
+      displayed.current = next;
+      setPositions(next);
+      if (t < 1) frame = requestAnimationFrame(tick);
+    }
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [target, selected]);
+  // A new neighborhood may replace nodes before the next effect runs.
+  return new Map([...target].map(([id, p]) => [id, positions.get(id) || p]));
 }

@@ -3,15 +3,18 @@ export function layoutSpace(graph) {
   // Seed points throughout a volume, not on a sphere. Relationships shape the cloud.
   const coordinate = (id, axis) => {
     let hash = 2166136261;
-    for (const char of `${axis}:${id}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    for (const char of `${axis}:${id}`)
+      hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
     hash ^= hash >>> 16;
     hash = Math.imul(hash, 0x85ebca6b);
     hash ^= hash >>> 13;
-    return ((hash >>> 0) / 4294967295 - .5) * 380;
+    return ((hash >>> 0) / 4294967295 - 0.5) * 380;
   };
-  const nodes = graph.nodes.map(n => ({
+  const nodes = graph.nodes.map((n) => ({
     ...n,
-    x: coordinate(n.id, 'x'), y: coordinate(n.id, 'y'), z: coordinate(n.id, 'z'),
+    x: coordinate(n.id, "x"),
+    y: coordinate(n.id, "y"),
+    z: coordinate(n.id, "z"),
     radius: Math.min(12, 4 + Math.sqrt(n.frequency) * 1.1),
   }));
   const lookup = new Map(nodes.map((n) => [n.id, n]));
@@ -50,7 +53,7 @@ export function layoutSpace(graph) {
     for (const n of nodes) {
       // Gentle centering prevents drift; no target radius or spherical surface.
       for (const axis of ["x", "y", "z"])
-        n[axis] += (forces.get(n.id)[axis] - n[axis] * .003) * .65;
+        n[axis] += (forces.get(n.id)[axis] - n[axis] * 0.003) * 0.65;
     }
   }
 
@@ -204,4 +207,99 @@ export function evidenceForSelection(evidence, node, card) {
         Number(a.hasResolution) - Number(b.hasResolution) ||
         a.card.directive.id.localeCompare(b.card.directive.id),
     );
+}
+
+// Camera-space focus lens: retain world coordinates while presenting one/two-hop context.
+export function focusSpace(points, edges, selected) {
+  const anchor = points.get(selected);
+  if (!anchor) return points;
+  const levels = new Map([[selected, 0]]);
+  for (let depth = 1; depth <= 2; depth++)
+    for (const edge of edges) {
+      if (levels.get(edge.source) === depth - 1 && !levels.has(edge.target))
+        levels.set(edge.target, depth);
+      if (levels.get(edge.target) === depth - 1 && !levels.has(edge.source))
+        levels.set(edge.source, depth);
+    }
+  const result = new Map(
+    [...points].map(([id, p]) => {
+      const level = levels.get(id) ?? 3;
+      if (id === selected)
+        return [
+          id,
+          {
+            ...p,
+            x: 480,
+            y: 290,
+            radius: Math.max(16, p.radius * 1.9),
+            opacity: 1,
+            focusLevel: 0,
+            labelVisible: true,
+          },
+        ];
+      let dx = p.x - anchor.x,
+        dy = p.y - anchor.y,
+        d = Math.hypot(dx, dy);
+      if (d < 1) {
+        dx = 1;
+        dy = 1;
+        d = Math.SQRT2;
+      }
+      const distance =
+        level === 1
+          ? 95 + 50 * Math.min(1, d / 240)
+          : level === 2
+            ? 170 + 40 * Math.min(1, d / 300)
+            : 270 + 55 * Math.min(1, d / 400);
+      return [
+        id,
+        {
+          ...p,
+          x: 480 + (dx / d) * distance,
+          y: 290 + (dy / d) * distance,
+          radius: p.radius * (level === 1 ? 1.15 : level === 2 ? 0.8 : 0.48),
+          opacity: level === 1 ? 0.94 : level === 2 ? 0.5 : 0.12,
+          focusLevel: level,
+          labelVisible: false,
+        },
+      ];
+    }),
+  );
+  for (let pass = 0; pass < 25; pass++) {
+    const entries = [...result];
+    for (let i = 0; i < entries.length; i++)
+      for (let j = i + 1; j < entries.length; j++) {
+        const [aid, a] = entries[i],
+          [bid, b] = entries[j];
+        if (a.focusLevel > 2 || b.focusLevel > 2) continue;
+        let dx = b.x - a.x,
+          dy = b.y - a.y,
+          d = Math.max(0.1, Math.hypot(dx, dy)),
+          min = a.radius + b.radius + 14;
+        if (d >= min) continue;
+        if (!dx && !dy) {
+          dx = 0.1;
+          dy = 0.2;
+        }
+        const shift = (min - d) * 0.24;
+        if (aid !== selected) {
+          a.x -= (dx / d) * shift;
+          a.y -= (dy / d) * shift;
+        }
+        if (bid !== selected) {
+          b.x += (dx / d) * shift;
+          b.y += (dy / d) * shift;
+        }
+      }
+  }
+  // Closest first-hop labels only; always retain the selected label.
+  let labels = 0;
+  for (const p of result.values())
+    if (p.focusLevel === 1 && labels++ < 7) p.labelVisible = true;
+  // Render the focal node last so background nodes cannot cover it.
+  return new Map(
+    [...result].sort(
+      (a, b) => Number(a[0] === selected) - Number(b[0] === selected),
+    ),
+  );
 }
