@@ -1,0 +1,546 @@
+From 45801e9fb1efc67180645a3cd19c48d9996bd90e Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 25 Nov 2026 11:53:42 +0900
+Subject: [PATCH 1/2] refactor: use organic spatial graph without globe
+ geometry
+
+---
+ client/src/KnowledgeGraph.jsx | 22 --------------------
+ client/src/graphSpace.js      | 39 +++++++++++++++++------------------
+ client/src/style.css          |  3 ++-
+ docs/knowledge-graph-ui.md    |  4 ++++
+ 4 files changed, 25 insertions(+), 43 deletions(-)
+
+diff --git a/client/src/KnowledgeGraph.jsx b/client/src/KnowledgeGraph.jsx
+index 75d14c5..0e36aec 100644
+--- a/client/src/KnowledgeGraph.jsx
++++ b/client/src/KnowledgeGraph.jsx
+@@ -468,28 +468,6 @@ export default function KnowledgeGraph({
+               }}
+               aria-label="キーワード関連図。右側の一覧からも知識を選択できます。"
+             >
+-              <defs>
+-                <radialGradient id="graph-globe-light" cx="35%" cy="30%">
+-                  <stop offset="0%" stopColor="#548d9d" stopOpacity=".14" />
+-                  <stop offset="85%" stopColor="#31546a" stopOpacity=".04" />
+-                  <stop offset="100%" stopColor="#66acb4" stopOpacity=".13" />
+-                </radialGradient>
+-              </defs>
+-              <g
+-                aria-hidden="true"
+-                className="network-globe-guide"
+-                transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
+-                pointerEvents="none"
+-              >
+-                <circle
+-                  cx="480"
+-                  cy="290"
+-                  r="238"
+-                  fill="url(#graph-globe-light)"
+-                />
+-                <ellipse cx="480" cy="290" rx="238" ry="80" fill="none" />
+-                <ellipse cx="480" cy="290" rx="90" ry="238" fill="none" />
+-              </g>
+               <g
+                 transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
+               >
+diff --git a/client/src/graphSpace.js b/client/src/graphSpace.js
+index bc1f6e0..f1c9578 100644
+--- a/client/src/graphSpace.js
++++ b/client/src/graphSpace.js
+@@ -1,20 +1,21 @@
+ // Genuine 3D coordinates, projected to SVG for accessible, dependency-free rendering.
+ export function layoutSpace(graph) {
+-  const golden = Math.PI * (3 - Math.sqrt(5));
+-  const nodes = graph.nodes.map((n, i) => {
+-    const y = 1 - (2 * (i + 0.5)) / Math.max(1, graph.nodes.length);
+-    const r = Math.sqrt(1 - y * y),
+-      angle = i * golden;
+-    return {
+-      ...n,
+-      x: 220 * r * Math.cos(angle),
+-      y: 220 * y,
+-      z: 220 * r * Math.sin(angle),
+-      radius: Math.min(12, 4 + Math.sqrt(n.frequency) * 1.1),
+-    };
+-  });
++  // Seed points throughout a volume, not on a sphere. Relationships shape the cloud.
++  const coordinate = (id, axis) => {
++    let hash = 2166136261;
++    for (const char of `${axis}:${id}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
++    hash ^= hash >>> 16;
++    hash = Math.imul(hash, 0x85ebca6b);
++    hash ^= hash >>> 13;
++    return ((hash >>> 0) / 4294967295 - .5) * 380;
++  };
++  const nodes = graph.nodes.map(n => ({
++    ...n,
++    x: coordinate(n.id, 'x'), y: coordinate(n.id, 'y'), z: coordinate(n.id, 'z'),
++    radius: Math.min(12, 4 + Math.sqrt(n.frequency) * 1.1),
++  }));
+   const lookup = new Map(nodes.map((n) => [n.id, n]));
+-  for (let step = 0; step < 140; step++) {
++  for (let step = 0; step < 220; step++) {
+     const forces = new Map(nodes.map((n) => [n.id, { x: 0, y: 0, z: 0 }]));
+     for (let i = 0; i < nodes.length; i++)
+       for (let j = i + 1; j < nodes.length; j++) {
+@@ -39,7 +40,7 @@ export function layoutSpace(graph) {
+         b = lookup.get(edge.target);
+       if (!a || !b) continue;
+       const d = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)),
+-        f = (d - 105) * 0.012;
++        f = (d - 90) * 0.012 * Math.min(2, Math.sqrt(edge.weight || 1));
+       for (const axis of ["x", "y", "z"]) {
+         const v = ((b[axis] - a[axis]) / d) * f;
+         forces.get(a.id)[axis] += v;
+@@ -47,14 +48,12 @@ export function layoutSpace(graph) {
+       }
+     }
+     for (const n of nodes) {
+-      const length = Math.max(1, Math.hypot(n.x, n.y, n.z));
++      // Gentle centering prevents drift; no target radius or spherical surface.
+       for (const axis of ["x", "y", "z"])
+-        n[axis] +=
+-          (forces.get(n.id)[axis] +
+-            (n[axis] / length) * (200 - length) * 0.018) *
+-          0.65;
++        n[axis] += (forces.get(n.id)[axis] - n[axis] * .003) * .65;
+     }
+   }
++
+   // Fit once, not after selection/dragging; retain depth rather than flattening.
+   const extent = Math.max(1, ...nodes.map((n) => Math.hypot(n.x, n.y, n.z)));
+   return new Map(
+diff --git a/client/src/style.css b/client/src/style.css
+index 076ab2c..2600131 100644
+--- a/client/src/style.css
++++ b/client/src/style.css
+@@ -3125,7 +3125,6 @@ header {
+ 
+ /* Spatial explorer: depth cues and explicit evidence review. */
+ .network-canvas .knowledge-graph {height:620px;min-height:0;}
+-.network-globe-guide {stroke:#719eae;stroke-width:.7;stroke-opacity:.16;}
+ .network-space-tools {position:absolute;z-index:2;left:22px;right:22px;top:66px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;color:#bfd6df;font-size:12px;}
+ .network-space-tools>span,.network-space-tools label {display:flex;align-items:center;gap:6px;}
+ .network-space-tools select {color:#d8e9ee;background:#1c3040;border:1px solid #42616f;border-radius:6px;padding:7px;max-width:180px;font-size:12px;}
+@@ -3153,3 +3152,5 @@ header {
+ .correction-error {margin:14px 0;padding:12px;background:#fff1ed;border:1px solid #edb4a8;border-radius:7px;color:#a13e2b;font-size:14px;line-height:1.7;}
+ .approval-setup {scroll-margin-top:24px;}
+ .approval-setup:focus {outline:2px solid #6daca8;outline-offset:3px;}
++
++.network-canvas .graph-node:hover > circle:not(.graph-hit-area):not(.graph-issue-ring) {filter:drop-shadow(0 0 5px #8bd4cf88);}
+diff --git a/docs/knowledge-graph-ui.md b/docs/knowledge-graph-ui.md
+index a3241f4..288232e 100644
+--- a/docs/knowledge-graph-ui.md
++++ b/docs/knowledge-graph-ui.md
+@@ -33,3 +33,7 @@ Before production deployment, verify graph overview, neighborhood navigation, tw
+ Saving a correction now explicitly opens and focuses the approval-route section. The button reads 保存して承認経路を設定. Failed saves show their server error beside the form instead of only at the page top. A reason-only edit is still rejected by the existing domain rule; the directive text, scope, or keywords must actually change. Successful saves remain drafts until the owner selects approvers and presses 申請.
+ 
+ Validation: production build and 42 existing tests passed; the added reason-only rejection / changed-content draft regression also passed separately. Browser acceptance remains pending due to the environment restriction noted above.
++
++## Organic spatial layout
++
++Removed the globe shell and guide ellipses. Nodes now start throughout a volume and settle through link attraction, repulsion, and gentle centering, without a target spherical radius. Camera rotation, depth cues, group dragging, and the evidence inspector remain available. Six graph tests and the production build passed for this layout change.
+-- 
+2.56.1
+
+
+From 69e1875892266d9757c3e10f7c85fe084a07fd2b Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Wed, 25 Nov 2026 12:34:53 +0900
+Subject: [PATCH 2/2] feat: animate node focus with first and second hop
+ context
+
+---
+ client/src/KnowledgeGraph.jsx    |  88 ++++++++++++++++++++++---
+ client/src/graphSpace.js         | 108 +++++++++++++++++++++++++++++--
+ docs/knowledge-graph-ui.md       |   6 ++
+ tests/graph-space.test.js        |  36 +++++++++++
+ tests/knowledge-graph.browser.js |   9 +--
+ 5 files changed, 225 insertions(+), 22 deletions(-)
+
+diff --git a/client/src/KnowledgeGraph.jsx b/client/src/KnowledgeGraph.jsx
+index 0e36aec..f1c4935 100644
+--- a/client/src/KnowledgeGraph.jsx
++++ b/client/src/KnowledgeGraph.jsx
+@@ -21,6 +21,7 @@ import {
+ import {
+   layoutSpace,
+   projectSpace,
++  focusSpace,
+   dragNeighborhood,
+   conflictEvidence,
+   evidenceForSelection,
+@@ -104,10 +105,16 @@ export default function KnowledgeGraph({
+       ),
+     [basePositions, overrides],
+   );
+-  const positions = useMemo(
+-    () => projectSpace(worldPositions, rotation),
+-    [worldPositions, rotation],
++  const targetPositions = useMemo(
++    () =>
++      focusSpace(
++        projectSpace(worldPositions, rotation),
++        projection.edges,
++        selected,
++      ),
++    [worldPositions, rotation, projection.edges, selected],
+   );
++  const positions = useFocusTransition(targetPositions, selected);
+   const evidence = useMemo(
+     () => conflictEvidence(visibleCards),
+     [visibleCards],
+@@ -169,6 +176,11 @@ export default function KnowledgeGraph({
+       });
+   }, [showCompare]);
+   function choose(id) {
++    if (id && !worldPositions.has(id)) {
++      setFocus(id);
++      setOverrides({});
++    }
++    setView({ x: 0, y: 0, scale: 1 });
+     setEvidenceLimit(8);
+     setSelected(id);
+     setEditing(false);
+@@ -480,7 +492,7 @@ export default function KnowledgeGraph({
+                       className={`graph-edge ${e.source === highlight || e.target === highlight ? "active" : highlight ? "distant" : ""}`}
+                       style={{
+                         opacity:
+-                          (e.source === highlight || e.target === highlight
++                          (selected ? 0.8 : e.source === highlight || e.target === highlight
+                             ? 0.9
+                             : highlight
+                               ? 0.04
+@@ -509,8 +521,11 @@ export default function KnowledgeGraph({
+                       transform={`translate(${p.x} ${p.y})`}
+                       className={`graph-node ${n.type} ${selected === n.id ? "selected" : ""} ${highlight && !active && !near ? "distant" : ""}`}
+                       style={{
+-                        opacity:
+-                          highlight && !active && !near ? 0.14 : p.opacity,
++                        opacity: selected
++                          ? p.opacity
++                          : highlight && !active && !near
++                            ? 0.14
++                            : p.opacity,
+                       }}
+                       role="button"
+                       tabIndex={0}
+@@ -541,7 +556,7 @@ export default function KnowledgeGraph({
+                         </circle>
+                       )}
+                       {(active ||
+-                        (!highlight && p.labelVisible) ||
++                        ((selected || !highlight) && p.labelVisible) ||
+                         (near && view.scale > 1.7)) && (
+                         <text y={p.radius + 18} textAnchor="middle">
+                           {short(n.label, 14)}
+@@ -891,7 +906,7 @@ function CorrectionForm({
+   const [reason, setReason] = useState(
+     card.pendingCorrection?.reason || comparisonReason,
+   );
+-  const [saveError,setSaveError]=useState("");
++  const [saveError, setSaveError] = useState("");
+   async function submit(event) {
+     event.preventDefault();
+     setSaveError("");
+@@ -907,7 +922,10 @@ function CorrectionForm({
+       reason,
+     });
+     if (result) complete();
+-    else setSaveError("保存できませんでした。入力内容と下記のエラーを確認してください。");
++    else
++      setSaveError(
++        "保存できませんでした。入力内容と下記のエラーを確認してください。",
++      );
+   }
+   return (
+     <form className="correction-form" onSubmit={submit}>
+@@ -952,7 +970,11 @@ function CorrectionForm({
+           required
+         />
+       </label>
+-      {(saveError || commandError) && <div role="alert" className="correction-error">{commandError || saveError}</div>}
++      {(saveError || commandError) && (
++        <div role="alert" className="correction-error">
++          {commandError || saveError}
++        </div>
++      )}
+       <div className="inspector-actions">
+         <button type="button" className="text-button" onClick={cancel}>
+           キャンセル
+@@ -968,3 +990,49 @@ function CorrectionForm({
+     </form>
+   );
+ }
++
++function useFocusTransition(target, selected) {
++  const [positions, setPositions] = useState(target);
++  const displayed = useRef(target),
++    previousSelection = useRef(selected);
++  useEffect(() => {
++    const animate =
++      previousSelection.current !== selected &&
++      !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
++    previousSelection.current = selected;
++    if (!animate) {
++      displayed.current = target;
++      setPositions(target);
++      return;
++    }
++    const from = displayed.current,
++      start = performance.now();
++    let frame;
++    function tick(now) {
++      const t = Math.min(1, (now - start) / 420),
++        ease = 1 - Math.pow(1 - t, 3);
++      const next = new Map(
++        [...target].map(([id, p]) => {
++          const old = from.get(id) || p;
++          return [
++            id,
++            {
++              ...p,
++              x: old.x + (p.x - old.x) * ease,
++              y: old.y + (p.y - old.y) * ease,
++              radius: old.radius + (p.radius - old.radius) * ease,
++              opacity: old.opacity + (p.opacity - old.opacity) * ease,
++            },
++          ];
++        }),
++      );
++      displayed.current = next;
++      setPositions(next);
++      if (t < 1) frame = requestAnimationFrame(tick);
++    }
++    frame = requestAnimationFrame(tick);
++    return () => cancelAnimationFrame(frame);
++  }, [target, selected]);
++  // A new neighborhood may replace nodes before the next effect runs.
++  return new Map([...target].map(([id, p]) => [id, positions.get(id) || p]));
++}
+diff --git a/client/src/graphSpace.js b/client/src/graphSpace.js
+index f1c9578..3851e6b 100644
+--- a/client/src/graphSpace.js
++++ b/client/src/graphSpace.js
+@@ -3,15 +3,18 @@ export function layoutSpace(graph) {
+   // Seed points throughout a volume, not on a sphere. Relationships shape the cloud.
+   const coordinate = (id, axis) => {
+     let hash = 2166136261;
+-    for (const char of `${axis}:${id}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
++    for (const char of `${axis}:${id}`)
++      hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+     hash ^= hash >>> 16;
+     hash = Math.imul(hash, 0x85ebca6b);
+     hash ^= hash >>> 13;
+-    return ((hash >>> 0) / 4294967295 - .5) * 380;
++    return ((hash >>> 0) / 4294967295 - 0.5) * 380;
+   };
+-  const nodes = graph.nodes.map(n => ({
++  const nodes = graph.nodes.map((n) => ({
+     ...n,
+-    x: coordinate(n.id, 'x'), y: coordinate(n.id, 'y'), z: coordinate(n.id, 'z'),
++    x: coordinate(n.id, "x"),
++    y: coordinate(n.id, "y"),
++    z: coordinate(n.id, "z"),
+     radius: Math.min(12, 4 + Math.sqrt(n.frequency) * 1.1),
+   }));
+   const lookup = new Map(nodes.map((n) => [n.id, n]));
+@@ -50,7 +53,7 @@ export function layoutSpace(graph) {
+     for (const n of nodes) {
+       // Gentle centering prevents drift; no target radius or spherical surface.
+       for (const axis of ["x", "y", "z"])
+-        n[axis] += (forces.get(n.id)[axis] - n[axis] * .003) * .65;
++        n[axis] += (forces.get(n.id)[axis] - n[axis] * 0.003) * 0.65;
+     }
+   }
+ 
+@@ -205,3 +208,98 @@ export function evidenceForSelection(evidence, node, card) {
+         a.card.directive.id.localeCompare(b.card.directive.id),
+     );
+ }
++
++// Camera-space focus lens: retain world coordinates while presenting one/two-hop context.
++export function focusSpace(points, edges, selected) {
++  const anchor = points.get(selected);
++  if (!anchor) return points;
++  const levels = new Map([[selected, 0]]);
++  for (let depth = 1; depth <= 2; depth++)
++    for (const edge of edges) {
++      if (levels.get(edge.source) === depth - 1 && !levels.has(edge.target))
++        levels.set(edge.target, depth);
++      if (levels.get(edge.target) === depth - 1 && !levels.has(edge.source))
++        levels.set(edge.source, depth);
++    }
++  const result = new Map(
++    [...points].map(([id, p]) => {
++      const level = levels.get(id) ?? 3;
++      if (id === selected)
++        return [
++          id,
++          {
++            ...p,
++            x: 480,
++            y: 290,
++            radius: Math.max(16, p.radius * 1.9),
++            opacity: 1,
++            focusLevel: 0,
++            labelVisible: true,
++          },
++        ];
++      let dx = p.x - anchor.x,
++        dy = p.y - anchor.y,
++        d = Math.hypot(dx, dy);
++      if (d < 1) {
++        dx = 1;
++        dy = 1;
++        d = Math.SQRT2;
++      }
++      const distance =
++        level === 1
++          ? 95 + 50 * Math.min(1, d / 240)
++          : level === 2
++            ? 170 + 40 * Math.min(1, d / 300)
++            : 270 + 55 * Math.min(1, d / 400);
++      return [
++        id,
++        {
++          ...p,
++          x: 480 + (dx / d) * distance,
++          y: 290 + (dy / d) * distance,
++          radius: p.radius * (level === 1 ? 1.15 : level === 2 ? 0.8 : 0.48),
++          opacity: level === 1 ? 0.94 : level === 2 ? 0.5 : 0.12,
++          focusLevel: level,
++          labelVisible: false,
++        },
++      ];
++    }),
++  );
++  for (let pass = 0; pass < 25; pass++) {
++    const entries = [...result];
++    for (let i = 0; i < entries.length; i++)
++      for (let j = i + 1; j < entries.length; j++) {
++        const [aid, a] = entries[i],
++          [bid, b] = entries[j];
++        if (a.focusLevel > 2 || b.focusLevel > 2) continue;
++        let dx = b.x - a.x,
++          dy = b.y - a.y,
++          d = Math.max(0.1, Math.hypot(dx, dy)),
++          min = a.radius + b.radius + 14;
++        if (d >= min) continue;
++        if (!dx && !dy) {
++          dx = 0.1;
++          dy = 0.2;
++        }
++        const shift = (min - d) * 0.24;
++        if (aid !== selected) {
++          a.x -= (dx / d) * shift;
++          a.y -= (dy / d) * shift;
++        }
++        if (bid !== selected) {
++          b.x += (dx / d) * shift;
++          b.y += (dy / d) * shift;
++        }
++      }
++  }
++  // Closest first-hop labels only; always retain the selected label.
++  let labels = 0;
++  for (const p of result.values())
++    if (p.focusLevel === 1 && labels++ < 7) p.labelVisible = true;
++  // Render the focal node last so background nodes cannot cover it.
++  return new Map(
++    [...result].sort(
++      (a, b) => Number(a[0] === selected) - Number(b[0] === selected),
++    ),
++  );
++}
+diff --git a/docs/knowledge-graph-ui.md b/docs/knowledge-graph-ui.md
+index 288232e..f05c25a 100644
+--- a/docs/knowledge-graph-ui.md
++++ b/docs/knowledge-graph-ui.md
+@@ -37,3 +37,9 @@ Validation: production build and 42 existing tests passed; the added reason-only
+ ## Organic spatial layout
+ 
+ Removed the globe shell and guide ellipses. Nodes now start throughout a volume and settle through link attraction, repulsion, and gentle centering, without a target spherical radius. Camera rotation, depth cues, group dragging, and the evidence inspector remain available. Six graph tests and the production build passed for this layout change.
++
++## Click-to-focus
++
++Clicking a node now animates it into the center and enlarges it over 420 ms. Direct neighbors remain close and readable, second-hop neighbors occupy a middle distance, and other nodes move outward, shrink, and fade. The focus lens does not mutate the underlying 3D coordinates. Selecting a record from the knowledge list opens its neighborhood if it is not on the current canvas. Clear selection to restore the context view. Reduced-motion preferences skip the animation. This replaces the earlier click-keeps-screen-position behavior.
++
++Seven graph tests passed, including focus centering, hop classification, context scaling and immutability. Production build passed. Interactive browser acceptance remains pending in this environment.
+diff --git a/tests/graph-space.test.js b/tests/graph-space.test.js
+index 0123bb6..63927b7 100644
+--- a/tests/graph-space.test.js
++++ b/tests/graph-space.test.js
+@@ -7,6 +7,7 @@ import {
+ } from "../client/src/knowledgeGraphModel.js";
+ import {
+   layoutSpace,
++  focusSpace,
+   projectSpace,
+   rotatePoint,
+   dragNeighborhood,
+@@ -99,3 +100,38 @@ test("extracts recorded issues and preserves resolution notices instead of inven
+   );
+   assert.deepEqual(evidenceForSelection(evidence, null), []);
+ });
++
++test("focus centers and enlarges selection, separates two hops, and leaves world data untouched", () => {
++  const p = new Map(
++    ["a", "b", "c", "d"].map((id, i) => [
++      id,
++      {
++        x: 100 + i * 80,
++        y: 120 + i * 15,
++        radius: 7,
++        opacity: 0.8,
++        label: "node",
++        frequency: 1,
++      },
++    ]),
++  );
++  const before = structuredClone(p),
++    edges = [
++      { source: "a", target: "b" },
++      { source: "b", target: "c" },
++    ];
++  const focused = focusSpace(p, edges, "a");
++  assert.equal(focused.get("a").x, 480);
++  assert.equal(focused.get("a").y, 290);
++  assert.ok(focused.get("a").radius > p.get("a").radius);
++  assert.equal(focused.get("b").focusLevel, 1);
++  assert.equal(focused.get("c").focusLevel, 2);
++  assert.equal(focused.get("d").focusLevel, 3);
++  assert.ok(
++    focused.get("b").opacity > focused.get("c").opacity &&
++      focused.get("c").opacity > focused.get("d").opacity,
++  );
++  assert.ok(focused.get("d").radius < p.get("d").radius);
++  assert.deepEqual(p, before);
++  assert.equal(focusSpace(p, edges, null), p);
++});
+diff --git a/tests/knowledge-graph.browser.js b/tests/knowledge-graph.browser.js
+index c5a9027..14409a1 100644
+--- a/tests/knowledge-graph.browser.js
++++ b/tests/knowledge-graph.browser.js
+@@ -92,15 +92,10 @@ test(
+       .getByRole("button", { name: "表示位置をリセット", exact: true })
+       .click();
+     await expect(page.getByLabel("ノードのドラッグ方法")).toHaveValue("group");
+-    const node = page.locator(".graph-node").first(),
+-      before = await node.getAttribute("transform");
++    const node = page.locator(".graph-node").first();
+     await node.focus();
+     await page.keyboard.press("Enter");
+-    assert.equal(
+-      await node.getAttribute("transform"),
+-      before,
+-      "selection must not move nodes",
+-    );
++    await expect(page.locator('.graph-node.selected')).toHaveAttribute('transform', 'translate(480 290)');
+     await page
+       .getByRole("button", { name: "このノードの周辺を表示", exact: true })
+       .click();
+-- 
+2.56.1
+

@@ -1,0 +1,837 @@
+From a369b4c1b9131da6795977cb0879d5c15725cfd3 Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 24 Nov 2026 19:50:19 +0900
+Subject: [PATCH] feat: add spatial graph navigation and conflict evidence
+ inspector
+
+---
+ client/src/KnowledgeGraph.jsx    | 261 +++++++++++++++++++++++++++++--
+ client/src/graphSpace.js         | 208 ++++++++++++++++++++++++
+ client/src/style.css             |  28 ++++
+ docs/knowledge-graph-ui.md       |  11 +-
+ tests/graph-space.test.js        | 101 ++++++++++++
+ tests/knowledge-graph.browser.js |  18 +++
+ 6 files changed, 609 insertions(+), 18 deletions(-)
+ create mode 100644 client/src/graphSpace.js
+ create mode 100644 tests/graph-space.test.js
+
+diff --git a/client/src/KnowledgeGraph.jsx b/client/src/KnowledgeGraph.jsx
+index f66f4f9..e24ef02 100644
+--- a/client/src/KnowledgeGraph.jsx
++++ b/client/src/KnowledgeGraph.jsx
+@@ -9,13 +9,22 @@ import {
+   X,
+   Focus,
+   History,
++  AlertTriangle,
++  RotateCcw,
++  Move,
+ } from "lucide-react";
+ import {
+   buildKnowledgeGraph,
+   projectGraph,
+-  layoutGraph,
+   terms,
+ } from "./knowledgeGraphModel.js";
++import {
++  layoutSpace,
++  projectSpace,
++  dragNeighborhood,
++  conflictEvidence,
++  evidenceForSelection,
++} from "./graphSpace.js";
+ export { buildKnowledgeGraph } from "./knowledgeGraphModel.js";
+ const W = 960,
+   H = 580,
+@@ -51,9 +60,12 @@ export default function KnowledgeGraph({
+     [editing, setEditing] = useState(false),
+     [compare, setCompare] = useState([]),
+     [showCompare, setShowCompare] = useState(false),
+-    [listPage, setListPage] = useState(0);
++    [listPage, setListPage] = useState(0),
++    [evidenceLimit, setEvidenceLimit] = useState(8);
+   const [view, setView] = useState({ x: 0, y: 0, scale: 1 }),
+     [overrides, setOverrides] = useState({});
++  const [rotation, setRotation] = useState({ yaw: 0, pitch: 0 }),
++    [dragMode, setDragMode] = useState("group");
+   const svg = useRef(null),
+     drag = useRef(null),
+     moved = useRef(false),
+@@ -82,12 +94,32 @@ export default function KnowledgeGraph({
+     [visibleCards],
+   );
+   const projection = useMemo(() => projectGraph(graph, focus), [graph, focus]);
+-  const basePositions = useMemo(() => layoutGraph(projection), [projection]);
+-  const positions = new Map(
+-    [...basePositions].map(([id, p]) => [id, { ...p, ...overrides[id] }]),
++  const basePositions = useMemo(() => layoutSpace(projection), [projection]);
++  const worldPositions = useMemo(
++    () =>
++      new Map(
++        [...basePositions].map(([id, p]) => [id, { ...p, ...overrides[id] }]),
++      ),
++    [basePositions, overrides],
++  );
++  const positions = useMemo(
++    () => projectSpace(worldPositions, rotation),
++    [worldPositions, rotation],
++  );
++  const evidence = useMemo(
++    () => conflictEvidence(visibleCards),
++    [visibleCards],
++  );
++  const issueIds = useMemo(
++    () => new Set(evidence.map((e) => e.card.id)),
++    [evidence],
+   );
+   const node = graph.nodes.find((n) => n.id === selected),
+     card = visibleCards.find((c) => c.id === selected);
++  const selectedEvidence = useMemo(
++    () => evidenceForSelection(evidence, node, card),
++    [evidence, node, card],
++  );
+   const related = useMemo(
+     () =>
+       node?.type === "keyword"
+@@ -116,6 +148,7 @@ export default function KnowledgeGraph({
+     setEditing(false);
+     setOverrides({});
+     setView({ x: 0, y: 0, scale: 1 });
++    setRotation({ yaw: 0, pitch: 0 });
+     setListPage(0);
+     setCompare([]);
+     setShowCompare(false);
+@@ -134,6 +167,7 @@ export default function KnowledgeGraph({
+       });
+   }, [showCompare]);
+   function choose(id) {
++    setEvidenceLimit(8);
+     setSelected(id);
+     setEditing(false);
+     setListPage(0);
+@@ -143,11 +177,13 @@ export default function KnowledgeGraph({
+     choose(id);
+     setOverrides({});
+     setView({ x: 0, y: 0, scale: 1 });
++    setRotation({ yaw: 0, pitch: 0 });
+   }
+   function overview() {
+     setFocus(null);
+     setOverrides({});
+     setView({ x: 0, y: 0, scale: 1 });
++    setRotation({ yaw: 0, pitch: 0 });
+   }
+   function point(e) {
+     const p = svg.current.createSVGPoint();
+@@ -179,7 +215,16 @@ export default function KnowledgeGraph({
+     if (e.button !== 0) return;
+     e.stopPropagation();
+     const p = point(e);
+-    drag.current = { id, p, view, pos: id ? positions.get(id) : null };
++    drag.current = {
++      id,
++      p,
++      view,
++      rotation,
++      points: worldPositions,
++      overrides,
++      pan: e.shiftKey,
++      single: dragMode === "single" || e.altKey,
++    };
+     moved.current = false;
+     svg.current.setPointerCapture(e.pointerId);
+   }
+@@ -191,15 +236,26 @@ export default function KnowledgeGraph({
+       dy = p.y - d.p.y;
+     if (Math.hypot(dx, dy) > 3) moved.current = true;
+     if (d.id)
+-      setOverrides((o) => ({
+-        ...o,
+-        [d.id]: {
+-          x: d.pos.x + dx / d.view.scale,
+-          y: d.pos.y + dy / d.view.scale,
+-        },
+-      }));
+-    else setView({ ...d.view, x: d.view.x + dx, y: d.view.y + dy });
++      setOverrides({
++        ...d.overrides,
++        ...dragNeighborhood(
++          d.points,
++          projection.edges,
++          d.id,
++          dx / d.view.scale,
++          dy / d.view.scale,
++          d.rotation,
++          d.single,
++        ),
++      });
++    else if (d.pan) setView({ ...d.view, x: d.view.x + dx, y: d.view.y + dy });
++    else
++      setRotation({
++        yaw: d.rotation.yaw + dx * 0.007,
++        pitch: clamp(d.rotation.pitch - dy * 0.007, -Math.PI / 2, Math.PI / 2),
++      });
+   }
++
+   function up(e) {
+     const d = drag.current;
+     if (d && !moved.current) {
+@@ -222,6 +278,10 @@ export default function KnowledgeGraph({
+           : v,
+     );
+   }
++  function compareEvidence(entry, other) {
++    setCompare([entry.card.id, other.id]);
++    setShowCompare(true);
++  }
+   function correction(c) {
+     choose(c.id);
+     setEditing(true);
+@@ -322,6 +382,62 @@ export default function KnowledgeGraph({
+               </span>
+             )}
+           </div>
++          <div className="network-space-tools">
++            <span>
++              <RotateCcw size={14} /> 3D · 空白をドラッグして回転
++            </span>
++            <label>
++              <Move size={14} />
++              <select
++                aria-label="ノードのドラッグ方法"
++                value={dragMode}
++                onChange={(e) => setDragMode(e.target.value)}
++              >
++                <option value="group">関連ノードも移動</option>
++                <option value="single">1 ノードだけ移動</option>
++              </select>
++            </label>
++            <div className="orbit-buttons">
++              <button
++                aria-label="左に回転"
++                onClick={() =>
++                  setRotation((r) => ({ ...r, yaw: r.yaw - 0.25 }))
++                }
++              >
++                ←
++              </button>
++              <button
++                aria-label="右に回転"
++                onClick={() =>
++                  setRotation((r) => ({ ...r, yaw: r.yaw + 0.25 }))
++                }
++              >
++                →
++              </button>
++              <button
++                aria-label="上に回転"
++                onClick={() =>
++                  setRotation((r) => ({
++                    ...r,
++                    pitch: clamp(r.pitch + 0.2, -Math.PI / 2, Math.PI / 2),
++                  }))
++                }
++              >
++                ↑
++              </button>
++              <button
++                aria-label="下に回転"
++                onClick={() =>
++                  setRotation((r) => ({
++                    ...r,
++                    pitch: clamp(r.pitch - 0.2, -Math.PI / 2, Math.PI / 2),
++                  }))
++                }
++              >
++                ↓
++              </button>
++            </div>
++          </div>
+           {!visibleCards.length ? (
+             <div className="empty">
+               <GitFork />
+@@ -350,6 +466,28 @@ export default function KnowledgeGraph({
+               }}
+               aria-label="キーワード関連図。右側の一覧からも知識を選択できます。"
+             >
++              <defs>
++                <radialGradient id="graph-globe-light" cx="35%" cy="30%">
++                  <stop offset="0%" stopColor="#548d9d" stopOpacity=".14" />
++                  <stop offset="85%" stopColor="#31546a" stopOpacity=".04" />
++                  <stop offset="100%" stopColor="#66acb4" stopOpacity=".13" />
++                </radialGradient>
++              </defs>
++              <g
++                aria-hidden="true"
++                className="network-globe-guide"
++                transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
++                pointerEvents="none"
++              >
++                <circle
++                  cx="480"
++                  cy="290"
++                  r="238"
++                  fill="url(#graph-globe-light)"
++                />
++                <ellipse cx="480" cy="290" rx="238" ry="80" fill="none" />
++                <ellipse cx="480" cy="290" rx="90" ry="238" fill="none" />
++              </g>
+               <g
+                 transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
+               >
+@@ -360,6 +498,14 @@ export default function KnowledgeGraph({
+                     <line
+                       key={JSON.stringify([e.source, e.target])}
+                       className={`graph-edge ${e.source === highlight || e.target === highlight ? "active" : highlight ? "distant" : ""}`}
++                      style={{
++                        opacity:
++                          (e.source === highlight || e.target === highlight
++                            ? 0.9
++                            : highlight
++                              ? 0.04
++                              : 0.22) * Math.min(a.opacity, b.opacity),
++                      }}
+                       x1={a.x}
+                       y1={a.y}
+                       x2={b.x}
+@@ -373,8 +519,8 @@ export default function KnowledgeGraph({
+                     </line>
+                   );
+                 })}
+-                {projection.nodes.map((n) => {
+-                  const p = positions.get(n.id),
++                {[...positions].map(([id, p]) => {
++                  const n = projection.nodes.find((n) => n.id === id),
+                     active = n.id === highlight,
+                     near = neighbors.has(n.id);
+                   return (
+@@ -382,6 +528,10 @@ export default function KnowledgeGraph({
+                       key={n.id}
+                       transform={`translate(${p.x} ${p.y})`}
+                       className={`graph-node ${n.type} ${selected === n.id ? "selected" : ""} ${highlight && !active && !near ? "distant" : ""}`}
++                      style={{
++                        opacity:
++                          highlight && !active && !near ? 0.14 : p.opacity,
++                      }}
+                       role="button"
+                       tabIndex={0}
+                       aria-label={`${n.label}、関連 ${n.frequency} 件`}
+@@ -403,6 +553,13 @@ export default function KnowledgeGraph({
+                         r={Math.max(16, p.radius + 5)}
+                       />
+                       <circle r={p.radius} />
++                      {(n.type === "knowledge"
++                        ? issueIds.has(n.id)
++                        : n.cardIds?.some((id) => issueIds.has(id))) && (
++                        <circle className="graph-issue-ring" r={p.radius + 5}>
++                          <title>食い違い・決着の記載あり</title>
++                        </circle>
++                      )}
+                       {(active ||
+                         (!highlight && p.labelVisible) ||
+                         (near && view.scale > 1.7)) && (
+@@ -438,6 +595,7 @@ export default function KnowledgeGraph({
+               aria-label="表示位置をリセット"
+               onClick={() => {
+                 setView({ x: 0, y: 0, scale: 1 });
++                setRotation({ yaw: 0, pitch: 0 });
+                 setOverrides({});
+               }}
+             >
+@@ -452,7 +610,10 @@ export default function KnowledgeGraph({
+                 ? " · 主な関連を表示"
+                 : ""}
+             </span>
+-            <span>ドラッグで移動 · ホイールで拡大</span>
++            <span>
++              空白：回転 · ノード：関連ごと移動 · Shift：平行移動 ·
++              ホイール：拡大
++            </span>
+           </div>
+         </section>
+         <aside
+@@ -491,6 +652,72 @@ export default function KnowledgeGraph({
+               </p>
+             </>
+           )}
++          {node && (
++            <section className="network-conflicts" aria-label="食い違いの確認">
++              <div className="conflict-title">
++                <AlertTriangle size={19} />
++                <h3>食い違い・確認ポイント</h3>
++                <b>{selectedEvidence.length}</b>
++              </div>
++              <p>
++                原文の記載を抽出しています。未解決かどうかは本文と後続の結論をご確認ください。
++              </p>
++              {!selectedEvidence.length && (
++                <div className="conflict-empty">
++                  明示的な食い違いの記載は見つかりませんでした。矛盾がないことを保証するものではありません。関連知識から手動でも比較できます。
++                </div>
++              )}
++              {selectedEvidence.slice(0, evidenceLimit).map((entry) => (
++                <article
++                  key={entry.card.id}
++                  className={entry.hasResolution ? "has-resolution" : ""}
++                >
++                  <div>
++                    <strong>{entry.card.directive.id}</strong>
++                    <span>
++                      {entry.hasResolution ? "決着の追記あり" : "要確認の記載"}
++                    </span>
++                  </div>
++                  <blockquote>{entry.snippets[0]}…</blockquote>
++                  {entry.hasResolution && (
++                    <details>
++                      <summary>後続の結論を読む</summary>
++                      <p>{entry.resolutionExcerpt}…</p>
++                    </details>
++                  )}
++                  <button
++                    className="text-button"
++                    onClick={() => choose(entry.card.id)}
++                  >
++                    この知識を読む
++                  </button>
++                  {entry.references.slice(0, 4).map((other) => (
++                    <button
++                      key={other.id}
++                      className="conflict-compare"
++                      onClick={() => compareEvidence(entry, other)}
++                    >
++                      {other.directive.id} と並べて確認 →
++                    </button>
++                  ))}
++                  {!entry.references.length && (
++                    <small>
++                      表示範囲内に対照先がありません。絞り込みを解除するか、関連知識から比較対象を選択してください。
++                    </small>
++                  )}
++                </article>
++              ))}
++              {selectedEvidence.length > evidenceLimit && (
++                <button
++                  className="conflict-compare"
++                  onClick={() => setEvidenceLimit((n) => n + 8)}
++                >
++                  さらに表示（残り {selectedEvidence.length - evidenceLimit}{" "}
++                  件）
++                </button>
++              )}
++            </section>
++          )}
+           {card && (
+             <>
+               <div className="inspector-badge">
+diff --git a/client/src/graphSpace.js b/client/src/graphSpace.js
+new file mode 100644
+index 0000000..bc1f6e0
+--- /dev/null
++++ b/client/src/graphSpace.js
+@@ -0,0 +1,208 @@
++// Genuine 3D coordinates, projected to SVG for accessible, dependency-free rendering.
++export function layoutSpace(graph) {
++  const golden = Math.PI * (3 - Math.sqrt(5));
++  const nodes = graph.nodes.map((n, i) => {
++    const y = 1 - (2 * (i + 0.5)) / Math.max(1, graph.nodes.length);
++    const r = Math.sqrt(1 - y * y),
++      angle = i * golden;
++    return {
++      ...n,
++      x: 220 * r * Math.cos(angle),
++      y: 220 * y,
++      z: 220 * r * Math.sin(angle),
++      radius: Math.min(12, 4 + Math.sqrt(n.frequency) * 1.1),
++    };
++  });
++  const lookup = new Map(nodes.map((n) => [n.id, n]));
++  for (let step = 0; step < 140; step++) {
++    const forces = new Map(nodes.map((n) => [n.id, { x: 0, y: 0, z: 0 }]));
++    for (let i = 0; i < nodes.length; i++)
++      for (let j = i + 1; j < nodes.length; j++) {
++        const a = nodes[i],
++          b = nodes[j],
++          dx = a.x - b.x,
++          dy = a.y - b.y,
++          dz = a.z - b.z;
++        const d = Math.max(1, Math.hypot(dx, dy, dz)),
++          f = Math.min(4, 1700 / (d * d));
++        for (const [axis, delta] of [
++          ["x", dx],
++          ["y", dy],
++          ["z", dz],
++        ]) {
++          forces.get(a.id)[axis] += (delta / d) * f;
++          forces.get(b.id)[axis] -= (delta / d) * f;
++        }
++      }
++    for (const edge of graph.edges) {
++      const a = lookup.get(edge.source),
++        b = lookup.get(edge.target);
++      if (!a || !b) continue;
++      const d = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z)),
++        f = (d - 105) * 0.012;
++      for (const axis of ["x", "y", "z"]) {
++        const v = ((b[axis] - a[axis]) / d) * f;
++        forces.get(a.id)[axis] += v;
++        forces.get(b.id)[axis] -= v;
++      }
++    }
++    for (const n of nodes) {
++      const length = Math.max(1, Math.hypot(n.x, n.y, n.z));
++      for (const axis of ["x", "y", "z"])
++        n[axis] +=
++          (forces.get(n.id)[axis] +
++            (n[axis] / length) * (200 - length) * 0.018) *
++          0.65;
++    }
++  }
++  // Fit once, not after selection/dragging; retain depth rather than flattening.
++  const extent = Math.max(1, ...nodes.map((n) => Math.hypot(n.x, n.y, n.z)));
++  return new Map(
++    nodes.map((n) => [
++      n.id,
++      {
++        ...n,
++        x: (n.x / extent) * 220,
++        y: (n.y / extent) * 220,
++        z: (n.z / extent) * 220,
++      },
++    ]),
++  );
++}
++export function rotatePoint(p, rotation) {
++  const cy = Math.cos(rotation.yaw),
++    sy = Math.sin(rotation.yaw),
++    cx = Math.cos(rotation.pitch),
++    sx = Math.sin(rotation.pitch);
++  const x = p.x * cy + p.z * sy,
++    z = -p.x * sy + p.z * cy;
++  return { x, y: p.y * cx - z * sx, z: p.y * sx + z * cx };
++}
++export function projectSpace(points, rotation) {
++  const projected = [...points]
++    .map(([id, p]) => {
++      const v = rotatePoint(p, rotation),
++        perspective = 800 / (800 - v.z);
++      return [
++        id,
++        {
++          ...p,
++          x: 480 + v.x * perspective,
++          y: 290 + v.y * perspective,
++          depth: v.z,
++          perspective,
++          radius: p.radius * perspective,
++          opacity: 0.32 + 0.68 * Math.max(0, Math.min(1, (v.z + 250) / 500)),
++        },
++      ];
++    })
++    .sort((a, b) => a[1].depth - b[1].depth);
++  const boxes = [];
++  for (const [, p] of [...projected].sort(
++    (a, b) => b[1].frequency - a[1].frequency,
++  )) {
++    const w = Math.min(180, [...p.label].length * 13),
++      box = { x: p.x - w / 2, y: p.y + p.radius + 5, w };
++    p.labelVisible =
++      boxes.length < 16 &&
++      !boxes.some(
++        (b) =>
++          Math.abs(b.y - box.y) < 27 &&
++          box.x < b.x + b.w + 12 &&
++          box.x + box.w + 12 > b.x,
++      );
++    if (p.labelVisible) boxes.push(box);
++  }
++  return new Map(projected);
++}
++// Move a complete one-hop neighborhood in the camera plane, preserving relative positions.
++export function dragNeighborhood(
++  points,
++  edges,
++  id,
++  dx,
++  dy,
++  rotation,
++  single = false,
++) {
++  const ids = new Set([id]);
++  if (!single)
++    for (const e of edges)
++      if (e.source === id || e.target === id) {
++        ids.add(e.source);
++        ids.add(e.target);
++      }
++  const p = points.get(id);
++  if (!p) return {};
++  const depth = rotatePoint(p, rotation).z,
++    scale = 800 / (800 - depth);
++  const x = dx / scale,
++    y = dy / scale;
++  const cy = Math.cos(rotation.yaw),
++    sy = Math.sin(rotation.yaw),
++    cx = Math.cos(rotation.pitch),
++    sx = Math.sin(rotation.pitch);
++  const delta = { x: cy * x + sy * sx * y, y: cx * y, z: sy * x - cy * sx * y };
++  return Object.fromEntries(
++    [...ids]
++      .filter((key) => points.has(key))
++      .map((key) => {
++        const n = points.get(key);
++        return [key, { x: n.x + delta.x, y: n.y + delta.y, z: n.z + delta.z }];
++      }),
++  );
++}
++
++// Evidence extraction, not semantic contradiction classification. Keep later resolutions visible.
++export function conflictEvidence(cards) {
++  const byDirective = new Map(
++    cards.filter((c) => c.directive).map((c) => [c.directive.id, c]),
++  );
++  return cards.flatMap((c) => {
++    if (!c.directive) return [];
++    const text = [c.directive.text, c.directive.note]
++      .filter(Boolean)
++      .join("\n");
++    const marker = /食い違い|未解決の矛盾|矛盾の疑い|未照合/g;
++    const hits = [...text.matchAll(marker)];
++    if (!hits.length) return [];
++    const snippets = hits
++      .slice(0, 3)
++      .map((m) =>
++        text
++          .slice(
++            Math.max(0, m.index - 25),
++            Math.min(text.length, m.index + 180),
++          )
++          .replace(/\*\*/g, ""),
++      );
++    const references = [...new Set(text.match(/\bdir-\d+\b/g) || [])]
++      .filter((id) => id !== c.directive.id)
++      .map((id) => byDirective.get(id))
++      .filter(Boolean);
++    return [
++      {
++        card: c,
++        snippets,
++        references,
++        hasResolution: /決着|解消済み|解決済み/.test(text),
++        resolutionExcerpt: (text.match(
++          /.{0,15}(?:決着|解消済み|解決済み)[\s\S]{0,200}/,
++        ) || [])[0]?.replace(/\*\*/g, ""),
++      },
++    ];
++  });
++}
++export function evidenceForSelection(evidence, node, card) {
++  if (!node) return [];
++  const ids = new Set(card ? [card.id] : node.cardIds || []);
++  return evidence
++    .filter(
++      (e) => ids.has(e.card.id) || e.references.some((c) => ids.has(c.id)),
++    )
++    .sort(
++      (a, b) =>
++        Number(a.hasResolution) - Number(b.hasResolution) ||
++        a.card.directive.id.localeCompare(b.card.directive.id),
++    );
++}
+diff --git a/client/src/style.css b/client/src/style.css
+index 5c4bd6d..b047c10 100644
+--- a/client/src/style.css
++++ b/client/src/style.css
+@@ -3122,3 +3122,31 @@ header {
+ .network-canvas .graph-node circle.graph-hit-area {fill:transparent;stroke:none;}
+ .network-workspace>* {min-width:0;}
+ @media(max-width:600px){.network-canvas .graph-controls{top:56px;}.network-breadcrumb{max-width:calc(100% - 44px);}.network-ledger select{min-width:0;}.network-comparison-bar>span{flex-basis:100%;}}
++
++/* Spatial explorer: depth cues and explicit evidence review. */
++.network-canvas .knowledge-graph {height:620px;min-height:0;}
++.network-globe-guide {stroke:#719eae;stroke-width:.7;stroke-opacity:.16;}
++.network-space-tools {position:absolute;z-index:2;left:22px;right:22px;top:66px;display:flex;align-items:center;gap:14px;flex-wrap:wrap;color:#bfd6df;font-size:12px;}
++.network-space-tools>span,.network-space-tools label {display:flex;align-items:center;gap:6px;}
++.network-space-tools select {color:#d8e9ee;background:#1c3040;border:1px solid #42616f;border-radius:6px;padding:7px;max-width:180px;font-size:12px;}
++.orbit-buttons {display:flex;gap:4px;}
++.orbit-buttons button {background:#1c3040;color:#d8e9ee;border:1px solid #42616f;border-radius:5px;cursor:pointer;width:26px;height:26px;}
++.network-canvas .graph-node circle.graph-issue-ring {fill:none;stroke:#efa575;stroke-width:1.4;stroke-dasharray:3 3;pointer-events:none;}
++.network-canvas .graph-node {transition:none;}
++.network-ledger {white-space:nowrap;flex-shrink:0;}
++.network-conflicts {margin:20px 0;padding:15px;border:1px solid #efd1ae;background:#fff9ef;border-radius:12px;}
++.conflict-title {display:flex;align-items:center;gap:7px;color:#94541d;}
++.network-inspector .conflict-title h3 {margin:0;font-size:16px;flex:1;}
++.conflict-title>b {padding:2px 7px;background:#f5ddbc;border-radius:6px;font-size:13px;}
++.network-conflicts>p,.conflict-empty {font-size:12px;line-height:1.7;color:#816549;}
++.network-conflicts article {padding:13px 0;border-top:1px solid #e9d7bf;}
++.network-conflicts article>div {display:flex;gap:8px;align-items:center;flex-wrap:wrap;}
++.network-conflicts article>div>span {font-size:11px;color:#93501b;background:#f7e5ce;padding:3px 6px;border-radius:4px;}
++.network-conflicts article.has-resolution>div>span {color:#506d68;background:#e5efeb;}
++.network-conflicts blockquote {font-size:13px;line-height:1.8;margin:10px 0;padding-left:10px;border-left:2px solid #d5a16b;overflow-wrap:anywhere;}
++.network-conflicts details {font-size:12px;line-height:1.7;margin:10px 0;color:#40685c;}
++.network-conflicts summary {cursor:pointer;}
++.network-conflicts small {display:block;font-size:12px;line-height:1.7;}
++.conflict-compare {width:100%;display:block;margin-top:8px;border:1px solid #d8b991;background:#fffdf8;color:#825322;border-radius:6px;padding:9px;text-align:left;font-size:13px;cursor:pointer;}
++@media(max-width:900px){.network-canvas .knowledge-graph{height:540px;}.network-canvas{min-height:540px;}.network-ledger{flex-shrink:1;}}
++@media(max-width:600px){.network-space-tools{top:108px;gap:8px;}.network-space-tools>span{display:none;}.network-canvas-footer{font-size:11px;}.network-canvas .knowledge-graph{height:570px;}.network-canvas{min-height:570px;}}
+diff --git a/docs/knowledge-graph-ui.md b/docs/knowledge-graph-ui.md
+index 16026bb..e62e710 100644
+--- a/docs/knowledge-graph-ui.md
++++ b/docs/knowledge-graph-ui.md
+@@ -13,8 +13,17 @@ The graph uses the imported ledger already stored in project state. No schema mi
+ 
+ ## Verification
+ 
+-- `npm test`: 39 tests passed, including graph limits/layout and existing correction approval/version preservation.
++- `npm test`: 42 tests passed, including graph limits/layout and existing correction approval/version preservation.
+ - `npm run build`: passed.
+ - `npm run test:graph:browser`: added full-ledger interaction coverage. Browser execution was blocked in the coding environment (`socket() failed: Operation not permitted`), so visual/mobile behavior still requires verification in an environment that permits Chromium. Set `CHROMIUM_PATH` if Chromium is not at `/usr/bin/chromium`.
+ 
+ Before production deployment, verify graph overview, neighborhood navigation, two-record comparison, correction draft creation, version history, and narrow-screen layout. This branch does not deploy to AWS.
++
++## Spatial interaction update
++
++- Background drag or arrow controls orbit the real 3D layout. Perspective, node size, depth ordering, and opacity communicate front/back position.
++- Node dragging defaults to moving its visible one-hop neighborhood as a group. Switch to single-node mode (or hold Alt) to reposition only one node. Shift-drag the background to pan; scroll to zoom; reset restores camera and positions.
++- Selecting a keyword or knowledge record shows an orange evidence panel above the regular details. It extracts explicit 食い違い / 未解決の矛盾 / 未照合 wording from effective directive text and notes; it is not an AI contradiction detector.
++- Records with later 決着 statements retain a separate resolution notice and excerpt. This flag means a conclusion was mentioned, not that every issue in the record is resolved.
++- Referenced directive IDs link to the existing side-by-side comparison, correction draft, and approval flow. Orange graph rings mean issue/resolution wording exists, not a confirmed unresolved contradiction.
++- New math tests verify actual depth, camera rotation, group movement preserving relative positions, single-node mode, and real-ledger resolution notices. Browser launch remains blocked by the execution environment; interactive visual acceptance is pending.
+diff --git a/tests/graph-space.test.js b/tests/graph-space.test.js
+new file mode 100644
+index 0000000..0123bb6
+--- /dev/null
++++ b/tests/graph-space.test.js
+@@ -0,0 +1,101 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import {
++  buildKnowledgeGraph,
++  projectGraph,
++} from "../client/src/knowledgeGraphModel.js";
++import {
++  layoutSpace,
++  projectSpace,
++  rotatePoint,
++  dragNeighborhood,
++  conflictEvidence,
++  evidenceForSelection,
++} from "../client/src/graphSpace.js";
++const cards = JSON.parse(
++  readFileSync(new URL("../docs/expert_directives.json", import.meta.url)),
++).directives.map((d) => ({ id: d.id, directive: d }));
++test("3D layout is stable, finite, depth sorted and changes perspective when orbiting", () => {
++  const g = projectGraph(buildKnowledgeGraph(cards)),
++    p = layoutSpace(g);
++  assert.deepEqual(p, layoutSpace(g));
++  assert.ok(
++    Math.max(...[...p.values()].map((n) => n.z)) -
++      Math.min(...[...p.values()].map((n) => n.z)) >
++      200,
++  );
++  const a = projectSpace(p, { yaw: 0, pitch: 0 }),
++    b = projectSpace(p, { yaw: 1, pitch: 0.4 });
++  assert.ok([...a].some(([id, v]) => Math.abs(v.x - b.get(id).x) > 10));
++  let depth = -Infinity;
++  for (const v of a.values()) {
++    assert.ok(v.depth >= depth);
++    depth = v.depth;
++    for (const n of [v.x, v.y, v.radius, v.perspective])
++      assert.ok(Number.isFinite(n));
++  }
++});
++test("group dragging preserves 3D relative positions and moves only direct neighbors", () => {
++  const p = new Map(
++    ["a", "b", "c", "d"].map((id, i) => [
++      id,
++      { x: i * 20, y: i * 5, z: 3 * i },
++    ]),
++  );
++  const edges = [
++      { source: "a", target: "b" },
++      { source: "b", target: "c" },
++    ],
++    rotation = { yaw: 0.7, pitch: 0.4 };
++  const result = dragNeighborhood(p, edges, "a", 30, 40, rotation);
++  assert.deepEqual(Object.keys(result).sort(), ["a", "b"]);
++  for (const axis of ["x", "y", "z"])
++    assert.ok(
++      Math.abs(
++        result.b[axis] - result.a[axis] - (p.get("b")[axis] - p.get("a")[axis]),
++      ) < 1e-8,
++    );
++  const delta = rotatePoint(
++    { x: result.a.x, y: result.a.y, z: result.a.z },
++    rotation,
++  );
++  assert.ok(
++    Math.abs(delta.x - 30) < 1e-8 &&
++      Math.abs(delta.y - 40) < 1e-8 &&
++      Math.abs(delta.z) < 1e-8,
++  );
++  assert.deepEqual(
++    Object.keys(dragNeighborhood(p, edges, "a", 30, 40, rotation, true)),
++    ["a"],
++  );
++});
++test("extracts recorded issues and preserves resolution notices instead of inventing conflicts", () => {
++  const evidence = conflictEvidence(cards);
++  const entry = evidence.find((e) => e.card.id === "dir-0075");
++  assert.ok(entry.hasResolution);
++  assert.ok(entry.references.some((c) => c.id === "dir-0128"));
++  assert.ok(entry.resolutionExcerpt.includes("決着"));
++  const g = buildKnowledgeGraph(cards),
++    node = g.nodes.find((n) => n.id === "keyword:注記");
++  assert.ok(
++    evidenceForSelection(evidence, node).some((e) => e.card.id === "dir-0075"),
++  );
++  assert.ok(
++    evidenceForSelection(
++      evidence,
++      { id: "dir-0128" },
++      cards.find((c) => c.id === "dir-0128"),
++    ).some((e) => e.card.id === "dir-0075"),
++  );
++  assert.equal(
++    conflictEvidence([
++      {
++        id: "plain",
++        directive: { id: "plain", text: "寸法を記載する。", topics: ["注記"] },
++      },
++    ]).length,
++    0,
++  );
++  assert.deepEqual(evidenceForSelection(evidence, null), []);
++});
+diff --git a/tests/knowledge-graph.browser.js b/tests/knowledge-graph.browser.js
+index 2c2dbc1..b2241f7 100644
+--- a/tests/knowledge-graph.browser.js
++++ b/tests/knowledge-graph.browser.js
+@@ -74,6 +74,24 @@ test(
+       path: "/tmp/abkp-graph-overview.png",
+       fullPage: true,
+     });
++    const firstId = await page
++      .locator(".graph-node")
++      .first()
++      .getAttribute("aria-label");
++    const initial = await page
++      .getByRole("button", { name: firstId, exact: true })
++      .getAttribute("transform");
++    await page.getByRole("button", { name: "右に回転", exact: true }).click();
++    assert.notEqual(
++      await page
++        .getByRole("button", { name: firstId, exact: true })
++        .getAttribute("transform"),
++      initial,
++    );
++    await page
++      .getByRole("button", { name: "表示位置をリセット", exact: true })
++      .click();
++    await expect(page.getByLabel("ノードのドラッグ方法")).toHaveValue("group");
+     const node = page.locator(".graph-node").first(),
+       before = await node.getAttribute("transform");
+     await node.focus();
+-- 
+2.56.1
+

@@ -1,0 +1,215 @@
+From fcc49571d814012dda1b03ccd5a90d23f71dd88c Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 24 Nov 2026 19:56:15 +0900
+Subject: [PATCH] fix: surface correction save errors and focus approval setup
+
+---
+ client/src/KnowledgeGraph.jsx     | 14 +++++++++++---
+ client/src/main.jsx               | 17 ++++++++++-------
+ client/src/style.css              |  3 +++
+ docs/knowledge-graph-ui.md        |  6 ++++++
+ tests/correction-feedback.test.js | 15 +++++++++++++++
+ tests/knowledge-graph.browser.js  |  4 +++-
+ 6 files changed, 48 insertions(+), 11 deletions(-)
+ create mode 100644 tests/correction-feedback.test.js
+
+diff --git a/client/src/KnowledgeGraph.jsx b/client/src/KnowledgeGraph.jsx
+index e24ef02..75d14c5 100644
+--- a/client/src/KnowledgeGraph.jsx
++++ b/client/src/KnowledgeGraph.jsx
+@@ -51,6 +51,8 @@ export default function KnowledgeGraph({
+   command,
+   busy,
+   open,
++  commandError,
++  onCorrectionSaved,
+ }) {
+   const [query, setQuery] = useState(""),
+     [batch, setBatch] = useState(""),
+@@ -781,7 +783,8 @@ export default function KnowledgeGraph({
+                   command={command}
+                   busy={busy}
+                   cancel={() => setEditing(false)}
+-                  complete={() => open(card.id)}
++                  complete={() => (onCorrectionSaved || open)(card.id)}
++                  commandError={commandError}
+                   comparisonReason={
+                     compared.length === 2
+                       ? `関連知識 ${compared.map((c) => c.directive.id).join(" / ")} の食い違いを確認：\n`
+@@ -901,6 +904,7 @@ function CorrectionForm({
+   cancel,
+   complete,
+   comparisonReason = "",
++  commandError,
+ }) {
+   const directive = card.pendingCorrection?.directive || card.directive;
+   const [text, setText] = useState(directive.text);
+@@ -909,8 +913,10 @@ function CorrectionForm({
+   const [reason, setReason] = useState(
+     card.pendingCorrection?.reason || comparisonReason,
+   );
++  const [saveError,setSaveError]=useState("");
+   async function submit(event) {
+     event.preventDefault();
++    setSaveError("");
+     const result = await command("correct", {
+       id: card.id,
+       version: card.version,
+@@ -923,12 +929,13 @@ function CorrectionForm({
+       reason,
+     });
+     if (result) complete();
++    else setSaveError("保存できませんでした。入力内容と下記のエラーを確認してください。");
+   }
+   return (
+     <form className="correction-form" onSubmit={submit}>
+       <h3>修正案を作成</h3>
+       <p className="muted">
+-        保存後は草案になります。最終承認が完了すると台帳原文へ反映されます。
++        保存後、承認経路の設定へ進みます。最終承認が完了すると台帳原文へ反映されます。修正理由だけでなく、本文・適用範囲・キーワードのいずれかを変更してください。
+       </p>
+       <label>
+         修正後の指示
+@@ -967,6 +974,7 @@ function CorrectionForm({
+           required
+         />
+       </label>
++      {(saveError || commandError) && <div role="alert" className="correction-error">{commandError || saveError}</div>}
+       <div className="inspector-actions">
+         <button type="button" className="text-button" onClick={cancel}>
+           キャンセル
+@@ -976,7 +984,7 @@ function CorrectionForm({
+           disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}
+         >
+           <Check size={16} />
+-          修正案を保存
++          保存して承認経路を設定
+         </button>
+       </div>
+     </form>
+diff --git a/client/src/main.jsx b/client/src/main.jsx
+index c266d63..976227c 100644
+--- a/client/src/main.jsx
++++ b/client/src/main.jsx
+@@ -1,4 +1,4 @@
+-import React, { useState, useEffect } from 'react';
++import React, { useState, useEffect, useRef } from 'react';
+ import { createRoot } from 'react-dom/client';
+ import { startRegistration, startAuthentication, browserSupportsWebAuthn } from '@simplewebauthn/browser';
+ import { LayoutDashboard, Plus, Inbox, Layers, Database, ShieldCheck, Search, ArrowRight, ChevronRight, Check, FileText, MessageSquare, PenTool, Image, Upload, LogOut, Menu, X, History, ArrowUp, ArrowDown, RefreshCw, AlertCircle, BookOpen, Download, Lock, CheckCircle2, GitFork } from 'lucide-react';
+@@ -87,12 +87,13 @@ function PersonalSettings({ user, logout, busy, refresh, run, config }) {
+ }
+ function App() {
+     const [importedDirectiveIds, setImportedDirectiveIds] = useState(null);
++    const [approvalTarget, setApprovalTarget] = useState(null);
+     const [config, setConfig] = useState(null), [data, setData] = useState(null), [page, setPage] = useState(new URLSearchParams(location.search).has('state') ? 'profile' : 'dashboard'), [selected, setSelected] = useState(null), [error, setError] = useState(''), [notice, setNotice] = useState(''), [busy, setBusy] = useState(false), [menu, setMenu] = useState(false), [query, setQuery] = useState('');
+     async function refresh() { const d = await request('/state'); setData(d); return d; }
+     useEffect(() => { sessionStorage.removeItem('app-token'); const expired = () => setData(null); window.addEventListener('session-expired', expired); request('/config').then(async c => { if (c.localAuthBypass) await refresh(); else if (!c.demo) { if (API && new URL(API, location.origin).origin !== location.origin) throw new Error('パスキー認証には同一オリジンのフロントエンドとAPIが必要です。VITE_API_URLを空にしてください。'); sessionStorage.removeItem('demo-token'); const current = await session(); if (current.authenticated) await refresh(); } else if (sessionStorage.getItem('demo-token')) try { await refresh(); } catch { sessionStorage.removeItem('demo-token'); } setConfig(c); }).catch(e => setError(e.message)); return () => window.removeEventListener('session-expired', expired); }, []);
+     async function run(fn) { setError(''); setBusy(true); try { return await fn(); } catch (e) { setError(e.message); return null; } finally { setBusy(false); } }
+     async function command(command, payload) { return run(async () => { const r = await request('/commands', { method: 'POST', body: JSON.stringify({ command, payload, revision: data.revision }) }); await refresh(); if (command !== 'import_directives') { setNotice('保存しました'); setTimeout(() => setNotice(''), 2500); } return r; }); }
+-    function navigate(p, directiveIds = null) { setPage(p); setSelected(null); setMenu(false); setQuery(''); setError(''); setImportedDirectiveIds(directiveIds); }
++    function navigate(p, directiveIds = null) { setApprovalTarget(null); setPage(p); setSelected(null); setMenu(false); setQuery(''); setError(''); setImportedDirectiveIds(directiveIds); }
+     async function logout() { await run(async () => { await request(config.demo ? '/logout' : '/auth/logout', { method: 'POST', body: '{}' }); sessionStorage.removeItem('demo-token'); clearSession(); setData(null); }); }
+     if (!config) return <div className="loading"><Layers size={32} /><p>{error || 'ワークスペースを準備しています…'}</p><button onClick={() => location.reload()}>再試行</button></div>;
+     if (!data) { const LoginForm = !config.demo && !enrollmentToken ? EmployeeLogin : Login; return <LoginForm config={config} error={error} busy={busy} run={run} login={body => run(async () => { if (config.demo) { const result = await request('/login', { method: 'POST', body: JSON.stringify(body) }); sessionStorage.setItem('demo-token', result.token); } else if (body.token) { await addPasskey(body.token, body.name); enrollmentToken = ''; } else await passkeyLogin(); await refresh(); })} />; }
+@@ -101,10 +102,10 @@ function App() {
+     const title = page === 'profile' ? '個人設定' : nav.find(n => n[0] === page)?.[2] || 'ホーム';
+     return <div className="shell"><aside className={menu ? 'sidebar open' : 'sidebar'}><a className="brand" onClick={() => navigate('dashboard')}><span className="brand-icon"><Layers /></span><span>設計ナレッジ</span></a><div className="workspace-tag"><span className="org">設</span><div>設計事業部<small>共有ワークスペース</small></div><ChevronRight size={16} /></div><nav>{nav.map(([id, Icon, label, count]) => <button key={id} className={page === id ? 'active' : ''} onClick={() => navigate(id)}><Icon size={19} /><span>{label}</span>{!!count && <b>{count}</b>}</button>)}</nav><div className="sidebar-bottom"><button className="profile" onClick={() => navigate('profile')}><span className="avatar">{user.name[0]}</span><span>{user.name}<small>{roles[user.role]} · 個人設定</small></span><ChevronRight size={16} /></button></div></aside>{menu && <div className="scrim" onClick={() => setMenu(false)} />}
+         <main><header><div className="crumb"><button className="mobile-menu icon-button" onClick={() => setMenu(!menu)} aria-label="メニュー"><Menu /></button><span>設計事業部</span><ChevronRight size={14} /><strong>{title}</strong></div><div className="header-right"><span className="mode-dot" />{config.demo ? 'DEMO' : '接続済み'}<button className="icon-button" onClick={() => run(refresh)} aria-label="再読み込み"><RefreshCw size={16} /></button><button type="button" className="avatar small profile-avatar" aria-label="個人設定を開く" onClick={() => navigate('profile')}>{user.name[0]}</button></div></header><div className="content">{error && <div role="alert" className="alert"><AlertCircle size={18} />{error}<button onClick={() => setError('')} aria-label="閉じる"><X size={16} /></button></div>}{notice && <div role="status" className="toast"><Check size={16} />{notice}</div>}
+-            {card ? <Detail key={card.id} c={card} s={s} users={users} user={user} command={command} busy={busy} back={() => setSelected(null)} /> :
++            {card ? <Detail focusApproval={approvalTarget === card.id} key={card.id} c={card} s={s} users={users} user={user} command={command} busy={busy} back={() => { setSelected(null); setApprovalTarget(null); }} /> :
+                 page === 'profile' ? <PersonalSettings user={user} logout={logout} busy={busy} refresh={refresh} run={run} config={config} /> : page === 'new' ? <Create users={users} user={user} s={s} command={command} busy={busy} showCards={ids => navigate('cards', ids)} showGraph={ids => navigate('graph', ids)} open={id => { setSelected(id); setPage('cards'); }} /> :
+                     page === 'dashboard' ? <Workbench s={s} user={user} users={users} mine={mine} pending={pending} open={setSelected} navigate={navigate} /> :
+-                        page === 'graph' ? <KnowledgeGraph imports={s.directiveImports || []} raw={s.raw} cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
++                        page === 'graph' ? <KnowledgeGraph commandError={error} onCorrectionSaved={id => { setApprovalTarget(id); setSelected(id); }} imports={s.directiveImports || []} raw={s.raw} cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
+                         ['cards', 'reviews', 'core'].includes(page) ? <>
+                             <div className="page-heading"><div><h1>{title}</h1></div></div>
+                             {page === 'cards' && importedDirectiveIds && <div className="hint import-filter"><span>今回の台帳に含まれるカードを表示中</span><button type="button" className="text-button" onClick={() => setImportedDirectiveIds(null)}>絞り込みを解除</button></div>}
+@@ -226,7 +227,9 @@ function Fields({ c, batch }) {
+     if (c.directive) return <><DirectiveFields directive={c.directive} batch={batch} />{c.limits && <dl className="fields"><dt>追加資料・確認結果</dt><dd>{c.limits}</dd></dl>}</>;
+     return <dl className="fields">{[['使える条件', c.conditions], ['判断・対処', c.action], ['判断理由', c.rationale], ['根拠', c.evidence], ['適用限界・未確認', c.limits]].map(([k, v]) => <React.Fragment key={k}><dt>{k}</dt><dd>{v}</dd></React.Fragment>)}</dl>;
+ }
+-function Detail({ c, s, users, user, command, busy, back }) {
++function Detail({ c, s, users, user, command, busy, back, focusApproval = false }) {
++    const approvalSection = useRef(null);
++    useEffect(() => { if (focusApproval && c.status === "draft") { approvalSection.current?.scrollIntoView({ block: "start" }); approvalSection.current?.focus({ preventScroll: true }); } }, [focusApproval, c.id, c.status]);
+     const [reason, setReason] = useState(''), [supplement, setSupplement] = useState('');
+     const [importance, setImportance] = useState(c.importance), [priority, setPriority] = useState(c.priority), [category, setCategory] = useState(c.category);
+     const reviewer = users.find(member => member.id === c.owner && isApprover(member))?.id || users.find(isApprover)?.id || '';
+@@ -255,8 +258,8 @@ function Detail({ c, s, users, user, command, busy, back }) {
+             <div className="decision-actions"><button className="danger" disabled={busy || !reason.trim()} onClick={() => command('decide', { id: c.id, version: c.version, decision: 'reject', reason })}>却下</button><button className="secondary" disabled={busy || !reason.trim()} onClick={() => command('decide', { id: c.id, version: c.version, decision: 'return', reason })}>差戻し</button><button className="primary" disabled={busy} onClick={() => command('decide', { id: c.id, version: c.version, decision: 'approve', importance, priority, category })}><Check size={17} />承認</button></div>
+         </section>}
+         {c.status === 'review' && !can && <div className="hint">{c.votes.includes(user.id) ? '承認済み · 他の担当者の確認待ち' : '担当者の確認待ち'}</div>}
+-        {c.owner === user.id && ['draft', 'returned'].includes(c.status) && <section className="panel">
+-            <h2>承認経路を設定して申請</h2>
++        {c.owner === user.id && ['draft', 'returned'].includes(c.status) && <section ref={approvalSection} tabIndex={-1} className="panel approval-setup" aria-label="承認経路の設定">
++            <h2>承認経路を設定して申請</h2>{focusApproval && <p className="hint">修正案を保存しました。次に担当者を選択し、「申請」を押してください。まだ承認依頼は送信されていません。</p>}
+             {!c.directive && c.status === 'draft' && c.resolved && <label>課題の候補<select value={c.problem} disabled={busy} onChange={e => command('candidate', { id: c.id, version: c.version, problem: e.target.value })}><option>変更の影響範囲</option><option>図面の更新管理</option><option value="hold">どちらでもない・保留</option></select></label>}
+             {!c.resolved && <div className="hint">抽出未接続：サンプルでお試しください。</div>}
+             <RouteEditor route={route} setRoute={setRoute} users={users.filter(u => isApprover(u))} />
+diff --git a/client/src/style.css b/client/src/style.css
+index b047c10..076ab2c 100644
+--- a/client/src/style.css
++++ b/client/src/style.css
+@@ -3150,3 +3150,6 @@ header {
+ .conflict-compare {width:100%;display:block;margin-top:8px;border:1px solid #d8b991;background:#fffdf8;color:#825322;border-radius:6px;padding:9px;text-align:left;font-size:13px;cursor:pointer;}
+ @media(max-width:900px){.network-canvas .knowledge-graph{height:540px;}.network-canvas{min-height:540px;}.network-ledger{flex-shrink:1;}}
+ @media(max-width:600px){.network-space-tools{top:108px;gap:8px;}.network-space-tools>span{display:none;}.network-canvas-footer{font-size:11px;}.network-canvas .knowledge-graph{height:570px;}.network-canvas{min-height:570px;}}
++.correction-error {margin:14px 0;padding:12px;background:#fff1ed;border:1px solid #edb4a8;border-radius:7px;color:#a13e2b;font-size:14px;line-height:1.7;}
++.approval-setup {scroll-margin-top:24px;}
++.approval-setup:focus {outline:2px solid #6daca8;outline-offset:3px;}
+diff --git a/docs/knowledge-graph-ui.md b/docs/knowledge-graph-ui.md
+index e62e710..a3241f4 100644
+--- a/docs/knowledge-graph-ui.md
++++ b/docs/knowledge-graph-ui.md
+@@ -27,3 +27,9 @@ Before production deployment, verify graph overview, neighborhood navigation, tw
+ - Records with later 決着 statements retain a separate resolution notice and excerpt. This flag means a conclusion was mentioned, not that every issue in the record is resolved.
+ - Referenced directive IDs link to the existing side-by-side comparison, correction draft, and approval flow. Orange graph rings mean issue/resolution wording exists, not a confirmed unresolved contradiction.
+ - New math tests verify actual depth, camera rotation, group movement preserving relative positions, single-node mode, and real-ledger resolution notices. Browser launch remains blocked by the execution environment; interactive visual acceptance is pending.
++
++## Correction save handoff
++
++Saving a correction now explicitly opens and focuses the approval-route section. The button reads 保存して承認経路を設定. Failed saves show their server error beside the form instead of only at the page top. A reason-only edit is still rejected by the existing domain rule; the directive text, scope, or keywords must actually change. Successful saves remain drafts until the owner selects approvers and presses 申請.
++
++Validation: production build and 42 existing tests passed; the added reason-only rejection / changed-content draft regression also passed separately. Browser acceptance remains pending due to the environment restriction noted above.
+diff --git a/tests/correction-feedback.test.js b/tests/correction-feedback.test.js
+new file mode 100644
+index 0000000..76463eb
+--- /dev/null
++++ b/tests/correction-feedback.test.js
+@@ -0,0 +1,15 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {emptyState,apply,demoUsers} from '../shared/domain.js';
++test('reason alone cannot create a correction, while a content change creates a draft awaiting route setup',()=>{
++ const s=emptyState(),actor=demoUsers[0];
++ const directive={id:'dir-test',kind:'rule',text:'元の指示',scope:'テスト',topics:['確認'],source:'テスト'};
++ apply(s,actor,demoUsers,'import_directives',{ledger:JSON.stringify({directives:[directive]}),consent:true});
++ const c=s.cards[0],before=structuredClone(c);
++ const payload={id:c.id,version:c.version,text:directive.text,scope:directive.scope,keywords:directive.topics,reason:'内容を確認する'};
++ assert.throws(()=>apply(s,actor,demoUsers,'correct',payload),/現在の内容と同じ/);
++ assert.deepEqual(c,before);
++ apply(s,actor,demoUsers,'correct',{...payload,text:'変更後の指示'});
++ assert.equal(c.status,'draft');assert.deepEqual(c.route,[]);
++ assert.equal(c.directive.text,'元の指示');assert.equal(c.pendingCorrection.directive.text,'変更後の指示');
++});
+diff --git a/tests/knowledge-graph.browser.js b/tests/knowledge-graph.browser.js
+index b2241f7..c5a9027 100644
+--- a/tests/knowledge-graph.browser.js
++++ b/tests/knowledge-graph.browser.js
+@@ -131,9 +131,11 @@ test(
+       .getByLabel("修正後の指示", { exact: true })
+       .fill("テスト用の修正内容。承認後にのみ反映する。");
+     await page
+-      .getByRole("button", { name: "修正案を保存", exact: true })
++      .getByRole("button", { name: "保存して承認経路を設定", exact: true })
+       .click();
+     await expect(page.locator(".correction-preview")).toBeVisible();
++  await expect(page.getByRole("region",{name:"承認経路の設定"})).toBeFocused();
++  await expect(page.getByRole("heading",{name:"承認経路を設定して申請"})).toBeInViewport();
+     await page
+       .getByRole("navigation")
+       .getByRole("button", { name: "知識ネットワーク", exact: true })
+-- 
+2.56.1
+

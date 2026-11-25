@@ -1,0 +1,1587 @@
+From 3d621182a4058b1146640e90fa6aded8e649b42c Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 24 Nov 2026 19:38:14 +0900
+Subject: [PATCH] feat: redesign ledger graph exploration and correction
+ comparison
+
+---
+ client/src/KnowledgeGraph.jsx     | 1028 +++++++++++++++++++++--------
+ client/src/knowledgeGraphModel.js |  173 +++++
+ client/src/main.jsx               |    2 +-
+ client/src/style.css              |   59 ++
+ docs/knowledge-graph-ui.md        |   20 +
+ package.json                      |    5 +-
+ tests/knowledge-graph.browser.js  |  144 ++++
+ tests/knowledge-graph.test.js     |   60 ++
+ 8 files changed, 1209 insertions(+), 282 deletions(-)
+ create mode 100644 client/src/knowledgeGraphModel.js
+ create mode 100644 docs/knowledge-graph-ui.md
+ create mode 100644 tests/knowledge-graph.browser.js
+ create mode 100644 tests/knowledge-graph.test.js
+
+diff --git a/client/src/KnowledgeGraph.jsx b/client/src/KnowledgeGraph.jsx
+index 99689af..f66f4f9 100644
+--- a/client/src/KnowledgeGraph.jsx
++++ b/client/src/KnowledgeGraph.jsx
+@@ -1,287 +1,757 @@
+-import React, { useMemo, useRef, useState } from 'react';
+-import { ArrowRight, Check, GitFork, Search, ZoomIn, ZoomOut } from 'lucide-react';
+-
+-const WIDTH = 960;
+-const HEIGHT = 580;
+-const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+-const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+-const keywordLabel = value => String(value).replace(/\s+/g, ' ').trim();
+-const stableNumber = value => [...String(value)].reduce((total, char) => ((total * 31) + char.charCodeAt(0)) >>> 0, 0);
+-
+-export function buildKnowledgeGraph(cards) {
+-    const knowledge = cards.filter(card => card.directive);
+-    const keywordMap = new Map();
+-    const edges = [];
+-    knowledge.forEach(card => {
+-        const keywords = [...new Set([...(card.directive.topics || []), ...(card.directive.match || [])].map(keywordLabel).filter(Boolean))];
+-        keywords.forEach(label => {
+-            if (!keywordMap.has(label)) keywordMap.set(label, { id: `keyword:${label}`, type: 'keyword', label, cardIds: [] });
+-            keywordMap.get(label).cardIds.push(card.id);
+-            edges.push({ source: `keyword:${label}`, target: card.id });
+-        });
++import React, { useEffect, useMemo, useRef, useState } from "react";
++import {
++  Check,
++  GitFork,
++  Search,
++  ZoomIn,
++  ZoomOut,
++  Maximize2,
++  X,
++  Focus,
++  History,
++} from "lucide-react";
++import {
++  buildKnowledgeGraph,
++  projectGraph,
++  layoutGraph,
++  terms,
++} from "./knowledgeGraphModel.js";
++export { buildKnowledgeGraph } from "./knowledgeGraphModel.js";
++const W = 960,
++  H = 580,
++  clamp = (v, a, b) => Math.max(a, Math.min(b, v));
++const short = (s, n = 48) =>
++  [...String(s || "")].slice(0, n).join("") +
++  ([...String(s || "")].length > n ? "…" : "");
++const status = (c) =>
++  c.pendingCorrection
++    ? "修正案あり"
++    : {
++        core: "承認済み",
++        review: "承認中",
++        returned: "差戻し",
++        rejected: "却下",
++      }[c.status] || "草案";
++export default function KnowledgeGraph({
++  cards,
++  imports = [],
++  raw = [],
++  directiveIds,
++  clearFilter,
++  user,
++  command,
++  busy,
++  open,
++}) {
++  const [query, setQuery] = useState(""),
++    [batch, setBatch] = useState(""),
++    [selected, setSelected] = useState(null),
++    [focus, setFocus] = useState(null),
++    [hover, setHover] = useState(null),
++    [editing, setEditing] = useState(false),
++    [compare, setCompare] = useState([]),
++    [showCompare, setShowCompare] = useState(false),
++    [listPage, setListPage] = useState(0);
++  const [view, setView] = useState({ x: 0, y: 0, scale: 1 }),
++    [overrides, setOverrides] = useState({});
++  const svg = useRef(null),
++    drag = useRef(null),
++    moved = useRef(false),
++    inspector = useRef(null),
++    comparisonPanel = useRef(null);
++  const batchByRaw = useMemo(
++    () => new Map(raw.map((r) => [r.id, r.source?.batchId])),
++    [raw],
++  );
++  const visibleCards = useMemo(
++    () =>
++      cards.filter(
++        (c) =>
++          c.directive &&
++          (!directiveIds || directiveIds.has(c.directive.id)) &&
++          (!batch || batchByRaw.get(c.rawId) === batch) &&
++          [c.directive.id, c.directive.text, c.directive.scope, ...terms(c)]
++            .join(" ")
++            .toLowerCase()
++            .includes(query.trim().toLowerCase()),
++      ),
++    [cards, directiveIds, batch, batchByRaw, query],
++  );
++  const graph = useMemo(
++    () => buildKnowledgeGraph(visibleCards),
++    [visibleCards],
++  );
++  const projection = useMemo(() => projectGraph(graph, focus), [graph, focus]);
++  const basePositions = useMemo(() => layoutGraph(projection), [projection]);
++  const positions = new Map(
++    [...basePositions].map(([id, p]) => [id, { ...p, ...overrides[id] }]),
++  );
++  const node = graph.nodes.find((n) => n.id === selected),
++    card = visibleCards.find((c) => c.id === selected);
++  const related = useMemo(
++    () =>
++      node?.type === "keyword"
++        ? visibleCards.filter((c) => node.cardIds.includes(c.id))
++        : card
++          ? visibleCards.filter(
++              (c) =>
++                c.id !== card.id &&
++                terms(c).some((t) => terms(card).includes(t)),
++            )
++          : visibleCards,
++    [node, card, visibleCards],
++  );
++  const highlight = hover || selected,
++    neighbors = new Set(
++      projection.edges
++        .filter((e) => e.source === highlight || e.target === highlight)
++        .flatMap((e) => [e.source, e.target]),
++    );
++  const compared = cards.filter((c) => compare.includes(c.id));
++  const canEdit = (c) =>
++    c?.owner === user.id && ["draft", "returned", "core"].includes(c.status);
++  useEffect(() => {
++    setSelected(null);
++    setFocus(null);
++    setEditing(false);
++    setOverrides({});
++    setView({ x: 0, y: 0, scale: 1 });
++    setListPage(0);
++    setCompare([]);
++    setShowCompare(false);
++  }, [query, batch, directiveIds]);
++  useEffect(() => {
++    if (editing)
++      inspector.current
++        ?.querySelector(".correction-form")
++        ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
++  }, [editing, selected]);
++  useEffect(() => {
++    if (showCompare)
++      comparisonPanel.current?.scrollIntoView({
++        block: "nearest",
++        behavior: "smooth",
++      });
++  }, [showCompare]);
++  function choose(id) {
++    setSelected(id);
++    setEditing(false);
++    setListPage(0);
++  }
++  function expand(id) {
++    setFocus(id);
++    choose(id);
++    setOverrides({});
++    setView({ x: 0, y: 0, scale: 1 });
++  }
++  function overview() {
++    setFocus(null);
++    setOverrides({});
++    setView({ x: 0, y: 0, scale: 1 });
++  }
++  function point(e) {
++    const p = svg.current.createSVGPoint();
++    p.x = e.clientX;
++    p.y = e.clientY;
++    return p.matrixTransform(svg.current.getScreenCTM().inverse());
++  }
++  function zoom(delta, anchor = { x: W / 2, y: H / 2 }) {
++    setView((v) => {
++      const scale = clamp(v.scale * delta, 0.5, 4);
++      return {
++        scale,
++        x: anchor.x - ((anchor.x - v.x) * scale) / v.scale,
++        y: anchor.y - ((anchor.y - v.y) * scale) / v.scale,
++      };
+     });
+-    const keywords = [...keywordMap.values()].sort((a, b) => b.cardIds.length - a.cardIds.length || a.label.localeCompare(b.label, 'ja'));
+-    const nodeCards = knowledge.map((card, index) => ({
+-        id: card.id,
+-        type: 'knowledge',
+-        label: card.directive.id,
+-        title: card.title,
+-        status: card.status,
+-        version: card.version,
+-        frequency: edges.filter(edge => edge.target === card.id).length,
+-        angle: (index * GOLDEN_ANGLE) % (Math.PI * 2)
+-    }));
+-    const keywordNodes = keywords.map((node, index) => ({
+-        ...node,
+-        frequency: node.cardIds.length,
+-        angle: (index * GOLDEN_ANGLE + 1.2) % (Math.PI * 2)
+-    }));
+-    return {
+-        cards: nodeCards,
+-        keywords: keywordNodes,
+-        edges,
+-        nodes: [...nodeCards, ...keywordNodes]
++  }
++  useEffect(() => {
++    const el = svg.current;
++    if (!el) return;
++    const wheel = (e) => {
++      e.preventDefault();
++      zoom(e.deltaY < 0 ? 1.12 : 1 / 1.12, point(e));
+     };
+-}
+-
+-function connectedNeighborhood(graph, selectedId) {
+-    const direct = new Set();
+-    const selectedEdges = graph.edges.filter(edge => edge.source === selectedId || edge.target === selectedId);
+-    selectedEdges.forEach(edge => {
+-        direct.add(edge.source);
+-        direct.add(edge.target);
+-    });
+-    const nearKnowledge = new Set();
+-    direct.forEach(id => {
+-        const node = graph.nodes.find(item => item.id === id);
+-        if (node?.type === 'knowledge') nearKnowledge.add(id);
+-        if (node?.type === 'keyword') node.cardIds.forEach(cardId => nearKnowledge.add(cardId));
+-    });
+-    selectedEdges.forEach(edge => {
+-        if (edge.source === selectedId || edge.target === selectedId) return;
+-        nearKnowledge.add(edge.source);
+-        nearKnowledge.add(edge.target);
+-    });
+-    const near = new Set(direct);
+-    nearKnowledge.forEach(id => near.add(id));
+-    near.delete(selectedId);
+-    return near;
+-}
+-
+-function graphPositions(graph, selectedId, overrides) {
+-    const near = selectedId ? connectedNeighborhood(graph, selectedId) : new Set();
+-    const selected = graph.nodes.find(node => node.id === selectedId);
+-    const positions = new Map();
+-    const farNodes = graph.nodes.filter(node => node.id !== selectedId && !near.has(node.id));
+-    const nearNodes = graph.nodes.filter(node => near.has(node.id));
+-    const maximumFrequency = Math.max(1, ...graph.nodes.map(node => node.frequency));
+-
+-    function place(node, x, y, distance = 'base') {
+-        const override = overrides[node.id];
+-        const baseRadius = node.type === 'keyword' ? 8 : 10;
+-        positions.set(node.id, {
+-            x: override?.x ?? x,
+-            y: override?.y ?? y,
+-            radius: (baseRadius + Math.sqrt(node.frequency) * (node.type === 'keyword' ? 3.3 : 2.5) + (node.id === selectedId ? 5 : 0)),
+-            distance
+-        });
++    el.addEventListener("wheel", wheel, { passive: false });
++    return () => el.removeEventListener("wheel", wheel);
++  }, [visibleCards.length]);
++  function down(e, id) {
++    if (e.button !== 0) return;
++    e.stopPropagation();
++    const p = point(e);
++    drag.current = { id, p, view, pos: id ? positions.get(id) : null };
++    moved.current = false;
++    svg.current.setPointerCapture(e.pointerId);
++  }
++  function move(e) {
++    if (!drag.current) return;
++    const p = point(e),
++      d = drag.current,
++      dx = p.x - d.p.x,
++      dy = p.y - d.p.y;
++    if (Math.hypot(dx, dy) > 3) moved.current = true;
++    if (d.id)
++      setOverrides((o) => ({
++        ...o,
++        [d.id]: {
++          x: d.pos.x + dx / d.view.scale,
++          y: d.pos.y + dy / d.view.scale,
++        },
++      }));
++    else setView({ ...d.view, x: d.view.x + dx, y: d.view.y + dy });
++  }
++  function up(e) {
++    const d = drag.current;
++    if (d && !moved.current) {
++      if (d.id) choose(d.id);
++      else {
++        setSelected(null);
++        setEditing(false);
++      }
+     }
+-
+-    if (selected) place(selected, WIDTH / 2, HEIGHT / 2, 'selected');
+-    nearNodes.forEach((node, index) => {
+-        const angle = nearNodes.length === 1 ? -Math.PI / 2 : index / nearNodes.length * Math.PI * 2 - Math.PI / 2;
+-        const radius = 125 + (node.type === 'knowledge' ? 28 : 0);
+-        place(node, WIDTH / 2 + Math.cos(angle) * radius, HEIGHT / 2 + Math.sin(angle) * radius * .72, 'near');
+-    });
+-    farNodes.forEach((node, index) => {
+-        const weight = Math.max(.12, node.frequency / maximumFrequency);
+-        const ring = selected ? 365 : 120 + (1 - weight) * 300;
+-        const angle = selected
+-            ? index / Math.max(farNodes.length, 1) * Math.PI * 2 - Math.PI / 2
+-            : node.angle + (stableNumber(node.id) % 13) / 100;
+-        const jitter = (stableNumber(node.id) % 48) - 24;
+-        place(node, WIDTH / 2 + Math.cos(angle) * (ring + jitter), HEIGHT / 2 + Math.sin(angle) * (ring * .58 + jitter * .4), selected ? 'far' : 'base');
+-    });
+-    return { positions, near, maximumFrequency };
+-}
+-
+-function short(value, length = 16) {
+-    const text = String(value || '');
+-    return text.length > length ? `${text.slice(0, length)}…` : text;
+-}
+-
+-export default function KnowledgeGraph({ cards, directiveIds, clearFilter, user, command, busy, open }) {
+-    const [query, setQuery] = useState('');
+-    const [selected, setSelected] = useState(null);
+-    const [editing, setEditing] = useState(false);
+-    const [view, setView] = useState({ x: 0, y: 0, scale: 1 });
+-    const [overrides, setOverrides] = useState({});
+-    const svg = useRef(null);
+-    const pan = useRef(null);
+-    const nodeDrag = useRef(null);
+-    const movedNode = useRef(false);
+-    const visibleCards = useMemo(() => cards.filter(card => {
+-        if (!card.directive || (directiveIds && !directiveIds.has(card.directive.id))) return false;
+-        const haystack = [card.title, card.directive.id, card.directive.text, card.directive.scope, ...card.directive.topics, ...(card.directive.match || [])].join(' ').toLowerCase();
+-        return haystack.includes(query.trim().toLowerCase());
+-    }), [cards, directiveIds, query]);
+-    const graph = useMemo(() => buildKnowledgeGraph(visibleCards), [visibleCards]);
+-    const selectedNode = graph.nodes.find(node => node.id === selected);
+-    const selectedCard = selectedNode?.type === 'knowledge' ? visibleCards.find(card => card.id === selectedNode.id) : null;
+-    const selectedKeyword = selectedNode?.type === 'keyword' ? selectedNode : null;
+-    const relatedCards = selectedKeyword
+-        ? visibleCards.filter(card => selectedKeyword.cardIds.includes(card.id))
+-        : selectedCard
+-            ? visibleCards.filter(card => card.id !== selectedCard.id && [...new Set([...(card.directive?.topics || []), ...(card.directive?.match || [])])].some(keyword =>
+-                [...new Set([...(selectedCard.directive.topics || []), ...(selectedCard.directive.match || [])])].includes(keyword)))
+-            : [];
+-    const { positions, near } = graphPositions(graph, selected, overrides);
+-    function choose(nodeId) { if (movedNode.current) return; setSelected(nodeId); setOverrides({}); setEditing(false); }
+-    function zoom(delta) { setView(current => ({ ...current, scale: clamp(current.scale + delta, .55, 2.4) })); }
+-    function wheel(event) {
+-        event.preventDefault();
+-        zoom(event.deltaY < 0 ? .1 : -.1);
+-    }
+-    function pointerDown(event) {
+-        if (event.button !== 0 || nodeDrag.current) return;
+-        pan.current = { x: event.clientX, y: event.clientY, startX: view.x, startY: view.y };
+-        event.currentTarget.setPointerCapture(event.pointerId);
+-    }
+-    function pointerMove(event) {
+-        if (nodeDrag.current && svg.current) {
+-            const bounds = svg.current.getBoundingClientRect();
+-            const svgX = (event.clientX - bounds.left) / bounds.width * WIDTH;
+-            const svgY = (event.clientY - bounds.top) / bounds.height * HEIGHT;
+-            const worldX = (svgX - view.x) / view.scale;
+-            const worldY = (svgY - view.y) / view.scale;
+-            const distance = Math.hypot(event.clientX - nodeDrag.current.clientX, event.clientY - nodeDrag.current.clientY);
+-            if (distance > 3) movedNode.current = true;
+-            setOverrides(current => ({
+-                ...current,
+-                [nodeDrag.current.id]: {
+-                    x: worldX - nodeDrag.current.offsetX,
+-                    y: worldY - nodeDrag.current.offsetY
+-                }
+-            }));
+-            return;
+-        }
+-        if (!pan.current) return;
+-        setView(current => ({
+-            ...current,
+-            x: pan.current.startX + event.clientX - pan.current.x,
+-            y: pan.current.startY + event.clientY - pan.current.y
+-        }));
+-    }
+-    function pointerUp() {
+-        pan.current = null;
+-        nodeDrag.current = null;
+-        setTimeout(() => { movedNode.current = false; }, 0);
+-    }
+-    function startNodeDrag(event, node) {
+-        if (event.button !== 0 || !svg.current) return;
+-        event.stopPropagation();
+-        const position = positions.get(node.id);
+-        const bounds = svg.current.getBoundingClientRect();
+-        const svgX = (event.clientX - bounds.left) / bounds.width * WIDTH;
+-        const svgY = (event.clientY - bounds.top) / bounds.height * HEIGHT;
+-        nodeDrag.current = {
+-            id: node.id,
+-            clientX: event.clientX,
+-            clientY: event.clientY,
+-            offsetX: (svgX - view.x) / view.scale - position.x,
+-            offsetY: (svgY - view.y) / view.scale - position.y
+-        };
+-        event.currentTarget.setPointerCapture(event.pointerId);
+-    }
+-    return <>
+-        <div className="page-heading graph-heading"><div><h1>知識ネットワーク</h1><p>接続の多い重要ノードを大きく表示。選択したノードと近い知識を中央へ集め、ノードは個別にドラッグできます。</p></div><button className="secondary" onClick={() => { setQuery(''); setSelected(null); setOverrides({}); setView({ x: 0, y: 0, scale: 1 }); }}>表示をリセット</button></div>
+-        <div className="graph-toolbar">
+-            <label className="search"><Search size={18} /><input aria-label="知識ネットワークを検索" placeholder="指示 ID・内容・キーワードで検索" value={query} onChange={event => { setQuery(event.target.value); setSelected(null); setOverrides({}); }} /></label>
+-            <div className="graph-stats"><span><b>{visibleCards.length}</b> 知識</span><span><b>{graph.keywords.length}</b> キーワード</span><span><b>{graph.edges.length}</b> 関連</span></div>
++    drag.current = null;
++    if (svg.current.hasPointerCapture(e.pointerId))
++      svg.current.releasePointerCapture(e.pointerId);
++  }
++  function toggle(id) {
++    setCompare((v) =>
++      v.includes(id)
++        ? v.filter((x) => x !== id)
++        : v.length < 2
++          ? [...v, id]
++          : v,
++    );
++  }
++  function correction(c) {
++    choose(c.id);
++    setEditing(true);
++    setShowCompare(false);
++  }
++  function item(c) {
++    return (
++      <div className="network-result" key={c.id}>
++        <button onClick={() => choose(c.id)}>
++          <small>
++            {c.directive.id} · {status(c)}
++          </small>
++          <strong>{short(c.directive.text, 64)}</strong>
++        </button>
++        <label title="食い違いを比較する">
++          <input
++            type="checkbox"
++            aria-label={`${c.directive.id} を比較に追加`}
++            checked={compare.includes(c.id)}
++            disabled={!compare.includes(c.id) && compare.length >= 2}
++            onChange={() => toggle(c.id)}
++          />
++          比較
++        </label>
++      </div>
++    );
++  }
++  return (
++    <>
++      <div className="page-heading graph-heading">
++        <div>
++          <span className="eyebrow">LEDGER EXPLORER</span>
++          <h1>知識ネットワーク</h1>
++          <p>
++            キーワードから知識をたどる。食い違いを比較し、承認を経て台帳を更新します。
++          </p>
++        </div>
++      </div>
++      <div className="graph-toolbar">
++        <label className="search">
++          <Search size={18} />
++          <input
++            aria-label="知識ネットワークを検索"
++            placeholder="キーワード・指示 ID・本文を検索"
++            value={query}
++            onChange={(e) => setQuery(e.target.value)}
++          />
++        </label>
++        <label className="network-ledger">
++          台帳
++          <select
++            aria-label="表示する台帳"
++            value={batch}
++            onChange={(e) => setBatch(e.target.value)}
++          >
++            <option value="">すべての台帳</option>
++            {imports.map((b) => (
++              <option key={b.id} value={b.id}>
++                {b.filename || "名称未設定"} · {b.importedAt?.slice(0, 10)}
++              </option>
++            ))}
++          </select>
++        </label>
++      </div>
++      {directiveIds && (
++        <div className="hint import-filter">
++          今回取り込んだ知識を表示中{" "}
++          <button className="text-button" onClick={clearFilter}>
++            すべての台帳へ
++          </button>
+         </div>
+-        {directiveIds && <div className="hint import-filter"><span>今回の台帳に含まれる知識を表示中</span><button type="button" className="text-button" onClick={clearFilter}>すべての知識ネットワークを表示</button></div>}
+-        <div className="graph-layout">
+-            <section className="panel graph-canvas-wrap" aria-label="知識ネットワーク図">
+-                {!visibleCards.length ? <div className="empty"><GitFork size={32} /><p>{query ? '該当する知識がありません' : '台帳から取り込まれた知識がありません'}</p></div> : <svg ref={svg} className="knowledge-graph" viewBox={`0 0 ${WIDTH} ${HEIGHT}`} onWheel={wheel} onPointerDown={pointerDown} onPointerMove={pointerMove} onPointerUp={pointerUp} onPointerCancel={pointerUp}>
+-                    <defs><pattern id="graph-grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#dce6e8" /></pattern></defs>
+-                    <rect width={WIDTH} height={HEIGHT} fill="url(#graph-grid)" />
+-                    <g transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}>
+-                        {graph.edges.map((edge, index) => {
+-                            const from = positions.get(edge.source), to = positions.get(edge.target);
+-                            const active = edge.source === selected || edge.target === selected;
+-                            const focused = selected && (near.has(edge.source) || near.has(edge.target));
+-                            return <line key={`${edge.source}-${edge.target}-${index}`} className={`graph-edge${active ? ' active' : ''}${selected && !focused ? ' distant' : ''}`} x1={from.x} y1={from.y} x2={to.x} y2={to.y} />;
+-                        })}
+-                        {graph.nodes.map(node => {
+-                            const pos = positions.get(node.id);
+-                            const active = node.id === selected;
+-                            return <g
+-                                key={node.id}
+-                                className={`graph-node ${node.type} ${active ? 'selected' : ''} ${selected && near.has(node.id) ? 'near' : selected && node.id !== selected ? 'distant' : ''} ${node.status || ''}`}
+-                                transform={`translate(${pos.x} ${pos.y})`}
+-                                role="button"
+-                                tabIndex={0}
+-                                aria-label={`${node.type === 'keyword' ? 'キーワード' : '知識'} ${node.label}`}
+-                                onPointerDown={event => startNodeDrag(event, node)}
+-                                onClick={event => { event.stopPropagation(); choose(node.id); }}
+-                                onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); choose(node.id); } }}
+-                            >
+-                                <circle r={pos.radius} />
+-                                <text x={0} y={pos.radius + 14} textAnchor="middle">{short(node.label, node.type === 'keyword' ? 20 : 18)}</text>
+-                                {node.frequency > 1 && <title>{`${node.label}: ${node.frequency} 件の関連`}</title>}
+-                                {node.type === 'knowledge' && <title>{node.title}</title>}
+-                            </g>;
+-                        })}
++      )}
++      <div className="network-summary">
++        <span>
++          {visibleCards.length} 知識 / {graph.keywords.length} キーワード
++        </span>
++        <span>
++          関連は共通キーワードを示します。矛盾の自動判定ではありません。
++        </span>
++      </div>
++      <div className="graph-layout network-workspace">
++        <section
++          className="panel graph-canvas-wrap network-canvas"
++          aria-label="知識ネットワーク図"
++        >
++          <div className="network-breadcrumb">
++            <button className={!focus ? "active" : ""} onClick={overview}>
++              キーワード全体
++            </button>
++            {focus && (
++              <span>
++                {" "}
++                / {short(
++                  graph.nodes.find((n) => n.id === focus)?.label,
++                  22,
++                )}{" "}
++                の周辺
++              </span>
++            )}
++          </div>
++          {!visibleCards.length ? (
++            <div className="empty">
++              <GitFork />
++              <p>該当する知識がありません</p>
++              <button
++                className="secondary"
++                onClick={() => {
++                  setQuery("");
++                  setBatch("");
++                  clearFilter?.();
++                }}
++              >
++                絞り込みを解除
++              </button>
++            </div>
++          ) : (
++            <svg
++              ref={svg}
++              className="knowledge-graph"
++              viewBox={`0 0 ${W} ${H}`}
++              onPointerDown={(e) => down(e, null)}
++              onPointerMove={move}
++              onPointerUp={up}
++              onPointerCancel={() => {
++                drag.current = null;
++              }}
++              aria-label="キーワード関連図。右側の一覧からも知識を選択できます。"
++            >
++              <g
++                transform={`translate(${view.x} ${view.y}) scale(${view.scale})`}
++              >
++                {projection.edges.map((e) => {
++                  const a = positions.get(e.source),
++                    b = positions.get(e.target);
++                  return (
++                    <line
++                      key={JSON.stringify([e.source, e.target])}
++                      className={`graph-edge ${e.source === highlight || e.target === highlight ? "active" : highlight ? "distant" : ""}`}
++                      x1={a.x}
++                      y1={a.y}
++                      x2={b.x}
++                      y2={b.y}
++                    >
++                      <title>
++                        {focus
++                          ? "キーワードに関連する知識"
++                          : `${e.weight} 件の知識で共起`}
++                      </title>
++                    </line>
++                  );
++                })}
++                {projection.nodes.map((n) => {
++                  const p = positions.get(n.id),
++                    active = n.id === highlight,
++                    near = neighbors.has(n.id);
++                  return (
++                    <g
++                      key={n.id}
++                      transform={`translate(${p.x} ${p.y})`}
++                      className={`graph-node ${n.type} ${selected === n.id ? "selected" : ""} ${highlight && !active && !near ? "distant" : ""}`}
++                      role="button"
++                      tabIndex={0}
++                      aria-label={`${n.label}、関連 ${n.frequency} 件`}
++                      onPointerDown={(e) => down(e, n.id)}
++                      onPointerEnter={() => setHover(n.id)}
++                      onPointerLeave={() => setHover(null)}
++                      onFocus={() => setHover(n.id)}
++                      onBlur={() => setHover(null)}
++                      onKeyDown={(e) => {
++                        if (["Enter", " "].includes(e.key)) {
++                          e.preventDefault();
++                          choose(n.id);
++                        }
++                      }}
++                      onDoubleClick={() => expand(n.id)}
++                    >
++                      <circle
++                        className="graph-hit-area"
++                        r={Math.max(16, p.radius + 5)}
++                      />
++                      <circle r={p.radius} />
++                      {(active ||
++                        (!highlight && p.labelVisible) ||
++                        (near && view.scale > 1.7)) && (
++                        <text y={p.radius + 18} textAnchor="middle">
++                          {short(n.label, 14)}
++                        </text>
++                      )}
++                      <title>{n.title || n.label}</title>
+                     </g>
+-                </svg>}
+-                <div className="graph-controls"><button className="icon-button" aria-label="縮小" onClick={() => zoom(-.15)}><ZoomOut size={17} /></button><span>{Math.round(view.scale * 100)}%</span><button className="icon-button" aria-label="拡大" onClick={() => zoom(.15)}><ZoomIn size={17} /></button></div>
+-                <div className="graph-legend"><span><i className="keyword" />キーワード</span><span><i className="knowledge" />知識</span><span><i className="selected" />選択中</span></div>
+-            </section>
+-            <aside className="panel graph-inspector">
+-                {!selectedNode ? <div className="graph-placeholder"><GitFork size={28} /><h2>ノードを選択</h2><p>キーワードまたは知識を選ぶと、関連する台帳の知識と版の状態が表示されます。</p></div> : selectedKeyword ? <>
+-                    <span className="eyebrow">キーワード</span><h2>{selectedKeyword.label}</h2><p className="muted">関連する知識 {relatedCards.length} 件</p>
+-                    <div className="related-list">{relatedCards.map(card => <button key={card.id} onClick={() => choose(card.id)}><span>{card.directive.id}</span><b>{short(card.title, 42)}</b><small>v{card.version} · {card.status === 'core' ? '承認済み' : card.status === 'review' ? '承認中' : '草案'}</small></button>)}</div>
+-                </> : <>
+-                    <div className="inspector-badge"><span className={`badge ${selectedCard.status}`}>{({ core: '承認済み', review: '承認中', returned: '差戻し', rejected: '却下' })[selectedCard.status] || '草案'}</span><small>v{selectedCard.version}</small></div>
+-                    <span className="eyebrow">台帳指示</span><h2>{selectedCard.directive.id}</h2><p className="graph-card-text">{selectedCard.directive.text}</p>
+-                    <div className="tags">{selectedCard.directive.topics.map(topic => <span key={topic}>{topic}</span>)}</div>
+-                    <dl className="graph-meta"><dt>適用範囲</dt><dd>{selectedCard.directive.scope}</dd><dt>出典</dt><dd>{selectedCard.directive.source}</dd><dt>保存版</dt><dd>{selectedCard.versions.length + 1} 件</dd></dl>
+-                    {editing ? <CorrectionForm card={selectedCard} command={command} busy={busy} cancel={() => setEditing(false)} complete={() => open(selectedCard.id)} /> : <div className="inspector-actions">
+-                        <button className="primary" onClick={() => open(selectedCard.id)}>承認・詳細を見る <ArrowRight size={15} /></button>
+-                        {selectedCard.owner === user.id && ['draft', 'returned', 'core'].includes(selectedCard.status) && <button className="secondary" onClick={() => setEditing(true)}>台帳内容を修正</button>}
+-                    </div>}
+-                    {relatedCards.length > 0 && <><h3>関連する知識</h3><div className="related-list compact">{relatedCards.map(card => <button key={card.id} onClick={() => choose(card.id)}><span>{card.directive.id}</span><b>{short(card.title, 34)}</b></button>)}</div></>}
+-                </>}
+-            </aside>
++                  );
++                })}
++              </g>
++            </svg>
++          )}
++          <div className="graph-controls">
++            <button
++              className="icon-button"
++              aria-label="縮小"
++              onClick={() => zoom(1 / 1.25)}
++            >
++              <ZoomOut size={18} />
++            </button>
++            <span>{Math.round(view.scale * 100)}%</span>
++            <button
++              className="icon-button"
++              aria-label="拡大"
++              onClick={() => zoom(1.25)}
++            >
++              <ZoomIn size={18} />
++            </button>
++            <button
++              className="icon-button"
++              aria-label="表示位置をリセット"
++              onClick={() => {
++                setView({ x: 0, y: 0, scale: 1 });
++                setOverrides({});
++              }}
++            >
++              <Maximize2 size={18} />
++            </button>
++          </div>
++          <div className="network-canvas-footer">
++            <span>
++              {focus ? "キーワードと知識" : "キーワード同士の関連"} ·{" "}
++              {projection.nodes.length} / {projection.total} ノード
++              {projection.totalEdges > projection.edges.length
++                ? " · 主な関連を表示"
++                : ""}
++            </span>
++            <span>ドラッグで移動 · ホイールで拡大</span>
++          </div>
++        </section>
++        <aside
++          ref={inspector}
++          className="panel graph-inspector network-inspector"
++        >
++          {node ? (
++            <>
++              <div className="network-inspector-top">
++                <span className="eyebrow">
++                  {card ? "台帳の知識" : "キーワード"}
++                </span>
++                <button
++                  className="icon-button"
++                  aria-label="選択を解除"
++                  onClick={() => {
++                    setSelected(null);
++                    setEditing(false);
++                  }}
++                >
++                  <X size={18} />
++                </button>
++              </div>
++              <h2>{node.label}</h2>
++              <button className="text-button" onClick={() => expand(node.id)}>
++                <Focus size={16} />
++                このノードの周辺を表示
++              </button>
++            </>
++          ) : (
++            <>
++              <span className="eyebrow">EXPLORE</span>
++              <h2>気になる知識から</h2>
++              <p className="muted">
++                ノードを選ぶと関連知識が表示されます。検索や一覧から、図に表示されていない知識にもアクセスできます。
++              </p>
++            </>
++          )}
++          {card && (
++            <>
++              <div className="inspector-badge">
++                <span className={`badge ${card.status}`}>{status(card)}</span>
++                <small>作業版 v{card.version}</small>
++              </div>
++              <p className="graph-card-text">{card.directive.text}</p>
++              <div className="tags">
++                {terms(card)
++                  .slice(0, 12)
++                  .map((t) => (
++                    <button
++                      className="network-topic"
++                      key={t}
++                      onClick={() => choose(`keyword:${t}`)}
++                    >
++                      {t}
++                    </button>
++                  ))}
++              </div>
++              <dl className="graph-meta">
++                <dt>適用範囲</dt>
++                <dd>{card.directive.scope}</dd>
++                <dt>出典</dt>
++                <dd>{card.directive.source}</dd>
++              </dl>
++              {card.pendingCorrection && (
++                <div className="hint">
++                  修正案があります。上の本文は反映前の内容です。最終承認後に更新されます。
++                </div>
++              )}
++              <div className="inspector-actions">
++                <button className="primary" onClick={() => open(card.id)}>
++                  承認・詳細を見る
++                </button>
++                {canEdit(card) && (
++                  <button
++                    className="secondary"
++                    onClick={() => correction(card)}
++                  >
++                    修正案を作成
++                  </button>
++                )}
++                <button
++                  className="text-button"
++                  disabled={!compare.includes(card.id) && compare.length >= 2}
++                  onClick={() => toggle(card.id)}
++                >
++                  {compare.includes(card.id) ? "比較から外す" : "比較に追加"}
++                </button>
++              </div>
++              {!canEdit(card) && (
++                <p className="muted">
++                  修正案は所有者が草案・差戻し・承認済みの状態で作成できます。
++                </p>
++              )}
++              {editing && (
++                <CorrectionForm
++                  key={`${card.id}:${card.version}`}
++                  card={card}
++                  command={command}
++                  busy={busy}
++                  cancel={() => setEditing(false)}
++                  complete={() => open(card.id)}
++                  comparisonReason={
++                    compared.length === 2
++                      ? `関連知識 ${compared.map((c) => c.directive.id).join(" / ")} の食い違いを確認：\n`
++                      : ""
++                  }
++                />
++              )}
++              <details className="network-history">
++                <summary>
++                  <History size={15} />
++                  版の履歴 ({(card.versions || []).length})
++                </summary>
++                {[...(card.versions || [])].reverse().map((v, i) => (
++                  <div key={`${v.version}-${i}`}>
++                    <b>
++                      v{v.version} · {status(v)}
++                    </b>
++                    <p>{v.directive?.text}</p>
++                    {v.pendingCorrection && (
++                      <p>
++                        修正案：{v.pendingCorrection.directive.text}
++                        <br />
++                        理由：{v.pendingCorrection.reason}
++                      </p>
++                    )}
++                  </div>
++                ))}
++              </details>
++            </>
++          )}
++          <h3>
++            {node ? "関連する知識" : "台帳の知識"}{" "}
++            <small>{related.length} 件</small>
++          </h3>
++          <div className="related-list">
++            {related.slice(listPage * 20, listPage * 20 + 20).map(item)}
++          </div>
++          {related.length > 20 && (
++            <div className="network-pagination">
++              <button
++                disabled={!listPage}
++                onClick={() => setListPage((p) => p - 1)}
++              >
++                前へ
++              </button>
++              <span>
++                {listPage + 1} / {Math.ceil(related.length / 20)}
++              </span>
++              <button
++                disabled={(listPage + 1) * 20 >= related.length}
++                onClick={() => setListPage((p) => p + 1)}
++              >
++                次へ
++              </button>
++            </div>
++          )}
++        </aside>
++      </div>
++      {compare.length > 0 && (
++        <div className="network-comparison-bar" role="status">
++          <span>
++            比較する知識 {compare.length}/2：
++            {compared.map((c) => c.directive.id).join(" / ")}
++          </span>
++          <button
++            className="primary"
++            disabled={compare.length !== 2}
++            onClick={() => setShowCompare((v) => !v)}
++          >
++            食い違いを比較
++          </button>
++          <button
++            className="text-button"
++            onClick={() => {
++              setCompare([]);
++              setShowCompare(false);
++            }}
++          >
++            解除
++          </button>
+         </div>
+-    </>;
++      )}
++      {showCompare && compared.length === 2 && (
++        <section ref={comparisonPanel} className="panel network-comparison">
++          <h2>知識を比較する</h2>
++          <p>
++            適用範囲と出典を確認し、修正する知識を選んでください。保存後は既存の承認フローへ進みます。
++          </p>
++          <div>
++            {compared.map((c) => (
++              <article key={c.id}>
++                <span className="eyebrow">
++                  {c.directive.id} · v{c.version}
++                </span>
++                <h3>{c.directive.scope}</h3>
++                <p>{c.directive.text}</p>
++                <small>出典：{c.directive.source}</small>
++                <button
++                  className="secondary"
++                  disabled={!canEdit(c)}
++                  onClick={() => correction(c)}
++                >
++                  この知識の修正案を作成
++                </button>
++              </article>
++            ))}
++          </div>
++        </section>
++      )}
++    </>
++  );
+ }
+-
+-function CorrectionForm({ card, command, busy, cancel, complete }) {
+-    const directive = card.pendingCorrection?.directive || card.directive;
+-    const [text, setText] = useState(directive.text);
+-    const [scope, setScope] = useState(directive.scope);
+-    const [keywords, setKeywords] = useState(directive.topics.join(', '));
+-    const [reason, setReason] = useState(card.pendingCorrection?.reason || '');
+-    async function submit(event) {
+-        event.preventDefault();
+-        const result = await command('correct', {
+-            id: card.id,
+-            version: card.version,
+-            text,
+-            scope,
+-            keywords: keywords.split(',').map(value => value.trim()).filter(Boolean),
+-            reason
+-        });
+-        if (result) complete();
+-    }
+-    return <form className="correction-form" onSubmit={submit}>
+-        <h3>修正案を作成</h3>
+-        <p className="muted">保存後は草案になります。最終承認が完了すると台帳原文へ反映されます。</p>
+-        <label>修正後の指示<textarea rows={5} maxLength={12000} value={text} onChange={event => setText(event.target.value)} required /></label>
+-        <label>適用範囲<input maxLength={500} value={scope} onChange={event => setScope(event.target.value)} required /></label>
+-        <label>キーワード<input value={keywords} onChange={event => setKeywords(event.target.value)} placeholder="カンマ区切り" /></label>
+-        <label>修正理由<textarea rows={3} maxLength={2000} value={reason} onChange={event => setReason(event.target.value)} required /></label>
+-        <div className="inspector-actions"><button type="button" className="text-button" onClick={cancel}>キャンセル</button><button className="primary" disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}><Check size={16} />修正案を保存</button></div>
+-    </form>;
++function CorrectionForm({
++  card,
++  command,
++  busy,
++  cancel,
++  complete,
++  comparisonReason = "",
++}) {
++  const directive = card.pendingCorrection?.directive || card.directive;
++  const [text, setText] = useState(directive.text);
++  const [scope, setScope] = useState(directive.scope);
++  const [keywords, setKeywords] = useState(directive.topics.join(", "));
++  const [reason, setReason] = useState(
++    card.pendingCorrection?.reason || comparisonReason,
++  );
++  async function submit(event) {
++    event.preventDefault();
++    const result = await command("correct", {
++      id: card.id,
++      version: card.version,
++      text,
++      scope,
++      keywords: keywords
++        .split(",")
++        .map((value) => value.trim())
++        .filter(Boolean),
++      reason,
++    });
++    if (result) complete();
++  }
++  return (
++    <form className="correction-form" onSubmit={submit}>
++      <h3>修正案を作成</h3>
++      <p className="muted">
++        保存後は草案になります。最終承認が完了すると台帳原文へ反映されます。
++      </p>
++      <label>
++        修正後の指示
++        <textarea
++          rows={5}
++          maxLength={12000}
++          value={text}
++          onChange={(event) => setText(event.target.value)}
++          required
++        />
++      </label>
++      <label>
++        適用範囲
++        <input
++          maxLength={500}
++          value={scope}
++          onChange={(event) => setScope(event.target.value)}
++          required
++        />
++      </label>
++      <label>
++        キーワード
++        <input
++          value={keywords}
++          onChange={(event) => setKeywords(event.target.value)}
++          placeholder="カンマ区切り"
++        />
++      </label>
++      <label>
++        修正理由
++        <textarea
++          rows={3}
++          maxLength={2000}
++          value={reason}
++          onChange={(event) => setReason(event.target.value)}
++          required
++        />
++      </label>
++      <div className="inspector-actions">
++        <button type="button" className="text-button" onClick={cancel}>
++          キャンセル
++        </button>
++        <button
++          className="primary"
++          disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}
++        >
++          <Check size={16} />
++          修正案を保存
++        </button>
++      </div>
++    </form>
++  );
+ }
+diff --git a/client/src/knowledgeGraphModel.js b/client/src/knowledgeGraphModel.js
+new file mode 100644
+index 0000000..558db93
+--- /dev/null
++++ b/client/src/knowledgeGraphModel.js
+@@ -0,0 +1,173 @@
++const clean = (value) => String(value).replace(/\s+/g, " ").trim();
++export const terms = (card) => [
++  ...new Set(
++    [...(card.directive?.topics || []), ...(card.directive?.match || [])]
++      .map(clean)
++      .filter(Boolean),
++  ),
++];
++export function buildKnowledgeGraph(cards) {
++  const knowledge = cards.filter((c) => c.directive),
++    keywords = new Map(),
++    edges = [];
++  const nodes = knowledge.map((c) => {
++    const labels = terms(c);
++    for (const label of labels) {
++      const id = `keyword:${label}`;
++      if (!keywords.has(id))
++        keywords.set(id, {
++          id,
++          type: "keyword",
++          label,
++          cardIds: [],
++          frequency: 0,
++        });
++      keywords.get(id).cardIds.push(c.id);
++      keywords.get(id).frequency++;
++      edges.push({ source: id, target: c.id, weight: 1 });
++    }
++    return {
++      id: c.id,
++      type: "knowledge",
++      label: c.directive.id,
++      title: c.title,
++      frequency: labels.length,
++      status: c.status,
++    };
++  });
++  const sorted = [...keywords.values()].sort(
++    (a, b) => b.frequency - a.frequency || a.id.localeCompare(b.id),
++  );
++  return {
++    nodes: [...sorted, ...nodes],
++    keywords: sorted,
++    cards: nodes,
++    edges,
++  };
++}
++export function projectGraph(graph, focusId = null, limit = 100) {
++  if (focusId) {
++    const selected = graph.nodes.find((n) => n.id === focusId);
++    if (!selected) return projectGraph(graph, null, limit);
++    const adjacent = new Set(
++      graph.edges
++        .filter((e) => e.source === focusId || e.target === focusId)
++        .flatMap((e) => [e.source, e.target]),
++    );
++    adjacent.delete(focusId);
++    const nodes = [
++      selected,
++      ...graph.nodes
++        .filter((n) => adjacent.has(n.id))
++        .sort((a, b) => b.frequency - a.frequency || a.id.localeCompare(b.id))
++        .slice(0, limit - 1),
++    ];
++    const ids = new Set(nodes.map((n) => n.id));
++    return {
++      nodes,
++      edges: graph.edges.filter((e) => ids.has(e.source) && ids.has(e.target)),
++      total: adjacent.size + 1,
++    };
++  }
++  const nodes = graph.keywords.slice(0, limit),
++    ids = new Set(nodes.map((n) => n.id)),
++    byCard = new Map(),
++    pairs = new Map();
++  for (const e of graph.edges)
++    if (ids.has(e.source)) {
++      if (!byCard.has(e.target)) byCard.set(e.target, []);
++      byCard.get(e.target).push(e.source);
++    }
++  for (const labels of byCard.values())
++    for (let i = 0; i < labels.length; i++)
++      for (let j = i + 1; j < labels.length; j++) {
++        const [source, target] = [labels[i], labels[j]].sort(),
++          key = JSON.stringify([source, target]);
++        if (!pairs.has(key)) pairs.set(key, { source, target, weight: 0 });
++        pairs.get(key).weight++;
++      }
++  const edges = [...pairs.values()].sort(
++    (a, b) =>
++      b.weight - a.weight ||
++      a.source.localeCompare(b.source) ||
++      a.target.localeCompare(b.target),
++  );
++  return {
++    nodes,
++    edges: edges.slice(0, 220),
++    total: graph.keywords.length,
++    totalEdges: edges.length,
++  };
++}
++const hash = (s) =>
++  [...s].reduce((v, c) => (v * 31 + c.charCodeAt(0)) >>> 0, 7);
++// Deterministic force relaxation; selection is intentionally not an input.
++export function layoutGraph(graph, width = 960, height = 580) {
++  const nodes = graph.nodes.map((n) => ({
++    ...n,
++    x: 70 + (hash(n.id) % 820),
++    y: 65 + (hash(n.id + "y") % 450),
++    vx: 0,
++    vy: 0,
++    radius: Math.min(12, 4 + Math.sqrt(n.frequency) * 1.1),
++  }));
++  const byId = new Map(nodes.map((n) => [n.id, n]));
++  for (let step = 0; step < 200; step++) {
++    const cooling = 1 - step / 220;
++    for (let i = 0; i < nodes.length; i++)
++      for (let j = i + 1; j < nodes.length; j++) {
++        const a = nodes[i],
++          b = nodes[j];
++        let dx = a.x - b.x,
++          dy = a.y - b.y;
++        if (Math.abs(dx) + Math.abs(dy) < 0.01) {
++          dx = 0.1;
++          dy = 0.2;
++        }
++        const d2 = Math.max(50, dx * dx + dy * dy),
++          d = Math.sqrt(d2),
++          f = Math.min(8, 1600 / d2) + (d < a.radius + b.radius + 18 ? 2 : 0);
++        a.vx += (dx / d) * f;
++        b.vx -= (dx / d) * f;
++        a.vy += (dy / d) * f;
++        b.vy -= (dy / d) * f;
++      }
++    for (const e of graph.edges) {
++      const a = byId.get(e.source),
++        b = byId.get(e.target);
++      if (!a || !b) continue;
++      const dx = b.x - a.x,
++        dy = b.y - a.y,
++        d = Math.max(1, Math.hypot(dx, dy)),
++        f = (d - 90) * 0.009;
++      a.vx += (dx / d) * f;
++      b.vx -= (dx / d) * f;
++      a.vy += (dy / d) * f;
++      b.vy -= (dy / d) * f;
++    }
++    for (const n of nodes) {
++      n.vx += (width / 2 - n.x) * 0.0015;
++      n.vy += (height / 2 - n.y) * 0.0015;
++      n.vx *= 0.65;
++      n.vy *= 0.65;
++      n.x = Math.max(35, Math.min(width - 35, n.x + n.vx * cooling));
++      n.y = Math.max(50, Math.min(height - 50, n.y + n.vy * cooling));
++    }
++  }
++  const boxes = [];
++  for (const n of [...nodes].sort((a, b) => b.frequency - a.frequency)) {
++    const w = Math.min(140, [...n.label].length * 13),
++      box = { x: n.x - w / 2, y: n.y + n.radius + 5, w, h: 19 };
++    n.labelVisible =
++      boxes.length < 18 &&
++      !boxes.some(
++        (b) =>
++          box.x < b.x + b.w + 12 &&
++          box.x + box.w + 12 > b.x &&
++          box.y < b.y + b.h + 8 &&
++          box.y + box.h + 8 > b.y,
++      );
++    if (n.labelVisible) boxes.push(box);
++  }
++  return new Map(nodes.map((n) => [n.id, n]));
++}
+diff --git a/client/src/main.jsx b/client/src/main.jsx
+index 57bbaf5..c266d63 100644
+--- a/client/src/main.jsx
++++ b/client/src/main.jsx
+@@ -104,7 +104,7 @@ function App() {
+             {card ? <Detail key={card.id} c={card} s={s} users={users} user={user} command={command} busy={busy} back={() => setSelected(null)} /> :
+                 page === 'profile' ? <PersonalSettings user={user} logout={logout} busy={busy} refresh={refresh} run={run} config={config} /> : page === 'new' ? <Create users={users} user={user} s={s} command={command} busy={busy} showCards={ids => navigate('cards', ids)} showGraph={ids => navigate('graph', ids)} open={id => { setSelected(id); setPage('cards'); }} /> :
+                     page === 'dashboard' ? <Workbench s={s} user={user} users={users} mine={mine} pending={pending} open={setSelected} navigate={navigate} /> :
+-                        page === 'graph' ? <KnowledgeGraph cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
++                        page === 'graph' ? <KnowledgeGraph imports={s.directiveImports || []} raw={s.raw} cards={s.cards} directiveIds={importedDirectiveIds} clearFilter={() => setImportedDirectiveIds(null)} user={user} command={command} busy={busy} open={setSelected} /> :
+                         ['cards', 'reviews', 'core'].includes(page) ? <>
+                             <div className="page-heading"><div><h1>{title}</h1></div></div>
+                             {page === 'cards' && importedDirectiveIds && <div className="hint import-filter"><span>今回の台帳に含まれるカードを表示中</span><button type="button" className="text-button" onClick={() => setImportedDirectiveIds(null)}>絞り込みを解除</button></div>}
+diff --git a/client/src/style.css b/client/src/style.css
+index 7fe65ab..5c4bd6d 100644
+--- a/client/src/style.css
++++ b/client/src/style.css
+@@ -3063,3 +3063,62 @@ header {
+         justify-self: center;
+     }
+ }
++
++/* Graph explorer: a quiet canvas with progressively disclosed knowledge. */
++.network-workspace { grid-template-columns: minmax(0, 1fr) 360px; gap: 20px; }
++.network-summary { display:flex;justify-content:space-between;gap:16px;margin:0 0 16px;color:#607582;font-size:13px; }
++.network-ledger { display:flex;align-items:center;gap:12px;font-size:14px; }
++.network-ledger select { max-width:300px;padding:12px;border:1px solid #d6e0e5;border-radius:8px;background:white; }
++.network-canvas { background:#111c28;border-color:#223343;min-height:620px; }
++.network-canvas .knowledge-graph { background:radial-gradient(ellipse at center,#1c2b39,#111c28);min-height:620px; }
++.network-canvas .graph-edge { stroke:#7895a9;opacity:.22;stroke-width:1;vector-effect:non-scaling-stroke; }
++.network-canvas .graph-edge.active {stroke:#70d4ca;opacity:.9;stroke-width:1.8;}
++.network-canvas .graph-edge.distant {opacity:.045;}
++.network-canvas .graph-node circle {fill:#73bcb8;stroke:#b2e0dc;stroke-width:1;}
++.network-canvas .graph-node.knowledge circle {fill:#a8b9df;stroke:#dae4ff;}
++.network-canvas .graph-node.selected circle {fill:#f0cb85;stroke:#fff0d0;stroke-width:3;}
++.network-canvas .graph-node text {fill:#d6e5ed;stroke:#172430;font-size:13px;font-weight:400;stroke-width:5px;}
++.network-canvas .graph-node.selected text {fill:#ffe2ad;font-weight:600;}
++.network-canvas .graph-node.distant {opacity:.16;}
++.network-canvas .graph-node:focus-visible circle {stroke:white;stroke-width:4;}
++.network-canvas .graph-controls {top:16px;right:16px;background:#1e3040;border-color:#3b5264;color:#dce8ef;}
++.network-canvas .icon-button {color:#dce8ef;}
++.network-canvas .empty {color:#dce8ef;min-height:520px;}
++.network-breadcrumb {position:absolute;z-index:1;top:22px;left:22px;max-width:60%;color:#afc4d4;font-size:14px;}
++.network-breadcrumb button {border:0;background:none;color:#c9e4e4;padding:0;cursor:pointer;font-size:14px;}
++.network-breadcrumb button.active {font-weight:700;}
++.network-canvas-footer {position:absolute;bottom:18px;left:22px;right:22px;display:flex;justify-content:space-between;gap:12px;color:#aec2cf;font-size:12px;pointer-events:none;}
++.network-inspector {max-height:720px;overflow:auto;padding:22px;}
++.network-inspector h2 {font-size:22px;margin:8px 0 16px;overflow-wrap:anywhere;}
++.network-inspector h3 {font-size:16px;margin:24px 0 12px;}
++.network-inspector-top {display:flex;justify-content:space-between;align-items:center;}
++.network-inspector .graph-card-text {font-size:15px;line-height:1.85;white-space:pre-wrap;}
++.network-inspector .graph-meta {font-size:13px;line-height:1.7;}
++.network-inspector .text-button {display:inline-flex;gap:7px;align-items:center;}
++.network-topic {border:1px solid #d2e5e3;background:#eff7f6;color:#216d70;border-radius:20px;padding:5px 10px;font-size:13px;cursor:pointer;}
++.network-result {border:1px solid #e1e8ec;border-radius:9px;overflow:hidden;background:#fff;}
++.network-result>button {width:100%;border:0!important;text-align:left;padding:14px!important;background:none!important;cursor:pointer;}
++.network-result>button:hover {background:#f0f7f7!important;}
++.network-result small {display:block;color:#637984;font-size:12px;margin-bottom:7px;}
++.network-result strong {font-size:14px;font-weight:500;line-height:1.65;}
++.network-result label {display:flex;gap:8px;align-items:center;padding:0 14px 12px;font-size:13px;color:#526e79;cursor:pointer;}
++.network-result input {width:16px;height:16px;}
++.network-history {margin:20px 0;border-top:1px solid #e1e8ec;padding-top:16px;font-size:14px;}
++.network-history summary {cursor:pointer;display:flex;gap:8px;align-items:center;}
++.network-history>div {padding:14px 0;border-bottom:1px solid #e1e8ec;}
++.network-history p {white-space:pre-wrap;line-height:1.7;}
++.network-pagination {display:flex;justify-content:space-between;align-items:center;margin-top:16px;gap:12px;font-size:13px;}
++.network-pagination button {padding:7px 12px;background:white;border:1px solid #d6e0e5;border-radius:6px;cursor:pointer;}
++.network-comparison-bar {position:sticky;bottom:12px;z-index:3;display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:16px 20px;background:#fff;border:1px solid #b9d6d5;border-radius:12px;box-shadow:0 6px 24px #173a4220;margin-top:20px;font-size:14px;}
++.network-comparison-bar>span {flex:1;}
++.network-comparison>div {display:grid;grid-template-columns:1fr 1fr;gap:24px;}
++.network-comparison article {padding:20px;background:#f4f8fa;border-radius:10px;}
++.network-comparison article p {white-space:pre-wrap;line-height:1.8;}
++.network-comparison article small {display:block;overflow-wrap:anywhere;}
++.network-comparison article button {margin-top:20px;}
++@media(max-width:1200px){.network-workspace{grid-template-columns:minmax(0,1fr) 310px;}.network-canvas-footer{flex-direction:column;}}
++@media(max-width:900px){.network-workspace{grid-template-columns:1fr;}.network-inspector{max-height:none;}.network-summary{flex-direction:column;gap:6px;}.network-ledger{width:100%;}.network-ledger select{max-width:100%;flex:1;}.network-comparison>div{grid-template-columns:1fr;}.network-canvas,.network-canvas .knowledge-graph{min-height:480px;}.network-breadcrumb{max-width:50%;}}
++
++.network-canvas .graph-node circle.graph-hit-area {fill:transparent;stroke:none;}
++.network-workspace>* {min-width:0;}
++@media(max-width:600px){.network-canvas .graph-controls{top:56px;}.network-breadcrumb{max-width:calc(100% - 44px);}.network-ledger select{min-width:0;}.network-comparison-bar>span{flex-basis:100%;}}
+diff --git a/docs/knowledge-graph-ui.md b/docs/knowledge-graph-ui.md
+new file mode 100644
+index 0000000..16026bb
+--- /dev/null
++++ b/docs/knowledge-graph-ui.md
+@@ -0,0 +1,20 @@
++# Knowledge graph explorer
++
++The graph uses the imported ledger already stored in project state. No schema migration, authentication change, or approval-policy change is required.
++
++## Explore and correct
++
++1. Open **知識ネットワーク** and select an imported ledger (or all ledgers).
++2. Browse the keyword overview or search by keyword, directive ID, or text. The overview shows up to 100 keywords and 220 strongest co-occurrence links. The counters disclose this subset; the searchable knowledge list retains every matching record.
++3. Select a node to inspect its knowledge. Double-click or use **このノードの周辺を表示** to expand its local neighborhood. Clicking alone keeps graph positions stable. Drag nodes or background; use the wheel/controls to zoom.
++4. Select two knowledge records with **比較**, then **食い違いを比較**. A link means shared keywords, not a detected contradiction.
++5. Choose the record to correct. Existing ownership/status rules still apply. Save a correction draft and continue through the existing approval screen.
++6. Final approval updates the effective directive and source record; prior versions remain accessible. Saving a draft alone does not change the effective text. This does not rewrite a separately downloaded original upload file.
++
++## Verification
++
++- `npm test`: 39 tests passed, including graph limits/layout and existing correction approval/version preservation.
++- `npm run build`: passed.
++- `npm run test:graph:browser`: added full-ledger interaction coverage. Browser execution was blocked in the coding environment (`socket() failed: Operation not permitted`), so visual/mobile behavior still requires verification in an environment that permits Chromium. Set `CHROMIUM_PATH` if Chromium is not at `/usr/bin/chromium`.
++
++Before production deployment, verify graph overview, neighborhood navigation, two-record comparison, correction draft creation, version history, and narrow-screen layout. This branch does not deploy to AWS.
+diff --git a/package.json b/package.json
+index b34dd51..ba42088 100644
+--- a/package.json
++++ b/package.json
+@@ -18,7 +18,8 @@
+         "auth:init": "node --env-file-if-exists=.env server/auth-admin.js --init",
+         "auth:recover": "node --env-file-if-exists=.env server/auth-admin.js --recover",
+         "test:browser": "npm run build && node --test tests/auth.browser.js",
+-        "test": "node --test tests/*.test.js"
++        "test": "node --test tests/*.test.js",
++        "test:graph:browser": "npm run build && node --test tests/knowledge-graph.browser.js"
+     },
+     "dependencies": {
+         "@simplewebauthn/browser": "^14.0.0",
+@@ -40,4 +41,4 @@
+         "concurrently": "^9.2.0",
+         "vite": "^6.3.0"
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/tests/knowledge-graph.browser.js b/tests/knowledge-graph.browser.js
+new file mode 100644
+index 0000000..2c2dbc1
+--- /dev/null
++++ b/tests/knowledge-graph.browser.js
+@@ -0,0 +1,144 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { chromium, expect } from "@playwright/test";
++import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
++import { tmpdir } from "node:os";
++import { join } from "node:path";
++import { spawn } from "node:child_process";
++import { emptyState, apply, demoUsers } from "../shared/domain.js";
++test(
++  "graph explorer with the complete ledger: inspect, expand, compare, history and correction",
++  { timeout: 60000 },
++  async (t) => {
++    const dir = await mkdtemp(join(tmpdir(), "abkp-graph-"));
++    const s = emptyState(),
++      ledger = await readFile(
++        new URL("../docs/expert_directives.json", import.meta.url),
++        "utf8",
++      );
++    apply(s, demoUsers[0], demoUsers, "import_directives", {
++      ledger,
++      filename: "expert_directives.json",
++      consent: true,
++    });
++    await writeFile(
++      join(dir, "state.json"),
++      JSON.stringify({ revision: 0, payload: s }),
++    );
++    const port = 4399,
++      origin = `http://127.0.0.1:${port}`;
++    const proc = spawn(process.execPath, ["server/index.js"], {
++      env: {
++        ...process.env,
++        NODE_ENV: "test",
++        PORT: String(port),
++        DEMO_MODE: "true",
++        DEMO_AUTH_BYPASS: "true",
++        DATA_DIR: dir,
++      },
++      stdio: "pipe",
++    });
++    let logs = "";
++    proc.stderr.on("data", (d) => (logs += d));
++    t.after(async () => {
++      proc.kill();
++      await rm(dir, { recursive: true, force: true });
++    });
++    for (let i = 0; i < 80; i++) {
++      try {
++        if ((await fetch(origin + "/api/health")).ok) break;
++      } catch {}
++      await new Promise((r) => setTimeout(r, 100));
++    }
++    const browser = await chromium.launch({
++      executablePath: process.env.CHROMIUM_PATH || "/usr/bin/chromium",
++      headless: true,
++      args: ["--no-sandbox"],
++    });
++    t.after(() => browser.close());
++    const page = await browser.newPage({
++        viewport: { width: 1600, height: 1000 },
++      }),
++      errors = [];
++    page.on("pageerror", (e) => errors.push(String(e)));
++    await page.goto(origin);
++    await page
++      .getByRole("navigation")
++      .getByRole("button", { name: "知識ネットワーク", exact: true })
++      .click();
++    await expect(
++      page.getByRole("heading", { name: "知識ネットワーク", exact: true }),
++    ).toBeVisible();
++    assert.ok((await page.locator(".graph-node").count()) <= 100);
++    await page.screenshot({
++      path: "/tmp/abkp-graph-overview.png",
++      fullPage: true,
++    });
++    const node = page.locator(".graph-node").first(),
++      before = await node.getAttribute("transform");
++    await node.focus();
++    await page.keyboard.press("Enter");
++    assert.equal(
++      await node.getAttribute("transform"),
++      before,
++      "selection must not move nodes",
++    );
++    await page
++      .getByRole("button", { name: "このノードの周辺を表示", exact: true })
++      .click();
++    await expect(page.locator(".graph-node.knowledge").first()).toBeVisible();
++    await page
++      .getByRole("button", { name: "キーワード全体", exact: true })
++      .click();
++    await page.getByRole("button", { name: "選択を解除", exact: true }).click();
++    await page.locator(".network-result input").nth(0).check();
++    await page.locator(".network-result input").nth(1).check();
++    await page
++      .getByRole("button", { name: "食い違いを比較", exact: true })
++      .click();
++    await expect(
++      page.getByRole("heading", { name: "知識を比較する", exact: true }),
++    ).toBeVisible();
++    await page
++      .getByRole("button", { name: "この知識の修正案を作成", exact: true })
++      .first()
++      .click();
++    await expect(
++      page.getByRole("heading", { name: "修正案を作成", exact: true }),
++    ).toBeVisible();
++    await expect(page.getByLabel("修正理由", { exact: true })).toHaveValue(
++      /食い違い/,
++    );
++    await page
++      .getByLabel("修正後の指示", { exact: true })
++      .fill("テスト用の修正内容。承認後にのみ反映する。");
++    await page
++      .getByRole("button", { name: "修正案を保存", exact: true })
++      .click();
++    await expect(page.locator(".correction-preview")).toBeVisible();
++    await page
++      .getByRole("navigation")
++      .getByRole("button", { name: "知識ネットワーク", exact: true })
++      .click();
++    await page
++      .getByLabel("知識ネットワークを検索")
++      .fill("存在しないキーワードxyz");
++    await expect(
++      page.getByText("該当する知識がありません", { exact: true }),
++    ).toBeVisible();
++    await page.getByLabel("知識ネットワークを検索").fill("");
++    await page.setViewportSize({ width: 390, height: 844 });
++    assert.ok(
++      await page.evaluate(
++        () => document.documentElement.scrollWidth <= innerWidth,
++      ),
++      "mobile should not overflow",
++    );
++    await page.screenshot({
++      path: "/tmp/abkp-graph-mobile.png",
++      fullPage: true,
++    });
++    assert.deepEqual(errors, []);
++    assert.equal(logs, "");
++  },
++);
+diff --git a/tests/knowledge-graph.test.js b/tests/knowledge-graph.test.js
+new file mode 100644
+index 0000000..ccd14a6
+--- /dev/null
++++ b/tests/knowledge-graph.test.js
+@@ -0,0 +1,60 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import {
++  buildKnowledgeGraph,
++  projectGraph,
++  layoutGraph,
++} from "../client/src/knowledgeGraphModel.js";
++const card = (id, topics, match = []) => ({
++  id,
++  title: id,
++  directive: { id, text: id, topics, match },
++});
++test("deduplicates keyword membership and counts cooccurrence rather than inventing conflicts", () => {
++  const g = buildKnowledgeGraph([
++    card("a", ["工具", "工具"], ["工具", "寸法"]),
++    card("b", ["工具", "寸法"]),
++  ]);
++  assert.equal(g.edges.length, 4);
++  assert.equal(g.keywords[0].frequency, 2);
++  const p = projectGraph(g);
++  assert.equal(p.edges.length, 1);
++  assert.equal(p.edges[0].weight, 2);
++  assert.deepEqual(
++    projectGraph(g, "keyword:工具")
++      .nodes.map((n) => n.id)
++      .sort(),
++    ["a", "b", "keyword:工具"].sort(),
++  );
++});
++test("bounded graph retains complete searchable data and uses stable finite positions", () => {
++  const directives = JSON.parse(
++    readFileSync(new URL("../docs/expert_directives.json", import.meta.url)),
++  ).directives;
++  const g = buildKnowledgeGraph(
++    directives.map((d) => ({ id: d.id, directive: d, title: d.text })),
++  );
++  const p = projectGraph(g);
++  assert.ok(p.nodes.length <= 100);
++  assert.ok(p.edges.length <= 220);
++  assert.equal(g.cards.length, directives.length);
++  const a = layoutGraph(p),
++    b = layoutGraph(p);
++  assert.deepEqual(a, b);
++  for (const n of a.values()) {
++    assert.ok(Number.isFinite(n.x) && Number.isFinite(n.y));
++    assert.ok(n.radius <= 12);
++  }
++  assert.ok([...a.values()].filter((n) => n.labelVisible).length <= 18);
++  const focus = projectGraph(g, g.keywords[0].id);
++  assert.ok(focus.nodes.length <= 100);
++  assert.equal(focus.nodes[0].id, g.keywords[0].id);
++});
++test("empty and keyword-free ledgers remain valid", () => {
++  assert.equal(projectGraph(buildKnowledgeGraph([])).nodes.length, 0);
++  const g = buildKnowledgeGraph([card("a", [])]);
++  assert.equal(g.cards.length, 1);
++  assert.equal(projectGraph(g, "a").nodes.length, 1);
++  assert.equal(projectGraph(g, "gone").nodes.length, 0);
++});
+-- 
+2.56.1
+
