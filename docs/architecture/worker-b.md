@@ -1,6 +1,6 @@
 # Worker B：版本 API、图谱与审批工作副本
 
-本任务书可在新 Worktree 独立使用。共同起点为 `d1ca2954789394a01084ea081ed894fa121f2488`；开始前确认 `docs/architecture/ledger-contract-v2.md` 已合并，并以其为唯一接口依据。
+本任务书可在新 Worktree 独立使用。历史版本曾记载计划起点 `d1ca2954789394a01084ea081ed894fa121f2488`；项目负责人随后指定的 A/B 实际共同开发基准为 `86de73274894768398ee03ca41e0174280da7277`，Worker A/B 均从该 commit 创建。开始前确认 `docs/architecture/ledger-contract-v2.md` 已包含在 Worker 起点，并以其为唯一接口依据。
 
 ## 目标
 

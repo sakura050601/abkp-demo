@@ -1,6 +1,6 @@
 # Worker A：固定源同步、版本与差分
 
-本任务书独立于本地报告；共同起点为基准 commit `d1ca2954789394a01084ea081ed894fa121f2488`。开始前确认实际 Worker 分支已包含 `docs/architecture/ledger-contract-v2.md`，并按该文件实施。
+本任务书独立于本地报告。历史版本曾记载计划起点 `d1ca2954789394a01084ea081ed894fa121f2488`；项目负责人随后指定的 A/B 实际共同开发基准为 `86de73274894768398ee03ca41e0174280da7277`，Worker A/B 均从该 commit 创建。开始前确认实际 Worker 分支包含 `docs/architecture/ledger-contract-v2.md`，并按该文件实施。
 
 ## 目标
 
