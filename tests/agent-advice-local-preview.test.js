@@ -53,7 +53,7 @@ async function start(t, responder = null) {
         calls++;
         const payload = JSON.parse(options.body);
         const context = JSON.parse(payload.messages[1].content);
-        const answer = responder ? await responder(payload, context, calls) : { classification: 'insufficient', summary: 'Synthetic evidence is insufficient.', proposal: null,
+        const answer = responder ? await responder(payload, context, calls, JSON.parse(options.body).messages[0].content) : { classification: 'insufficient', summary: 'Synthetic evidence is insufficient.', proposal: null,
             evidenceIds: [context.memories[0].memoryId], uncertainties: ['Synthetic uncertainty.'], checks: ['Synthetic check.'] };
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     } });
@@ -118,10 +118,24 @@ test('local direct advice sends the selected original and comparison records tog
     assert.deepEqual(result.data.evidence.map(item => item.directiveId), ['dir-0001', 'dir-0002']);
 });
 
+test('local advice repairs a missing model proposal reason using a separate validated local call', async t => {
+    const api = await start(t, (_payload, context, call) => call === 1
+        ? { classification: 'conflict', summary: 'Synthetic evidence supports checking this condition.', proposal: { text: 'Synthetic proposal.', scope: 'Synthetic assembly', keywords: ['synthetic'] },
+            evidenceIds: [context.memories[0].memoryId], uncertainties: [], checks: ['Synthetic check.'] }
+        : { reason: 'Synthetic evidence identifies the condition that the proposal addresses.' });
+    const result = await api.request('/agent-advice', input(api.selectedVersionId));
+    assert.equal(result.status, 200);
+    assert.equal(api.calls, 2);
+    assert.equal(result.data.usage.calls, 2);
+    assert.equal(result.data.proposal.reason, 'Synthetic evidence identifies the condition that the proposal addresses.');
+});
+
 test('local MemGPT reads a cited same-scope source memory before answering', async t => {
-    const api = await start(t, (_payload, context, call) => {
+    const api = await start(t, (_payload, context, call, system) => {
         assert.equal(context.stage, 'memgpt');
         if (call === 1) {
+            assert.ok(system.includes('裸の回答JSONは無効です'));
+            assert.ok(system.includes('catalog summaryは根拠ではなく'));
             assert.ok(!context.memories.some(memory => memory.directiveId === 'dir-0004'));
             assert.ok(context.catalog.some(memory => memory.directiveId === 'dir-0004'));
             return { action: 'read_memory', memoryIds: ['M3'] };
