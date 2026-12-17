@@ -136,6 +136,35 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(adopt).toBeEnabled();
   await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText(proposedDirect);
   await expect(comparison.locator('.agent-connection-status')).toHaveText('接続済み');
+
+  // Keep the comparison mounted while exercising synthetic method failures.
+  const methodOptions = comparison.locator('details.agent-options');
+  const openMethodOptions = async () => {
+    if (!await methodOptions.evaluate(element => element.open)) await methodOptions.locator('summary').click();
+  };
+  for (const [failure, status] of [
+    ["モデルから応答を取得できませんでした。", "モデルに接続できません"],
+    ["model not found", "モデルが見つかりません"],
+    ["AI参考案の生成が時間内に完了しませんでした。", "応答がタイムアウト"],
+    ["モデルの応答形式を確認できませんでした。", "応答形式を確認できません"],
+    ["synthetic API failure", "AI APIエラー"],
+  ]) {
+    forcedFailure = failure;
+    memgptUnavailable = true;
+    await openMethodOptions();
+    await comparison.locator('.agent-methods input[type="checkbox"]').nth(0).uncheck();
+    await openMethodOptions();
+    await comparison.locator('.agent-methods input[type="checkbox"]').nth(2).uncheck();
+    await generate.click();
+    await expect(generate).toBeEnabled();
+    await expect(comparison.locator('.agent-connection-status')).toHaveText(status);
+    await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
+    await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
+  }
+  memgptUnavailable = false;
+  await openMethodOptions();
+  await comparison.getByRole('button', { name: '3方式を選択', exact: true }).click();
+
   await page.setViewportSize({ width: 1080, height: 1000 });
   await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-reference-preview.png" });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -164,37 +193,11 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await adopt.click();
   await expect(page.getByLabel("修正後の指示", { exact: true })).toHaveValue(proposedDirect);
   await expect(page.getByLabel("修正理由", { exact: true })).toHaveValue(/AI参考案：直接比較 \/ 設定済みモデル/);
-  assert.equal(calls.length, 11, "opening a prefilled correction form must not regenerate advice");
+  assert.equal(calls.length, 16, "opening a prefilled correction form must not regenerate advice");
   const afterAdopt = await getState();
   assert.equal(afterAdopt.revision, 0, "adopting advice only changes local form state");
   assert.equal(afterAdopt.payload.cards[0].directive.text, target.text);
 
-  // Synthetic failures exercise safe connection states and result isolation.
-  for (const [failure, status] of [
-    ["モデルから応答を取得できませんでした。", "モデルに接続できません"],
-    ["model not found", "モデルが見つかりません"],
-    ["AI参考案の生成が時間内に完了しませんでした。", "応答がタイムアウト"],
-    ["モデルの応答形式を確認できませんでした。", "応答形式を確認できません"],
-    ["synthetic API failure", "AI APIエラー"],
-  ]) {
-    forcedFailure = failure;
-    memgptUnavailable = true;
-    const methodOptions = comparison.locator('details.agent-options');
-    const openMethodOptions = async () => {
-      if (!await methodOptions.evaluate(element => element.open)) await methodOptions.locator('summary').click();
-    };
-    await openMethodOptions();
-    await comparison.locator('.agent-methods input[type="checkbox"]').nth(0).uncheck();
-    await openMethodOptions();
-    await comparison.locator('.agent-methods input[type="checkbox"]').nth(2).uncheck();
-    await generate.click();
-    await expect(generate).toBeEnabled();
-    await expect(comparison.locator('.agent-connection-status')).toHaveText(status);
-    await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
-    await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
-  }
-  memgptUnavailable = false;
-  await comparison.getByRole('button', { name: '3方式を選択', exact: true }).click();
   await page.getByRole("button", { name: "保存して承認経路を設定", exact: true }).click();
   await expect(page.locator(".correction-preview")).toBeVisible();
   const saved = await getState();

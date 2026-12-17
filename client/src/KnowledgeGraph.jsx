@@ -854,8 +854,8 @@ export default function KnowledgeGraph({
                   busy={busy}
                   cancel={() => setEditing(false)}
                   complete={result => {
-                    if (workspaceCorrection) setEditing(false);
-                    else if (localPreviewCorrection) { setEditing(false); (onCorrectionSaved || open)(result?.cardId); }
+                    if (localPreviewCorrection) { setEditing(false); (onCorrectionSaved || open)(result?.cardId); }
+                    else if (workspaceCorrection) setEditing(false);
                     else (onCorrectionSaved || open)(card.id);
                   }}
                   commandError={commandError}
