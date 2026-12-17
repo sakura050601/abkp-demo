@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { MAX_LEDGER_BYTES, parseLedger } from '../shared/directives.js';
+import { MAX_LEDGER_BYTES, MAX_LEDGER_V2_BYTES, parseLedger, parseLedgerV2 } from '../shared/directives.js';
 import { saveLedgerWorkspaceCorrection } from '../shared/domain.js';
 
 const safeId = z.string().min(1).max(200).regex(/^[A-Za-z0-9._-]+$/);
@@ -107,6 +108,141 @@ export function createLedgerCatalog(directory = resolve(process.env.LEDGER_CATAL
 }
 
 const v2VersionId = /^lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}$/;
+const v2Sha = z.string().regex(/^[a-f0-9]{64}$/);
+const v2GitSha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
+const v2SafeId = z.string().min(1).max(120).regex(/^[A-Za-z0-9._-]+$/);
+const v2VersionSchema = z.object({
+    id: z.string().regex(v2VersionId), sequence: z.number().int().min(1).max(99999999),
+    capturedAt: z.string().datetime({ offset: true }), sourceCommit: v2GitSha, sourceBlobSha: v2GitSha,
+    contentSha256: v2Sha, sha256: v2Sha, directiveCount: z.number().int().min(1).max(10000),
+    bytes: z.number().int().min(1).max(MAX_LEDGER_V2_BYTES),
+    snapshotKey: z.string().regex(/^snapshots\/[A-Za-z0-9._-]+\/lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}\.json$/)
+}).strict();
+const v2ProjectSchema = z.object({
+    projectId: v2SafeId, mappingRevision: v2Sha, latestVersionId: z.string().regex(v2VersionId),
+    versions: z.array(v2VersionSchema).min(1).max(10000)
+}).strict();
+const v2ManifestSchema = z.object({
+    schemaVersion: z.literal(2), catalogHash: v2Sha,
+    source: z.object({ repository: z.literal('abist-co-ltd/catia-agent-pipeline'), path: z.literal('resources/expert_directives.json'), ref: z.string().min(1).max(255), commitSha: v2GitSha, blobSha: v2GitSha, fetchedAt: z.string().datetime({ offset: true }) }).strict(),
+    projects: z.array(v2ProjectSchema).min(1)
+}).strict();
+const canonicalJson = value => Array.isArray(value) ? `[${value.map(canonicalJson).join(',')}]`
+    : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`
+        : JSON.stringify(value);
+const digest = value => createHash('sha256').update(value).digest('hex');
+const safeLocalId = value => typeof value === 'string' && /^[A-Za-z0-9._-]{1,120}$/.test(value);
+
+function normalizeLedgerProjectMap(sourceToInternalProject) {
+    if (!Array.isArray(sourceToInternalProject) || !sourceToInternalProject.length) throw new Error('An explicit source-to-internal project mapping is required');
+    if (sourceToInternalProject.some(item => !item || typeof item !== 'object' || Array.isArray(item)
+        || Object.keys(item).length !== 2 || !Object.hasOwn(item, 'sourceProjectId') || !Object.hasOwn(item, 'internalProjectId'))) throw new Error('The local v2 project mapping is invalid');
+    const entries = sourceToInternalProject.map(item => [item?.sourceProjectId, item?.internalProjectId]);
+    if (entries.some(([source, target]) => !safeLocalId(source) || !safeLocalId(target))) throw new Error('The local v2 project mapping is invalid');
+    if (new Set(entries.map(([source]) => source)).size !== entries.length) throw new Error('The local v2 project mapping has duplicate source IDs');
+    const targets = new Map();
+    for (const [source, target] of entries) targets.set(target, [...(targets.get(target) || []), source]);
+    if ([...targets.values()].some(sources => sources.length !== 1)) throw new Error('The local v2 project mapping is ambiguous');
+    return new Map(entries.map(([source, target]) => [target, source]));
+}
+
+/** Read-only filesystem provider for an explicitly mapped local v2 catalog. */
+export function createLocalLedgerV2Provider({ directory, sourceToInternalProject }) {
+    if (typeof directory !== 'string' || !directory.trim()) throw new Error('An explicit v2 data directory is required');
+    const root = resolve(directory);
+    const internalToSource = normalizeLedgerProjectMap(sourceToInternalProject);
+    async function readManifest() {
+        let bytes;
+        try {
+            const manifestPath = resolve(root, 'index.json');
+            const rootPath = await realpath(root);
+            const realManifest = await realpath(manifestPath);
+            if (!realManifest.startsWith(rootPath + sep) || (await stat(realManifest)).size > 4 * 1024 * 1024) throw new Error('Local v2 manifest path or size is invalid');
+            bytes = await readFile(realManifest);
+        } catch (error) {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+        }
+        let parsedJson;
+        try { parsedJson = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes).replace(/^\uFEFF/, '')); }
+        catch { throw new Error('Local v2 manifest is invalid'); }
+        const parsed = v2ManifestSchema.safeParse(parsedJson);
+        if (!parsed.success) throw new Error('Local v2 manifest is invalid');
+        const manifest = parsed.data;
+        const { catalogHash, ...withoutHash } = manifest;
+        if (digest(canonicalJson(withoutHash)) !== catalogHash) throw new Error('Local v2 manifest hash is invalid');
+        const projectIds = new Set(), versionIds = new Set();
+        for (const project of manifest.projects) {
+            if (projectIds.has(project.projectId) || !internalToSource.has(project.projectId)) throw new Error('Local v2 manifest project mapping is unknown or ambiguous');
+            projectIds.add(project.projectId);
+            if (project.latestVersionId !== project.versions[0].id) throw new Error('Local v2 latest version is invalid');
+            const sequences = project.versions.map(version => version.sequence);
+            if (sequences.at(-1) !== 1 || sequences.some((sequence, index) => index > 0 && sequence !== sequences[index - 1] - 1)) throw new Error('Local v2 version sequence is invalid');
+            for (const version of project.versions) {
+                const expectedId = `lv2_${digest(project.projectId).slice(0, 12)}_${String(version.sequence).padStart(8, '0')}_${version.contentSha256.slice(0, 16)}`;
+                if (versionIds.has(version.id) || version.id !== expectedId || version.sourceCommit !== manifest.source.commitSha || version.sourceBlobSha !== manifest.source.blobSha
+                    || version.snapshotKey !== `snapshots/${digest(project.projectId).slice(0, 12)}/${version.id}.json`) throw new Error('Local v2 version metadata is invalid');
+                versionIds.add(version.id);
+            }
+        }
+        return manifest;
+    }
+    async function loadVersion(projectId, versionId) {
+        if (!internalToSource.has(projectId)) return null;
+        const manifest = await readManifest();
+        const project = manifest?.projects.find(item => item.projectId === projectId);
+        const version = project?.versions.find(item => item.id === versionId);
+        if (!version) return null;
+        const rootPath = await realpath(root);
+        const filePath = resolve(root, version.snapshotKey);
+        const realFile = await realpath(filePath);
+        if (!realFile.startsWith(rootPath + sep) || (await stat(realFile)).size > MAX_LEDGER_V2_BYTES) throw new Error('Local v2 snapshot path or size is invalid');
+        const bytes = await readFile(realFile);
+        if (bytes.length !== version.bytes || digest(bytes) !== version.sha256) throw new Error('Local v2 snapshot integrity check failed');
+        let text;
+        try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
+        catch { throw new Error('Local v2 snapshot is invalid'); }
+        const ledger = parseLedgerV2(text);
+        if (ledger.directives.length !== version.directiveCount || digest(canonicalJson(ledger)) !== version.contentSha256) throw new Error('Local v2 snapshot content is invalid');
+        const recordHashes = Object.fromEntries(ledger.directives.map(record => [record.id, digest(canonicalJson(record))]));
+        return { version: structuredClone(version), directives: ledger.directives, recordHashes };
+    }
+    return {
+        async getProject(projectId) {
+            if (!internalToSource.has(projectId)) return null;
+            const project = (await readManifest())?.projects.find(item => item.projectId === projectId);
+            return project ? { ...project, versions: structuredClone(project.versions) } : null;
+        },
+        async getVersion(projectId, versionId) {
+            const loaded = await loadVersion(projectId, versionId);
+            return loaded ? { version: loaded.version, directives: loaded.directives, recordHashes: loaded.recordHashes } : null;
+        },
+        async getDiff(projectId, fromVersionId, toVersionId) {
+            const [from, to] = await Promise.all([loadVersion(projectId, fromVersionId), loadVersion(projectId, toVersionId)]);
+            if (!from || !to) return null;
+            const before = new Map(from.directives.map(record => [record.id, record]));
+            const after = new Map(to.directives.map(record => [record.id, record]));
+            const added = [], removed = [], modified = [], unchanged = [];
+            for (const id of [...new Set([...before.keys(), ...after.keys()])].sort()) {
+                if (!before.has(id)) { added.push(after.get(id)); continue; }
+                if (!after.has(id)) { removed.push(before.get(id)); continue; }
+                const a = before.get(id), b = after.get(id);
+                if (isDeepStrictEqual(a, b)) { unchanged.push({ id, contentSha256: from.recordHashes[id] }); continue; }
+                const change = { id };
+                if (a.text !== b.text) change.text = { before: a.text, after: b.text };
+                const attributes = [...new Set([...Object.keys(a), ...Object.keys(b)])].filter(key => key !== 'id' && key !== 'text').sort().flatMap(name => {
+                    const left = Object.hasOwn(a, name), right = Object.hasOwn(b, name);
+                    if (left === right && (!left || isDeepStrictEqual(a[name], b[name]))) return [];
+                    return [{ name, before: left ? { present: true, value: a[name] } : { present: false }, after: right ? { present: true, value: b[name] } : { present: false } }];
+                });
+                if (attributes.length) change.attributes = attributes;
+                modified.push(change);
+            }
+            return { schemaVersion: 2, fromVersionId, toVersionId, counts: { added: added.length, removed: removed.length, modified: modified.length, unchanged: unchanged.length }, added, removed, modified, unchanged };
+        }
+    };
+}
+
 const cursorEncode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 function cursorDecode(value, versionId) {
     if (!value) return 0;

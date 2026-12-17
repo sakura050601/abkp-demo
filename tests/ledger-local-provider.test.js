@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createServer } from 'node:net';
+import { spawn } from 'node:child_process';
+import { createLedgerV2Api, createLocalLedgerV2Provider } from '../server/ledger-catalog.js';
+import { parseLedger, parseLedgerV2 } from '../shared/directives.js';
+
+const hash = value => createHash('sha256').update(value).digest('hex');
+const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
+    : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
+        : JSON.stringify(value);
+
+async function writeV2Fixture(root, { projectId, sourceProjectId, directiveCount = 517 }) {
+    const projectKey = hash(projectId).slice(0, 12);
+    const versions = [];
+    for (const sequence of [2, 1]) {
+        const ledger = { directives: Array.from({ length: directiveCount }, (_, index) => ({
+            id: `fixture-${String(index + 1).padStart(4, '0')}`, kind: 'fact',
+            text: `架空の${sourceProjectId}・version-${sequence}・directive-${index + 1}`,
+            scope: '架空の局所プレビュー範囲', source: 'synthetic fixture', topics: ['local-v2'],
+            ...(index === 0 ? sequence === 1
+                ? { status: 'superseded', superseded_by: 'fixture-0002', superseded_note: '架空の後継指示に置き換わった説明。' }
+                : { status: 'active' }
+                : {})
+        })) };
+        const contentSha256 = hash(canonical(ledger));
+        const id = `lv2_${projectKey}_${String(sequence).padStart(8, '0')}_${contentSha256.slice(0, 16)}`;
+        const snapshotKey = `snapshots/${projectKey}/${id}.json`;
+        const bytes = Buffer.from(JSON.stringify(ledger));
+        await mkdir(join(root, `snapshots/${projectKey}`), { recursive: true });
+        await writeFile(join(root, snapshotKey), bytes);
+        versions.push({ id, sequence, capturedAt: `2026-02-0${sequence}T00:00:00.000Z`, sourceCommit: 'b'.repeat(40), sourceBlobSha: 'c'.repeat(40), contentSha256, sha256: hash(bytes), directiveCount, bytes: bytes.length, snapshotKey });
+    }
+    return { projectId, mappingRevision: 'd'.repeat(64), latestVersionId: versions[0].id, versions };
+}
+
+test('local v2 provider requires explicit unambiguous mapping and isolates mapped project reads', async t => {
+    assert.throws(() => createLocalLedgerV2Provider({ directory: '/synthetic/only', sourceToInternalProject: [] }), /mapping/i);
+    assert.throws(() => createLocalLedgerV2Provider({ directory: '/synthetic/only', sourceToInternalProject: [
+        { sourceProjectId: 'source-a', internalProjectId: 'internal-a' },
+        { sourceProjectId: 'source-b', internalProjectId: 'internal-a' }
+    ] }), /ambiguous/i);
+
+    const directory = await mkdtemp(join(tmpdir(), 'ledger-v2-local-provider-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const projectA = await writeV2Fixture(directory, { projectId: 'internal-a', sourceProjectId: 'source-a' });
+    const projectB = await writeV2Fixture(directory, { projectId: 'internal-b', sourceProjectId: 'source-b', directiveCount: 2 });
+    const manifest = {
+        schemaVersion: 2, catalogHash: '0'.repeat(64),
+        source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'synthetic-fixture', commitSha: 'b'.repeat(40), blobSha: 'c'.repeat(40), fetchedAt: '2026-02-03T00:00:00.000Z' },
+        projects: [projectA, projectB]
+    };
+    const manifestWithoutHash = { ...manifest };
+    delete manifestWithoutHash.catalogHash;
+    manifest.catalogHash = hash(canonical(manifestWithoutHash));
+    const indexBytes = Buffer.from(JSON.stringify(manifest));
+    await writeFile(join(directory, 'index.json'), indexBytes);
+    const mappings = [
+        { sourceProjectId: 'source-a', internalProjectId: 'internal-a' },
+        { sourceProjectId: 'source-b', internalProjectId: 'internal-b' }
+    ];
+    const provider = createLocalLedgerV2Provider({ directory, sourceToInternalProject: mappings });
+    const api = createLedgerV2Api({ provider, now: () => '2026-02-04T00:00:00.000Z', id: (() => { let id = 0; return () => `workspace-local-${++id}`; })() });
+
+    const listingA = await api.list('internal-a', { limit: 100 });
+    assert.equal(listingA.latestVersionId, projectA.latestVersionId, 'latest original is from the explicitly mapped project');
+    assert.equal(listingA.versions.length, 2);
+    assert.deepEqual(await api.list('unmapped-project'), { schemaVersion: 2, latestVersionId: null, versions: [], nextCursor: null });
+    assert.notEqual((await api.list('internal-b')).versions[0].id, listingA.versions[0].id, 'a request for another internal project gets only its own history');
+    await assert.rejects(api.get('internal-b', projectA.latestVersionId), { status: 404 });
+
+    const oldVersion = projectA.versions[1];
+    const oldSnapshotBytes = await readFile(join(directory, oldVersion.snapshotKey));
+    const received = [];
+    let page = await api.get('internal-a', oldVersion.id, { limit: 200 });
+    received.push(...page.directives);
+    while (page.nextCursor) {
+        page = await api.get('internal-a', oldVersion.id, { limit: 200, cursor: page.nextCursor });
+        received.push(...page.directives);
+    }
+    assert.equal(received.length, 517, 'v2 pagination returns every synthetic historical record');
+    assert.equal(new Set(received.map(record => record.id)).size, 517);
+    assert.match(received[0].text, /version-1/);
+    assert.deepEqual({ status: received[0].status, superseded_by: received[0].superseded_by, superseded_note: received[0].superseded_note }, { status: 'superseded', superseded_by: 'fixture-0002', superseded_note: '架空の後継指示に置き換わった説明。' });
+    assert.throws(() => parseLedger(JSON.stringify({ directives: received })), /500/ , 'the v1 500-record limit remains in place');
+    assert.throws(() => parseLedger(JSON.stringify({ directives: [received[0]] })), /項目が無効/, 'v1 record parsing stays strict and unchanged');
+    assert.throws(() => parseLedgerV2(JSON.stringify({ directives: [{ ...received[0], project_id: 'source-a' }] })), /項目が無効/, 'source project IDs are removed by the partitioning step before v2 storage');
+    assert.throws(() => parseLedgerV2(JSON.stringify({ directives: [{ ...received[0], superseded_note: 'x'.repeat(2001) }] })), /項目が無効/, 'optional source attributes remain bounded');
+    const diff = await api.diff('internal-a', oldVersion.id, projectA.latestVersionId);
+    assert.deepEqual(diff.modified[0].attributes.map(attribute => attribute.name), ['status', 'superseded_by', 'superseded_note']);
+
+    const state = { raw: [], cards: [], cores: [{ id: 'approved-core', approvedAt: '2025-01-01T00:00:00.000Z' }], events: [{ id: 'approved-event', type: 'approved' }], ledgerBaseline: { versionId: 'legacy-v1' } };
+    const preserved = structuredClone(state);
+    const actor = { id: 'local-preview-user', role: 'designer' };
+    const first = await api.createWorkspace({ projectId: 'internal-a', actor, state, sourceVersionId: oldVersion.id, confirm: true, idempotencyKey: 'local-confirm-version-1' });
+    const second = await api.createWorkspace({ projectId: 'internal-a', actor, state, sourceVersionId: projectA.latestVersionId, confirm: true, idempotencyKey: 'local-confirm-version-2' });
+    assert.notEqual(first.workspaceId, second.workspaceId, 'historical and latest source versions have separate workspaces');
+    const workspace = await api.getWorkspace({ projectId: 'internal-a', state, sourceVersionId: oldVersion.id });
+    assert.equal(workspace.entries[0].directive.superseded_note, '架空の後継指示に置き換わった説明。', 'workspace copies retain bounded source attributes');
+    await api.saveWorkspaceCorrection({ projectId: 'internal-a', actor, state, workspaceId: workspace.id, directiveId: 'fixture-0001', correction: { text: '仅属于历史版本工作副本的架空修正。', scope: '架空范围', keywords: ['synthetic'], reason: '版本隔离测试' } });
+    assert.equal((await api.getWorkspace({ projectId: 'internal-a', state, sourceVersionId: projectA.latestVersionId })).entries[0].pendingCorrection, undefined);
+    assert.deepEqual({ raw: state.raw, cards: state.cards, cores: state.cores, events: state.events, ledgerBaseline: state.ledgerBaseline }, { raw: preserved.raw, cards: preserved.cards, cores: preserved.cores, events: preserved.events, ledgerBaseline: preserved.ledgerBaseline });
+    assert.deepEqual(await readFile(join(directory, oldVersion.snapshotKey)), oldSnapshotBytes, 'a saved correction does not rewrite the local immutable snapshot');
+});
+
+test('opt-in development server binds the authenticated local project to its configured mapping', { timeout: 30000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'ledger-v2-local-http-'));
+    const catalogDir = join(directory, 'catalog'), stateDir = join(directory, 'state');
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const project = await writeV2Fixture(catalogDir, { projectId: 'internal-local', sourceProjectId: 'source-local', directiveCount: 517 });
+    const manifest = {
+        schemaVersion: 2, catalogHash: '0'.repeat(64),
+        source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'synthetic-fixture', commitSha: 'b'.repeat(40), blobSha: 'c'.repeat(40), fetchedAt: '2026-02-03T00:00:00.000Z' },
+        projects: [project]
+    };
+    const withoutHash = { ...manifest }; delete withoutHash.catalogHash;
+    manifest.catalogHash = hash(canonical(withoutHash));
+    await writeFile(join(catalogDir, 'index.json'), JSON.stringify(manifest));
+    await mkdir(stateDir, { recursive: true });
+    const probe = createServer();
+    await new Promise((resolve, reject) => { probe.once('error', reject); probe.listen(0, '127.0.0.1', resolve); });
+    const port = probe.address().port;
+    await new Promise(resolve => probe.close(resolve));
+    const origin = `http://127.0.0.1:${port}`;
+    const serverEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(SUPABASE_|TEAMS_|SMTP2GO_|EMAIL_CODE_|MAIL_|AGENT_|LEDGER_|AWS_|VITE_|AUTH_|WEBAUTHN_)/.test(key)));
+    Object.assign(serverEnv, {
+        NODE_ENV: 'development', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'false', DEMO_PASSWORD: 'synthetic-password',
+        ABKP_LOCAL_V2_PREVIEW: 'true', ABKP_BIND_HOST: '127.0.0.1', DEMO_PROJECT_ID: 'internal-local',
+        DATA_DIR: stateDir, LEDGER_V2_DATA_DIR: catalogDir,
+        LEDGER_V2_PROJECT_MAP: JSON.stringify([{ sourceProjectId: 'source-local', internalProjectId: 'internal-local' }]),
+        PORT: String(port), CLIENT_ORIGIN: origin
+    });
+    const child = spawn(process.execPath, ['server/index.js'], { env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let logs = '';
+    child.stdout.on('data', bytes => { logs += bytes; });
+    child.stderr.on('data', bytes => { logs += bytes; });
+    t.after(async () => { child.kill(); if (child.exitCode === null) await new Promise(resolve => child.once('exit', resolve)); });
+    let ready = false;
+    for (let attempt = 0; attempt < 100; attempt++) {
+        try { if ((await fetch(`${origin}/api/health`)).ok) { ready = true; break; } } catch {}
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(ready, true, `local v2 preview did not start: ${logs}`);
+    const login = await fetch(`${origin}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: 'author', password: 'synthetic-password' }) });
+    assert.equal(login.status, 200);
+    const token = (await login.json()).token;
+    const legacy = await fetch(`${origin}/api/ledger-versions`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.deepEqual(await legacy.json(), { ready: false, latestVersionId: null, versions: [] }, 'local v2 preview does not discover a repository v1 catalog');
+    const listing = await fetch(`${origin}/api/v2/ledger-versions?limit=1&projectId=internal-b`, { headers: { Authorization: `Bearer ${token}` } });
+    const page = await listing.json();
+    assert.equal(listing.status, 200);
+    assert.equal(page.latestVersionId, project.latestVersionId, 'query strings cannot switch the server-authenticated project');
+    assert.equal(page.versions[0].id, project.latestVersionId);
+    assert.equal(page.versions.length, 1);
+    assert.equal(page.nextCursor !== null, true);
+    assert.equal(logs.includes('API ready:'), true);
+});

@@ -3,8 +3,8 @@ import { z } from 'zod';
 export const MAX_LEDGER_BYTES = 1024 * 1024;
 const required = max => z.string().max(max).refine(value => value.trim().length > 0);
 const tags = z.array(required(160)).max(80);
-const record = z.object({
-    id: required(80).refine(value => /^[A-Za-z0-9._-]+$/.test(value)),
+const record = (idLimit, v2 = false) => z.object({
+    id: required(idLimit).refine(value => /^[A-Za-z0-9._-]+$/.test(value)),
     kind: z.enum(['forbid', 'require', 'rule', 'exercise', 'fact', 'reference']),
     text: required(12000),
     scope: required(500),
@@ -13,11 +13,16 @@ const record = z.object({
     match: tags.optional(),
     reconfirmed: z.string().max(6000).optional(),
     violated_by: z.string().max(6000).nullable().optional(),
-    note: z.string().max(6000).optional()
+    note: z.string().max(6000).optional(),
+    ...(v2 ? {
+        status: z.string().max(32).optional(),
+        superseded_by: z.string().max(120).optional(),
+        superseded_note: z.string().max(2000).optional()
+    } : {})
 }).strict();
 const descriptions = z.record(z.string().max(100), z.string().max(6000));
-const ledger = z.object({
-    directives: z.array(record).min(1).max(500),
+const ledger = (maxDirectives, maxIdLength) => z.object({
+    directives: z.array(record(maxIdLength)).min(1).max(maxDirectives),
     note: z.string().max(12000).optional(),
     incomplete: z.boolean().optional(),
     incomplete_reason: z.string().max(12000).optional(),
@@ -26,14 +31,22 @@ const ledger = z.object({
     sources: descriptions.optional()
 }).strict();
 
-export function parseLedger(text, { maxBytes = MAX_LEDGER_BYTES, maxDirectives = 500 } = {}) {
+function parseLedgerWithLimits(text, { maxBytes, maxDirectives, maxIdLength, v2 = false }) {
     const invalid = (message, status = 400) => Object.assign(new Error(message), { status });
     if (typeof text !== 'string') throw invalid('台帳 JSON を入力してください。');
     if (new TextEncoder().encode(text).length > maxBytes) throw invalid(`台帳 JSON は ${maxBytes} bytes 以下にしてください。`, 413);
     let data;
     try { data = JSON.parse(text.replace(/^\uFEFF/, '')); }
     catch { throw invalid('JSON の書式を確認してください。'); }
-    const schema = maxDirectives === 500 ? ledger : ledger.extend({ directives: z.array(record).min(1).max(maxDirectives) });
+    const schema = v2 ? z.object({
+        directives: z.array(record(maxIdLength, true)).min(1).max(maxDirectives),
+        note: z.string().max(12000).optional(),
+        incomplete: z.boolean().optional(),
+        incomplete_reason: z.string().max(12000).optional(),
+        kinds: descriptions.optional(),
+        match_note: z.string().max(12000).optional(),
+        sources: descriptions.optional()
+    }).strict() : ledger(maxDirectives, maxIdLength);
     const result = schema.safeParse(data);
     if (!result.success) {
         const path = result.error.issues[0].path.join('.') || 'ルート';
@@ -47,9 +60,15 @@ export function parseLedger(text, { maxBytes = MAX_LEDGER_BYTES, maxDirectives =
     return result.data;
 }
 
-/** v2 capacity is deliberately opt-in; legacy callers retain the v1 limits. */
-export function parseLedgerV2(text, options = {}) {
-    return parseLedger(text, { maxBytes: options.maxBytes ?? 16 * 1024 * 1024, maxDirectives: options.maxDirectives ?? 10000 });
+export function parseLedger(text) {
+    return parseLedgerWithLimits(text, { maxBytes: MAX_LEDGER_BYTES, maxDirectives: 500, maxIdLength: 80 });
+}
+
+// V2 snapshots have their own contract limits and do not silently inherit the
+// v1 parser's 500-record ceiling. This remains read-only and bounded locally.
+export const MAX_LEDGER_V2_BYTES = 32 * 1024 * 1024;
+export function parseLedgerV2(text) {
+    return parseLedgerWithLimits(text, { maxBytes: MAX_LEDGER_V2_BYTES, maxDirectives: 10000, maxIdLength: 120, v2: true });
 }
 
 export const directiveKinds = { forbid: '禁止', require: '必須', rule: 'ルール', exercise: '演習', fact: '事実', reference: '参考' };

@@ -10,21 +10,37 @@ import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { z } from 'zod';
 import { apply, demoUsers, seed, emptyState, finalizeLedgerVersion } from '../shared/domain.js';
 import { authDatabaseError, installAuth } from './auth.js';
-import { assertLedgerProject, createLedgerCatalog, createLedgerV2Api, createMockLedgerV2Provider } from './ledger-catalog.js';
+import { assertLedgerProject, createLedgerCatalog, createLedgerV2Api, createLocalLedgerV2Provider, createMockLedgerV2Provider } from './ledger-catalog.js';
 import { installAgentAdvice } from './agent-advice.js';
 const demo = process.env.DEMO_MODE === 'true';
 const demoAuthBypass = process.env.DEMO_AUTH_BYPASS === 'true';
+const localV2Preview = process.env.ABKP_LOCAL_V2_PREVIEW === 'true';
 if (demoAuthBypass && (!demo || process.env.NODE_ENV === 'production')) throw new Error('DEMO_AUTH_BYPASS requires DEMO_MODE=true and is not available in production');
+let demoProjectId = 'demo';
+let ledgerV2Api = null;
+if (localV2Preview) {
+    if (process.env.NODE_ENV !== 'development' || !demo || demoAuthBypass || process.env.ABKP_BIND_HOST !== '127.0.0.1'
+        || !process.env.DEMO_PROJECT_ID || !process.env.DEMO_PASSWORD || !process.env.DATA_DIR || !process.env.LEDGER_V2_DATA_DIR || !process.env.LEDGER_V2_PROJECT_MAP) {
+        throw new Error('Local v2 preview requires development mode, an explicit password, 127.0.0.1, and explicit state, ledger, project, and mapping configuration');
+    }
+    if (resolve(process.env.DATA_DIR) === resolve(process.env.LEDGER_V2_DATA_DIR)) throw new Error('Local v2 app state and immutable ledger directories must be separate');
+    let mapping;
+    try { mapping = JSON.parse(process.env.LEDGER_V2_PROJECT_MAP); }
+    catch { throw new Error('LEDGER_V2_PROJECT_MAP must be a JSON array of explicit sourceProjectId/internalProjectId pairs'); }
+    if (!Array.isArray(mapping) || !mapping.some(item => item?.internalProjectId === process.env.DEMO_PROJECT_ID)) throw new Error('DEMO_PROJECT_ID must have one explicit source mapping');
+    demoProjectId = process.env.DEMO_PROJECT_ID;
+    ledgerV2Api = createLedgerV2Api({ provider: createLocalLedgerV2Provider({ directory: process.env.LEDGER_V2_DATA_DIR, sourceToInternalProject: mapping }) });
+}
 const demoUser = demoUsers.find(user => user.id === (process.env.DEMO_USER_ID || 'author'));
 if (demoAuthBypass && !demoUser) throw new Error(`DEMO_USER_ID is invalid: ${process.env.DEMO_USER_ID}`);
 const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KEY;
 if (!demo && (!url || !key)) throw new Error('Configure Supabase or explicitly set DEMO_MODE=true in .env');
 const db = demo ? null : createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
 const app = express(), sessions = new Map();
-const ledgerCatalog = createLedgerCatalog();
-const ledgerV2Api = process.env.NODE_ENV === 'test' && process.env.LEDGER_V2_MOCK_PROVIDER === 'true'
-    ? createLedgerV2Api({ provider: createMockLedgerV2Provider({ projectId: process.env.LEDGER_V2_MOCK_PROJECT_ID || 'demo', directiveCount: Number(process.env.LEDGER_V2_MOCK_DIRECTIVE_COUNT) || 2 }) })
-    : null;
+// In local v2 mode, keep the legacy reader pointed at an empty private path so
+// the preview cannot accidentally discover a repository v1 catalog.
+const ledgerCatalog = createLedgerCatalog(localV2Preview ? resolve(process.env.DATA_DIR, 'v1-read-only-empty') : undefined);
+if (!localV2Preview && process.env.NODE_ENV === 'test' && process.env.LEDGER_V2_MOCK_PROVIDER === 'true') ledgerV2Api = createLedgerV2Api({ provider: createMockLedgerV2Provider({ projectId: process.env.LEDGER_V2_MOCK_PROJECT_ID || 'demo', directiveCount: Number(process.env.LEDGER_V2_MOCK_DIRECTIVE_COUNT) || 2 }) });
 app.set('trust proxy', 1);
 app.use(helmet({ referrerPolicy: { policy: 'no-referrer' } })); app.use(cors({ origin: demo ? (process.env.CLIENT_ORIGIN || 'http://127.0.0.1:5173').split(',').map(s => s.trim()) : process.env.AUTH_ORIGIN, credentials: true }));
 app.use('/api/auth', express.json({ limit: '32kb' })); app.use(express.json({ limit: '8mb' })); app.use('/api', rateLimit({ windowMs: 60000, limit: 180, standardHeaders: 'draft-8', legacyHeaders: false }));
@@ -42,7 +58,7 @@ app.post('/api/login', rateLimit({ windowMs: 60000, limit: 15 }), async (req, re
             if (demoAuthBypass) return res.status(410).json({ error: 'ローカル認証バイパス中のためログインは不要です。' });
             const user = demoUsers.find(u => u.id === req.body.userId);
             if (!user || req.body.password !== (process.env.DEMO_PASSWORD || 'knowledge-demo')) return res.status(401).json({ error: 'ログイン情報が違います。' });
-            return res.json({ token: createSession({ user, project: 'demo' }) });
+            return res.json({ token: createSession({ user, project: demoProjectId }) });
         }
         res.sendStatus(410);
     } catch (error) { next(error); }
@@ -53,9 +69,9 @@ app.post('/api/register', rateLimit({ windowMs: 60000, limit: 10 }), async (req,
 app.use('/api', async (req, res, next) => {
     try {
         const token = (req.headers.authorization || '').replace(/^Bearer /, '');
-        const session = demoAuthBypass ? { user: demoUser, project: 'demo', expires: Number.POSITIVE_INFINITY } : demo ? sessions.get(token) : req.authSession;
+        const session = demoAuthBypass ? { user: demoUser, project: demoProjectId, expires: Number.POSITIVE_INFINITY } : demo ? sessions.get(token) : req.authSession;
         if (!session || (demo ? session.expires < Date.now() : !session.user_id)) { if (demo) sessions.delete(token); return res.status(401).json({ error: 'ログインしてください。' }); }
-        if (demo) { req.demoSession = session; req.actor = session.user; req.project = 'demo'; req.users = demoUsers; }
+        if (demo) { req.demoSession = session; req.actor = session.user; req.project = demoProjectId; req.users = demoUsers; }
         else {
             const { data: member, error: e } = await db.from('memberships').select('project_id,user_id,display_name,role').eq('user_id', session.user_id).eq('project_id', session.project_id).maybeSingle(); if (e) throw e;
             if (!member) return res.status(403).json({ error: 'プロジェクトへの登録がありません。管理者に確認してください。' });
