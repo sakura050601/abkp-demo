@@ -45,8 +45,9 @@ if (localLedgerPreview) {
     catch { throw new Error('LEDGER_LOCAL_PREVIEW_PROJECT_MAP must be a JSON array of explicit sourceProjectId/internalProjectId pairs'); }
     if (!Array.isArray(mapping) || !mapping.some(item => item?.internalProjectId === process.env.DEMO_PROJECT_ID)) throw new Error('DEMO_PROJECT_ID must have an explicit local source mapping');
     const resolvedState = resolve(process.env.DATA_DIR), resolvedSnapshots = resolve(process.env.LEDGER_LOCAL_PREVIEW_SNAPSHOTS_DIR);
-    if (resolvedState === resolvedSnapshots || resolvedState.startsWith(`${resolvedSnapshots}${sep}`) || resolvedSnapshots.startsWith(`${resolvedState}${sep}`)
-        || resolvedState === resolve(process.env.LEDGER_LOCAL_PREVIEW_CATALOG)) throw new Error('Local application state must be separate from immutable ledger files');
+    const resolvedCatalog = resolve(process.env.LEDGER_LOCAL_PREVIEW_CATALOG);
+    const overlaps = (left, right) => left === right || left.startsWith(`${right}${sep}`) || right.startsWith(`${left}${sep}`);
+    if (overlaps(resolvedState, resolvedSnapshots) || overlaps(resolvedState, resolvedCatalog)) throw new Error('Local application state must be separate from immutable ledger files');
     demoProjectId = process.env.DEMO_PROJECT_ID;
     localLedgerPreviewApi = createLocalLedgerPreviewApi({ provider: createLocalLedgerPreviewProvider({
         catalogPath: process.env.LEDGER_LOCAL_PREVIEW_CATALOG,
@@ -147,6 +148,44 @@ app.get('/api/local-preview/ledger-versions/:versionId', async (req, res, next) 
         res.set('Cache-Control', 'private, no-store').json(result);
     } catch (error) { next(error); }
 });
+const ledgerWorkspaceRequest = z.object({ sourceVersionId: z.string().min(1).max(120), confirm: z.boolean(), idempotencyKey: z.string().min(8).max(128) }).strict();
+const workspaceCorrectionRequest = z.object({ text: z.string(), scope: z.string(), keywords: z.array(z.string()).optional(), reason: z.string() }).strict();
+app.post('/api/local-preview/ledger-workspaces', async (req, res, next) => {
+    try {
+        if (!localLedgerPreviewApi) throw Object.assign(new Error('ローカル台帳プレビューは有効ではありません。'), { status: 404 });
+        const input = ledgerWorkspaceRequest.parse(req.body);
+        const work = queue.then(async () => {
+            const record = await read(req.project);
+            const result = await localLedgerPreviewApi.createWorkspace({ projectId: req.project, actor: req.actor, state: record.payload, ...input });
+            if (result.created) { record.revision++; await save(req.project, record); }
+            const { created, ...response } = result;
+            return response;
+        });
+        queue = work.catch(() => { });
+        res.set('Cache-Control', 'private, no-store').json(await work);
+    } catch (error) { next(error); }
+});
+app.get('/api/local-preview/ledger-workspaces', async (req, res, next) => {
+    try {
+        if (!localLedgerPreviewApi) throw Object.assign(new Error('ローカル台帳プレビューは有効ではありません。'), { status: 404 });
+        const work = await queue.then(async () => localLedgerPreviewApi.getWorkspace({ projectId: req.project, state: (await read(req.project)).payload, sourceVersionId: req.query.sourceVersionId }));
+        res.set('Cache-Control', 'private, no-store').json({ workspace: work });
+    } catch (error) { next(error); }
+});
+app.put('/api/local-preview/ledger-workspaces/:workspaceId/entries/:directiveId', async (req, res, next) => {
+    try {
+        if (!localLedgerPreviewApi) throw Object.assign(new Error('ローカル台帳プレビューは有効ではありません。'), { status: 404 });
+        const correction = workspaceCorrectionRequest.parse(req.body);
+        const work = queue.then(async () => {
+            const record = await read(req.project);
+            const result = await localLedgerPreviewApi.saveWorkspaceCorrection({ projectId: req.project, actor: req.actor, state: record.payload, workspaceId: req.params.workspaceId, directiveId: req.params.directiveId, correction });
+            record.revision++; await save(req.project, record);
+            return result;
+        });
+        queue = work.catch(() => { });
+        res.set('Cache-Control', 'private, no-store').json(await work);
+    } catch (error) { next(error); }
+});
 app.get('/api/v2/ledger-versions', async (req, res, next) => {
     try {
         if (!ledgerV2Api) return res.set('Cache-Control', 'private, no-store').json({ schemaVersion: 2, latestVersionId: null, versions: [], nextCursor: null });
@@ -168,7 +207,6 @@ app.get('/api/v2/ledger-diffs', async (req, res, next) => {
         res.set('Cache-Control', 'private, no-store').json(result);
     } catch (error) { next(error); }
 });
-const ledgerWorkspaceRequest = z.object({ sourceVersionId: z.string().min(1).max(120), confirm: z.boolean(), idempotencyKey: z.string().min(8).max(128) }).strict();
 app.post('/api/v2/ledger-workspaces', async (req, res, next) => {
     try {
         if (!ledgerV2Api) throw Object.assign(new Error('このプロジェクトでは台帳バージョンを利用できません。'), { status: 403 });
@@ -191,7 +229,6 @@ app.get('/api/v2/ledger-workspaces', async (req, res, next) => {
         res.set('Cache-Control', 'private, no-store').json({ workspace: work });
     } catch (error) { next(error); }
 });
-const workspaceCorrectionRequest = z.object({ text: z.string(), scope: z.string(), keywords: z.array(z.string()).optional(), reason: z.string() }).strict();
 app.put('/api/v2/ledger-workspaces/:workspaceId/entries/:directiveId', async (req, res, next) => {
     try {
         if (!ledgerV2Api) throw Object.assign(new Error('作業コピーが見つかりません。'), { status: 404 });

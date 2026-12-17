@@ -228,7 +228,7 @@ test('v2 graph details render an unknown synthetic kind as a neutral label with 
     assert.equal(logs, '');
 });
 
-test('local catalog preview defaults to latest, switches full synthetic snapshots, and never enables editing', { timeout: 60000 }, async t => {
+test('local catalog preview defaults to latest, switches versions, and saves correction only in that version workspace', { timeout: 60000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'ledger-local-preview-browser-'));
     const origin = 'http://127.0.0.1:4422';
     const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', ABKP_BIND_HOST: '127.0.0.1', PORT: '4422', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: join(dir, 'state') }, stdio: 'pipe' });
@@ -256,6 +256,7 @@ test('local catalog preview defaults to latest, switches full synthetic snapshot
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox'] });
     t.after(() => browser.close());
     const page = await browser.newPage();
+    let workspace = null;
     await page.route('**/api/local-preview/ledger-versions**', async route => {
         const url = new URL(route.request().url());
         const versionId = url.pathname.split('/').at(-1);
@@ -268,11 +269,40 @@ test('local catalog preview defaults to latest, switches full synthetic snapshot
         const summary = summaries.find(item => item.id === versionId);
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ version: { ...summary, sha256: 'e'.repeat(64), contentSha256: 'd'.repeat(64), bytes: 300 }, directives: filtered, nextCursor: null }) });
     });
+    await page.route('**/api/local-preview/ledger-workspaces**', async route => {
+        const request = route.request(), url = new URL(request.url());
+        if (request.method() === 'POST') {
+            const { sourceVersionId } = request.postDataJSON();
+            const records = sourceVersionId === latestId ? latestDirectives : historicalDirectives;
+            workspace = { id: 'fictional-workspace-local-1', projectId: 'fictional-internal-project', sourceVersionId, state: 'draft', entries: records.map(directive => ({ directiveId: directive.id, directive: structuredClone(directive), state: 'draft' })), events: [] };
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId, state: 'draft', createdAt: '2026-02-04T00:00:00.000Z' }) });
+        }
+        if (request.method() === 'PUT') {
+            const correction = request.postDataJSON(), directiveId = url.pathname.split('/').at(-1), entry = workspace.entries.find(item => item.directiveId === directiveId);
+            entry.pendingCorrection = { directive: { ...entry.directive, text: correction.text, scope: correction.scope, topics: correction.keywords }, reason: correction.reason, actorId: 'fictional-designer' };
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId: workspace.sourceVersionId, directiveId, state: 'draft', pendingCorrection: entry.pendingCorrection }) });
+        }
+        const sourceVersionId = url.searchParams.get('sourceVersionId');
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspace: workspace?.sourceVersionId === sourceVersionId ? workspace : null }) });
+    });
     await page.goto(origin);
     const versionSelect = page.getByLabel('台帳の日付', { exact: true });
     await expect(versionSelect).toHaveValue(latestId);
     await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: '修正案を作成', exact: true })).toHaveCount(0);
+    await page.getByRole('button', { name: 'この版の作業コピーを作成', exact: true }).click();
+    await page.getByLabel('この版から新しい作業コピーを作成することを確認しました。').check();
+    await page.getByRole('button', { name: '作業コピーを作成する', exact: true }).click();
+    await expect(page.getByText('作業コピーを編集中', { exact: true })).toBeVisible();
+    await page.locator('.network-result > button').first().click();
+    await page.getByRole('button', { name: '作業コピーに修正を保存', exact: true }).click();
+    await page.getByLabel('修正後の指示').fill('Synthetic correction saved only to the selected latest workspace.');
+    await page.getByLabel('適用範囲').fill('Synthetic correction scope');
+    await page.getByLabel('修正理由').fill('Synthetic version isolation browser test.');
+    await page.getByRole('button', { name: '作業コピーに保存', exact: true }).click();
+    await expect(page.getByText('修正案があります。上の本文は反映前の内容です。最終承認後に更新されます。', { exact: true })).toBeVisible();
+    assert.equal(workspace.sourceVersionId, latestId);
+    assert.equal(workspace.entries[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');
     const sourceFilter = page.getByLabel('来源项目分类', { exact: true });
     await sourceFilter.selectOption('source:fictional-source-a');
     await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
@@ -281,6 +311,7 @@ test('local catalog preview defaults to latest, switches full synthetic snapshot
     await expect(versionSelect).toHaveValue(historicalId);
     assert.ok((await versionSelect.locator('option:checked').textContent()).includes('初期データ（2件）'));
     await expect(page.getByText('Synthetic historical record.', { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'この版を承認用に確定', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'この版の作業コピーを作成', exact: true })).toBeVisible();
+    assert.notEqual(workspace.sourceVersionId, historicalId, 'switching versions does not carry the latest workspace correction into history');
     assert.equal(logs, '');
 });

@@ -50,17 +50,17 @@ async function writeV2Fixture(root, { projectId, sourceProjectId, directiveCount
     return { projectId, mappingRevision: 'd'.repeat(64), latestVersionId: versions[0].id, versions };
 }
 
-async function writeLocalPreviewFixture(root, { unknownSource = false, historicalCount = 2, latestCount = 3 } = {}) {
+async function writeLocalPreviewFixture(root, { unknownSource = false, historicalCount = 2, latestCount = 3, sourceA = 'source-a' } = {}) {
     await mkdir(root, { recursive: true });
     const historical = { directives: [
         { id: 'fictional-history-1', kind: 'fictional-kind', text: '合成の初期記録。', scope: '架空の範囲', source: 'fixture', topics: [], local_extension: { note: 'preserve me' } },
         ...Array.from({ length: Math.max(0, historicalCount - 1) }, (_, index) => ({ id: `fictional-history-${index + 2}`, kind: 'fact', text: `合成の初期記録 ${index + 2}。`, scope: '架空の範囲', source: 'fixture', topics: [] }))
     ] };
     const latest = { directives: [
-        { id: 'fictional-latest-1', kind: 'fictional-kind-long', text: '合成の最新記録。', scope: '架空の範囲', source: 'fixture', topics: [], project_id: 'source-a', local_extension: 'retained' },
+        { id: 'fictional-latest-1', kind: 'fictional-kind-long', text: '合成の最新記録。', scope: '架空の範囲', source: 'fixture', topics: [], project_id: sourceA, local_extension: 'retained' },
         { id: 'fictional-latest-2', kind: 'require', text: '別の合成記録。', scope: '架空の範囲', source: 'fixture', topics: [], project_id: unknownSource ? 'source-unknown' : 'source-b' },
         { id: 'fictional-latest-3', kind: 'fact', text: '未分类的合成记录。', scope: '架空の範囲', source: 'fixture', topics: [] },
-        ...Array.from({ length: Math.max(0, latestCount - 3) }, (_, index) => ({ id: `fictional-latest-${index + 4}`, kind: 'fact', text: `合成の最新追加記録 ${index + 4}。`, scope: '架空の範囲', source: 'fixture', topics: [], project_id: index % 2 ? 'source-a' : 'source-b' }))
+            ...Array.from({ length: Math.max(0, latestCount - 3) }, (_, index) => ({ id: `fictional-latest-${index + 4}`, kind: 'fact', text: `合成の最新追加記録 ${index + 4}。`, scope: '架空の範囲', source: 'fixture', topics: [], project_id: index % 2 ? sourceA : 'source-b' }))
     ] };
     const snapshots = [
         { filename: 'expert_directives_historical.json', captureKind: 'historical', capturedDate: null, ledger: historical },
@@ -200,6 +200,28 @@ test('local preview catalog adapter preserves complete records, safe historical 
     assert.equal(filtered.directives[0].local_extension, 'retained');
     await assert.rejects(api.get('internal-local', fixture.versions[1].versionId, { sourceProjectId: 'source-unknown' }), { status: 404 });
     assert.equal((await api.list('another-internal-project')).ready, false);
+});
+
+test('local preview source mappings preserve bounded punctuation source IDs while rejecting malformed values', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'ledger-local-preview-source-id-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const fixture = await writeLocalPreviewFixture(directory, { sourceA: 'source/a' });
+    const provider = createLocalLedgerPreviewProvider({ ...fixture, internalProjectId: 'internal-local', sourceToInternalProject: [
+        { sourceProjectId: 'source/a', internalProjectId: 'internal-local' },
+        { sourceProjectId: 'source-b', internalProjectId: 'internal-local' }
+    ] });
+    const api = createLocalLedgerPreviewApi({ provider });
+    const detail = await api.get('internal-local', fixture.versions[1].versionId, { sourceProjectId: 'source/a' });
+    assert.equal(detail.directives[0].sourceProjectId, 'source/a', 'the exact source identifier is preserved through classification');
+    assert.deepEqual((await api.list('internal-local')).authorizedSourceProjectIds, ['source-b', 'source/a']);
+    assert.throws(() => createLocalLedgerPreviewProvider({ ...fixture, internalProjectId: 'internal/local', sourceToInternalProject: [
+        { sourceProjectId: 'source/a', internalProjectId: 'internal/local' }
+    ] }), /mapping/i, 'internal project IDs keep the stricter legacy validator');
+    for (const sourceProjectId of ['', ' source/a', 'source/a ', 'source/a\n', 'é-source', `x${'a'.repeat(200)}`]) {
+        assert.throws(() => createLocalLedgerPreviewProvider({ ...fixture, internalProjectId: 'internal-local', sourceToInternalProject: [
+            { sourceProjectId, internalProjectId: 'internal-local' }
+        ] }), /mapping/i, `invalid source mapping ${JSON.stringify(sourceProjectId)} is rejected`);
+    }
 });
 
 test('local preview catalog adapter rejects an unmapped snapshot source without partial records', async t => {
@@ -344,5 +366,43 @@ test('opt-in localhost catalog adapter serves the complete synthetic local previ
     assert.equal(sourceResult.directives.length, 1);
     assert.equal(sourceResult.directives[0].sourceProjectAttribution, 'source');
     assert.equal(sourceResult.directives[0].local_extension, 'retained');
+    const unmappedSource = await fetch(`${origin}/api/local-preview/ledger-versions/${latestId}?sourceProjectId=source-unknown`, { headers });
+    assert.equal(unmappedSource.status, 404, 'unknown source classification remains fail-closed at the authenticated API');
+    const historicalId = firstPage.versions[0].id;
+    const snapshotBefore = await readFile(join(fixture.snapshotsDirectory, 'expert_directives_20260203_01.json'));
+    const createWorkspace = async sourceVersionId => {
+        const response = await fetch(`${origin}/api/local-preview/ledger-workspaces?projectId=attacker-selected-project`, {
+            method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ sourceVersionId, confirm: true, idempotencyKey: `confirm-${sourceVersionId}` })
+        });
+        assert.equal(response.status, 200);
+        return response.json();
+    };
+    const latestWorkspace = await createWorkspace(latestId);
+    assert.equal((await createWorkspace(latestId)).workspaceId, latestWorkspace.workspaceId, 'workspace creation is idempotent by authenticated project and source version');
+    const historicalWorkspace = await createWorkspace(historicalId);
+    assert.notEqual(latestWorkspace.workspaceId, historicalWorkspace.workspaceId, 'the same internal project receives separate workspaces per source version');
+    const historicalPath = `/api/local-preview/ledger-workspaces?sourceVersionId=${encodeURIComponent(historicalId)}`;
+    const historicalResult = await (await fetch(`${origin}${historicalPath}`, { headers })).json();
+    const historicalEntry = historicalResult.workspace.entries[0];
+    const savedCorrection = await fetch(`${origin}/api/local-preview/ledger-workspaces/${encodeURIComponent(historicalWorkspace.workspaceId)}/entries/${encodeURIComponent(historicalEntry.directiveId)}`, {
+        method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '仅历史版本工作区中的虚构修正。', scope: '虚构范围', keywords: ['synthetic'], reason: '验证不同版本隔离' })
+    });
+    assert.equal(savedCorrection.status, 200);
+    const itLogin = await fetch(`${origin}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: 'it', password: 'synthetic-password' }) });
+    const itToken = (await itLogin.json()).token;
+    const deniedCorrection = await fetch(`${origin}/api/local-preview/ledger-workspaces/${encodeURIComponent(latestWorkspace.workspaceId)}/entries/fictional-latest-1`, {
+        method: 'PUT', headers: { Authorization: `Bearer ${itToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text: '不得保存的架空修正。', scope: '虚构范围', reason: '权限检查' })
+    });
+    assert.equal(deniedCorrection.status, 403, 'the existing correction role check still excludes IT');
+    const latestState = await (await fetch(`${origin}/api/local-preview/ledger-workspaces?sourceVersionId=${encodeURIComponent(latestId)}`, { headers })).json();
+    const historicalState = await (await fetch(`${origin}${historicalPath}`, { headers })).json();
+    assert.equal(latestState.workspace.entries[0].pendingCorrection, undefined, 'the latest workspace does not inherit historical corrections');
+    assert.equal(historicalState.workspace.entries[0].pendingCorrection.directive.text, '仅历史版本工作区中的虚构修正。');
+    const missingProjectWorkspace = await fetch(`${origin}/api/local-preview/ledger-workspaces?sourceVersionId=${encodeURIComponent(latestId)}&projectId=unmapped-project`, { headers });
+    assert.equal((await missingProjectWorkspace.json()).workspace.projectId, 'internal-local', 'request parameters cannot switch the authenticated internal project');
+    assert.deepEqual(await readFile(join(fixture.snapshotsDirectory, 'expert_directives_20260203_01.json')), snapshotBefore, 'saving a correction leaves the original snapshot bytes unchanged');
     assert.equal(logs.includes('API ready:'), true);
 });

@@ -127,12 +127,13 @@ export default function LedgerVersions({
     useEffect(() => {
         let active = true;
         setWorkspace(null); setWorkspaceActive(false); setWorkspaceError('');
-        if (!snapshot?.v2) return () => { active = false; };
-        request(`/v2/ledger-workspaces?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`).then(result => {
+        if (!snapshot?.v2 && !snapshot?.localPreview) return () => { active = false; };
+        const workspaceApi = snapshot.localPreview ? '/local-preview/ledger-workspaces' : '/v2/ledger-workspaces';
+        request(`${workspaceApi}?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`).then(result => {
             if (active) setWorkspace(result.workspace);
         }).catch(error => { if (active) setWorkspaceError(error.message); });
         return () => { active = false; };
-    }, [snapshot?.version?.id, snapshot?.v2, request]);
+    }, [snapshot?.version?.id, snapshot?.v2, snapshot?.localPreview, request]);
 
     const baselineIds = useMemo(() => new Set(baseline?.cardIds || []), [baseline?.cardIds]);
     const approvalCards = useMemo(() => cards.filter(card => baselineIds.has(card.id)), [cards, baselineIds]);
@@ -151,11 +152,12 @@ export default function LedgerVersions({
     const working = versionId === WORKING;
     const registered = versionId === REGISTERED;
     const source = Boolean(versionId && !working && !registered);
-    const workspaceMode = Boolean(source && snapshot?.v2 && workspaceActive && workspace?.sourceVersionId === snapshot.version.id);
+    const versionWorkspaceEnabled = Boolean(snapshot?.v2 || snapshot?.localPreview);
+    const workspaceMode = Boolean(source && versionWorkspaceEnabled && workspaceActive && workspace?.sourceVersionId === snapshot.version.id);
     const latest = source && versionId === catalog?.latestVersionId;
     const loading = catalogLoading || (source && snapshotLoading);
     const error = catalogError || snapshotError;
-    const canFinalize = !catalog?.isLocalPreview && ['designer', 'senior', 'supervisor'].includes(user.role);
+    const canFinalize = ['designer', 'senior', 'supervisor'].includes(user.role);
     const hasOtherCards = cards.some(card => card.directive && !baselineIds.has(card.id));
     const showRegistered = !baseline || hasOtherCards || registered || directiveIds;
     const metadata = source ? snapshot?.version : working ? catalog?.versions.find(version => version.id === baseline?.versionId) : null;
@@ -168,11 +170,12 @@ export default function LedgerVersions({
         if (value !== REGISTERED && directiveIds) clearFilter?.();
     }
     async function finalize() {
-        if (!confirmed || !snapshot || busy || (baseline && !snapshot.v2)) return;
-        if (snapshot.v2) {
-            const result = await request('/v2/ledger-workspaces', { method: 'POST', body: JSON.stringify({ sourceVersionId: snapshot.version.id, confirm: true, idempotencyKey: `confirm-${snapshot.version.id}` }) });
+        if (!confirmed || !snapshot || busy || (baseline && !versionWorkspaceEnabled)) return;
+        if (versionWorkspaceEnabled) {
+            const workspaceApi = snapshot.localPreview ? '/local-preview/ledger-workspaces' : '/v2/ledger-workspaces';
+            const result = await request(workspaceApi, { method: 'POST', body: JSON.stringify({ sourceVersionId: snapshot.version.id, confirm: true, idempotencyKey: `confirm-${snapshot.version.id}` }) });
             setWorkspaceCreated(result);
-            const loaded = await request(`/v2/ledger-workspaces?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`);
+            const loaded = await request(`${workspaceApi}?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`);
             setWorkspace(loaded.workspace); setWorkspaceActive(true);
             setConfirming(false);
             return;
@@ -181,8 +184,9 @@ export default function LedgerVersions({
         if (result) selectVersion(WORKING);
     }
     async function saveWorkspaceCorrection(card, correction) {
-        const saved = await request(`/v2/ledger-workspaces/${encodeURIComponent(workspace.id)}/entries/${encodeURIComponent(card.directive.id)}`, { method: 'PUT', body: JSON.stringify(correction) });
-        const loaded = await request(`/v2/ledger-workspaces?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`);
+        const workspaceApi = snapshot.localPreview ? '/local-preview/ledger-workspaces' : '/v2/ledger-workspaces';
+        const saved = await request(`${workspaceApi}/${encodeURIComponent(workspace.id)}/entries/${encodeURIComponent(card.directive.id)}`, { method: 'PUT', body: JSON.stringify(correction) });
+        const loaded = await request(`${workspaceApi}?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`);
         setWorkspace(loaded.workspace);
         return saved;
     }
@@ -209,7 +213,7 @@ export default function LedgerVersions({
         {source && !loading && <span className="ledger-mode-chip" title={workspaceMode ? '修正は確認済み作業コピー内に保存されます。' : '取得元の台帳は閲覧のみです。'}>{workspaceMode ? '作業コピーを編集中' : latest ? '最新版を表示' : '過去の版を表示'}</span>}
         {source && workspace && !workspaceMode && <button className="secondary" onClick={() => setWorkspaceActive(true)}>この版の作業コピーを開く</button>}
         {workspaceMode && <button className="secondary" onClick={() => setWorkspaceActive(false)}>原本に戻る</button>}
-        {source && snapshot && (!baseline || snapshot.v2) && canFinalize && <button className="secondary ledger-finalize-button" disabled={busy} onClick={() => { setConfirming(value => !value); setConfirmed(false); setWorkspaceCreated(null); }}>{snapshot.v2 ? 'この版の作業コピーを作成' : 'この版を承認用に確定'}</button>}
+        {source && snapshot && (!baseline || versionWorkspaceEnabled) && canFinalize && <button className="secondary ledger-finalize-button" disabled={busy} onClick={() => { setConfirming(value => !value); setConfirmed(false); setWorkspaceCreated(null); }}>{versionWorkspaceEnabled ? 'この版の作業コピーを作成' : 'この版を承認用に確定'}</button>}
         {catalog?.isV2 && source && <label className="ledger-diff-select">比較する版<select aria-label="差分の比較元" value={compareVersionId} onChange={event => { setCompareVersionId(event.target.value); setDiff(null); }}><option value="">比較する版を選択</option>{catalog.versions.filter(version => version.id !== versionId).map(version => <option key={version.id} value={version.id}>{compactVersionLabel(version)}</option>)}</select><button className="text-button" disabled={!compareVersionId || diffLoading} onClick={loadDiff}>差分を表示</button></label>}
         <button className="ledger-tool-button" aria-label="最新版を確認" title="最新版を確認" disabled={busy || catalogLoading} onClick={() => setReload(value => value + 1)}><RefreshCw size={17} /></button>
         <details ref={versionInfo} className="ledger-info-menu">
@@ -232,9 +236,9 @@ export default function LedgerVersions({
         <h1 className="ledger-visually-hidden">知識ネットワーク</h1>
         {error && <div role="alert" className="alert">{error}<button className="text-button" onClick={() => setReload(value => value + 1)}>再試行</button></div>}
         {!graphReady && <div className="graph-toolbar ledger-loading-toolbar">{toolbarStart}<label className="search"><Search size={18} /><input aria-label="知識ネットワークを検索" placeholder="キーワード・指示 ID・本文を検索" disabled /></label>{toolbarEnd}</div>}
-        {confirming && (!baseline || snapshot?.v2) && snapshot && <section className="panel ledger-confirm" aria-label="承認対象の確認"><h2>{snapshot.v2 ? `${compactVersionLabel(snapshot.version)} の作業コピーを作成` : `${snapshot.version.label} を承認対象にします`}</h2><p>{snapshot.v2 ? '選択した不変版を元に、独立した草案の作業コピーを作成します。既存の承認済み知識は変更しません。' : 'この台帳の承認用コピーを作成します。以後、自動取得される別の日付の台帳には切り替わりません。'}</p>{snapshot.ledger?.incomplete && <p className="hint">取得元には未完了の注記があります。最終版として利用できることを確認してください。</p>}
-            <label className="checkbox"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />{snapshot.v2 ? 'この版から新しい作業コピーを作成することを確認しました。' : '台帳の更新が完了し、この版を承認に使用することを確認しました。'}</label>
-            <div className="form-bottom"><button className="secondary" disabled={busy} onClick={() => setConfirming(false)}>キャンセル</button><button className="primary" disabled={busy || !confirmed} onClick={finalize}>{snapshot.v2 ? '作業コピーを作成する' : '承認用に確定する'}</button></div>
+        {confirming && (!baseline || versionWorkspaceEnabled) && snapshot && <section className="panel ledger-confirm" aria-label="承認対象の確認"><h2>{versionWorkspaceEnabled ? `${compactVersionLabel(snapshot.version)} の作業コピーを作成` : `${snapshot.version.label} を承認対象にします`}</h2><p>{versionWorkspaceEnabled ? '選択した不変版を元に、独立した草案の作業コピーを作成します。既存の承認済み知識は変更しません。' : 'この台帳の承認用コピーを作成します。以後、自動取得される別の日付の台帳には切り替わりません。'}</p>{snapshot.ledger?.incomplete && <p className="hint">取得元には未完了の注記があります。最終版として利用できることを確認してください。</p>}
+            <label className="checkbox"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />{versionWorkspaceEnabled ? 'この版から新しい作業コピーを作成することを確認しました。' : '台帳の更新が完了し、この版を承認に使用することを確認しました。'}</label>
+            <div className="form-bottom"><button className="secondary" disabled={busy} onClick={() => setConfirming(false)}>キャンセル</button><button className="primary" disabled={busy || !confirmed} onClick={finalize}>{versionWorkspaceEnabled ? '作業コピーを作成する' : '承認用に確定する'}</button></div>
         </section>}
         {workspaceCreated && <p className="ledger-workspace-created" role="status">作業コピーを作成しました（{workspaceCreated.workspaceId}、状態：{workspaceCreated.state}）。</p>}
         {workspaceError && <p className="ledger-workspace-error" role="alert">作業コピーを読み込めませんでした：{workspaceError}</p>}

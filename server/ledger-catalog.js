@@ -243,6 +243,8 @@ export function createLocalLedgerV2Provider({ directory, sourceToInternalProject
 }
 
 const localPreviewVersionId = /^localpv_[a-f0-9]{64}$/;
+const safeSourceProjectId = value => typeof value === 'string'
+    && /^[\x21-\x7e]{1,200}$/.test(value);
 const localPreviewFilename = /^(?:expert_directives_historical\.json|expert_directives_\d{8}_\d{2}\.json)$/;
 const MAX_LOCAL_PREVIEW_CATALOG_BYTES = 4 * 1024 * 1024;
 const MAX_LOCAL_PREVIEW_SNAPSHOT_BYTES = 64 * 1024 * 1024;
@@ -252,7 +254,7 @@ function normalizeLocalPreviewMapping(mapping, internalProjectId) {
     if (!Array.isArray(mapping) || !mapping.length || !safeLocalId(internalProjectId)) throw new Error('An explicit local preview project mapping is required');
     if (mapping.some(item => !item || typeof item !== 'object' || Array.isArray(item)
         || Object.keys(item).length !== 2 || !Object.hasOwn(item, 'sourceProjectId') || !Object.hasOwn(item, 'internalProjectId')
-        || !safeLocalId(item.sourceProjectId) || item.internalProjectId !== internalProjectId)) throw new Error('The local preview project mapping is invalid');
+        || !safeSourceProjectId(item.sourceProjectId) || item.internalProjectId !== internalProjectId)) throw new Error('The local preview project mapping is invalid');
     const sourceIds = mapping.map(item => item.sourceProjectId);
     if (new Set(sourceIds).size !== sourceIds.length) throw new Error('The local preview project mapping has duplicate source IDs');
     return new Set(sourceIds);
@@ -364,7 +366,10 @@ export function createLocalLedgerPreviewProvider({ catalogPath, snapshotsDirecto
         async getVersion(projectId, versionId) {
             if (projectId !== internalProjectId) return null;
             const version = await loadVersion(versionId);
-            return version ? { version, directives: version.directives } : null;
+            return version ? {
+                version, directives: version.directives,
+                recordHashes: Object.fromEntries(version.directives.map(record => [record.id, digest(canonicalJson(record))]))
+            } : null;
         },
         async getDetail(projectId, versionId, options = {}) {
             if (projectId !== internalProjectId) return null;
@@ -397,7 +402,7 @@ export function createLocalLedgerPreviewProvider({ catalogPath, snapshotsDirecto
 }
 
 /** Narrow API for the local catalog's non-v2 identifiers; never used by production routes. */
-export function createLocalLedgerPreviewApi({ provider }) {
+export function createLocalLedgerPreviewApi({ provider, now = () => new Date().toISOString(), id = () => `local-workspace-${randomUUID()}` }) {
     return {
         async list(projectId, { limit = 50, cursor } = {}) {
             const pageLimit = Number(limit);
@@ -432,6 +437,44 @@ export function createLocalLedgerPreviewApi({ provider }) {
             const detail = await provider.getDetail(projectId, versionId, options);
             if (!detail) fail('台帳の版が見つかりません。', 404);
             return detail;
+        },
+        async createWorkspace({ projectId, actor, state, sourceVersionId, confirm, idempotencyKey }) {
+            if (!localPreviewVersionId.test(sourceVersionId || '') || !/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey || '')) fail('入力形式が正しくありません。', 400);
+            if (confirm !== true) fail('明示的な確認が必要です。', 400);
+            if (!['designer', 'senior', 'supervisor'].includes(actor?.role)) fail('この操作は許可されていません。', 403);
+            const source = await provider.getVersion(projectId, sourceVersionId);
+            if (!source) fail('台帳の版が見つかりません。', 404);
+            if (source.directives.some(directive => !/^[A-Za-z0-9._-]{1,120}$/.test(directive.id || '') || !/^[a-f0-9]{64}$/.test(source.recordHashes?.[directive.id] || ''))) fail('台帳版の検証が完了していません。', 503);
+            const workspaces = state.ledgerWorkspaces ??= [];
+            const keyMatch = workspaces.find(item => item.projectId === projectId && item.idempotencyKey === idempotencyKey);
+            if (keyMatch) {
+                if (keyMatch.sourceVersionId !== sourceVersionId) fail('この確認キーは別の版で使用済みです。', 409);
+                return { workspaceId: keyMatch.id, sourceVersionId, state: keyMatch.state, createdAt: keyMatch.createdAt, created: false };
+            }
+            const existing = workspaces.find(item => item.projectId === projectId && item.sourceVersionId === sourceVersionId);
+            if (existing) return { workspaceId: existing.id, sourceVersionId, state: existing.state, createdAt: existing.createdAt, created: false };
+            const createdAt = now();
+            const workspace = {
+                id: id(), projectId, sourceVersionId,
+                sourceContentSha256: source.version.contentSha256,
+                state: 'draft', createdAt, createdBy: actor.id, idempotencyKey,
+                entries: source.directives.map(directive => ({
+                    directiveId: directive.id,
+                    sourceRecordSha256: source.recordHashes[directive.id],
+                    directive: structuredClone(directive), state: 'draft'
+                })),
+                events: [{ type: 'created-from-ledger-version', at: createdAt, actorId: actor.id }]
+            };
+            workspaces.push(workspace);
+            return { workspaceId: workspace.id, sourceVersionId, state: workspace.state, createdAt, created: true };
+        },
+        async getWorkspace({ projectId, state, sourceVersionId }) {
+            if (!localPreviewVersionId.test(sourceVersionId || '') || !await provider.getVersion(projectId, sourceVersionId)) fail('台帳の版が見つかりません。', 404);
+            const workspace = (state.ledgerWorkspaces || []).find(item => item.projectId === projectId && item.sourceVersionId === sourceVersionId);
+            return workspace ? structuredClone(workspace) : null;
+        },
+        async saveWorkspaceCorrection({ projectId, actor, state, workspaceId, directiveId, correction }) {
+            return saveLedgerWorkspaceCorrection({ state, projectId, actor, workspaceId, directiveId, ...correction, now });
         }
     };
 }
