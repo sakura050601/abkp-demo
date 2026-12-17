@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createAgentProvider } from '../server/agent-provider.js';
+import { createAgentProvider, resolveLocalPreviewAgentSettings } from '../server/agent-provider.js';
 
 const env = {
     DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama',
@@ -25,6 +25,7 @@ test('native local Ollama uses its same-origin chat endpoint with an explicit pe
         return jsonResponse(nativeEnvelope(expected, { prompt_eval_count: 310, eval_count: 62, total_duration: 2500000000, load_duration: 500000000, prompt_eval_duration: 1000000000, eval_duration: 800000000 }));
     } });
     assert.equal(provider.enabled, true);
+    assert.equal(provider.protocol, 'ollama-native');
     assert.equal(provider.limits.executionMode, 'serial');
     assert.deepEqual(await provider.json('Return JSON.', payload(), { onMetrics: value => metrics.push(value) }), expected);
     assert.equal(observed.url, 'http://127.0.0.1:11434/api/chat');
@@ -93,6 +94,7 @@ test('OpenAI-compatible remote defaults and loopback mocks retain their original
             return jsonResponse({ choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] });
         } });
         assert.deepEqual(await provider.json('JSON', payload()), { ok: true });
+        assert.equal(provider.protocol, 'openai-compatible');
         assert.equal(observed.url, endpoint);
         assert.equal(observed.body.max_tokens, outputLimit);
         assert.equal(observed.body.temperature, 0.2);
@@ -100,6 +102,37 @@ test('OpenAI-compatible remote defaults and loopback mocks retain their original
         assert.equal(Object.hasOwn(observed.body, 'options'), false);
         assert.equal(Object.hasOwn(observed.body, 'format'), false);
     }
+});
+
+test('provider interface names the disabled adapter and local startup discovery preserves explicit settings', async () => {
+    const disabled = createAgentProvider({ env: {} });
+    assert.equal(disabled.protocol, 'disabled');
+    let calls = 0;
+    const explicit = { AGENT_MODEL_URL: '', AGENT_MODEL: '', AGENT_API_KEY: '' };
+    assert.deepEqual(await resolveLocalPreviewAgentSettings({ env: explicit, fetchImpl: async () => { calls++; assert.fail('explicit disable must not probe'); } }), { selected: false, reason: 'configured-or-disabled' });
+    assert.equal(calls, 0);
+    const credentials = { AGENT_MODEL_URL: 'https://model.example/v1', AGENT_MODEL: 'existing', AGENT_API_KEY: 'kept-private' };
+    await resolveLocalPreviewAgentSettings({ env: credentials, fetchImpl: async () => { calls++; assert.fail('configured credentials must not be changed'); } });
+    assert.equal(credentials.AGENT_API_KEY, 'kept-private');
+    assert.equal(calls, 0);
+});
+
+test('raw local-preview startup discovers one synthetic loopback completion model without inference', async () => {
+    const env = {};
+    const calls = [];
+    const fetchImpl = async (url, options) => {
+        calls.push({ url, options });
+        if (url.endsWith('/api/tags')) return jsonResponse({ models: [{ name: 'fixture:small' }, { name: 'fixture-embed:latest' }] });
+        if (url.endsWith('/api/show')) {
+            const name = JSON.parse(options.body).model;
+            return jsonResponse({ capabilities: name === 'fixture:small' ? ['completion'] : ['embedding'] });
+        }
+        assert.fail('startup discovery must not invoke inference');
+    };
+    const result = await resolveLocalPreviewAgentSettings({ env, fetchImpl });
+    assert.deepEqual(result, { selected: true, model: 'fixture:small' });
+    assert.deepEqual(env, { DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama', AGENT_MODEL_URL: 'http://127.0.0.1:11434/v1', AGENT_MODEL: 'fixture:small', AGENT_API_KEY: '' });
+    assert.ok(calls.every(call => call.url.startsWith('http://127.0.0.1:11434/api/')));
 });
 
 test('native truncated, incomplete, malformed and provider-error responses never become usable proposals or leak raw details', async () => {

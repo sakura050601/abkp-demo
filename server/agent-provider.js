@@ -5,6 +5,46 @@ const STANDARD_LIMITS = Object.freeze({ callTimeoutMs: 40000, runTimeoutMs: 9000
 const LOCAL_PREVIEW_LIMITS = Object.freeze({ callTimeoutMs: 120000, runTimeoutMs: 300000, requestTimeoutMs: 305000, executionMode: 'serial' });
 const OLLAMA_CONTEXT_WINDOW = 8192;
 
+// Raw `node --env-file` local preview startup shares the preview launcher's
+// opt-in discovery policy: only inspect loopback metadata, select exactly one
+// confirmed local text model, and never overwrite any existing AGENT setting.
+export async function resolveLocalPreviewAgentSettings({ env = process.env, fetchImpl = fetch, timeoutMs = 2500 } = {}) {
+    if (['AGENT_MODEL_URL', 'AGENT_MODEL', 'AGENT_API_KEY'].some(key => Object.hasOwn(env, key))) return { selected: false, reason: 'configured-or-disabled' };
+    const base = 'http://127.0.0.1:11434';
+    const get = async (path, body) => {
+        const response = await fetchImpl(`${base}${path}`, { redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+            ...(body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}) });
+        if (!response.ok) throw new Error('metadata unavailable');
+        return response.json();
+    };
+    try {
+        const tags = await get('/api/tags');
+        const names = [...new Set((Array.isArray(tags?.models) ? tags.models : []).map(item => String(item?.name || item?.model || '').trim()).filter(name => name && name.length <= 200))];
+        if (!names.length || names.length > 16) return { selected: false, reason: 'ambiguous' };
+        const runningResponse = await get('/api/ps').catch(() => ({ models: [] }));
+        const running = [...new Set((Array.isArray(runningResponse?.models) ? runningResponse.models : []).map(item => String(item?.name || item?.model || '').trim()))].filter(name => names.includes(name));
+        const inspect = async name => {
+            try {
+                const info = await get('/api/show', { model: name });
+                const cloud = Boolean(info.remote_host || info.remote_model || /(?:^|[-:])cloud(?:$|[-:])/i.test(name));
+                const capabilities = Array.isArray(info.capabilities) ? info.capabilities : [];
+                return { name, cloud, kind: capabilities.includes('completion') ? 'completion' : capabilities.includes('embedding') ? 'embedding' : 'unknown' };
+            } catch { return { name, eligible: false }; }
+        };
+        const runningDetails = await Promise.all(running.slice(0, 16).map(inspect));
+        const runningEligible = runningDetails.filter(item => item.kind === 'completion' && !item.cloud);
+        if (running.length <= 16 && runningEligible.length === 1 && !runningDetails.some(item => item.kind === 'unknown' && !item.cloud)) {
+            Object.assign(env, { DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama', AGENT_MODEL_URL: `${base}/v1`, AGENT_MODEL: runningEligible[0].name, AGENT_API_KEY: '' });
+            return { selected: true, model: runningEligible[0].name };
+        }
+        const details = running.length > 16 ? [] : await Promise.all(names.map(inspect));
+        const eligible = details.filter(item => item.kind === 'completion' && !item.cloud);
+        if (eligible.length !== 1) return { selected: false, reason: eligible.length ? 'ambiguous' : 'unavailable' };
+        Object.assign(env, { DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama', AGENT_MODEL_URL: `${base}/v1`, AGENT_MODEL: eligible[0].name, AGENT_API_KEY: '' });
+        return { selected: true, model: eligible[0].name };
+    } catch { return { selected: false, reason: 'unavailable' }; }
+}
+
 function localOutputLimit(payload) {
     if (payload?.stage === 'ga-reflect') return 640;
     const target = Array.isArray(payload?.memories) ? payload.memories.find(memory => memory.memoryId === payload?.target?.memoryId) : null;
@@ -60,8 +100,10 @@ export function createAgentProvider({ env = process.env, fetchImpl = fetch } = {
         } catch { reason = 'AIモデルの接続設定を確認してください。'; }
     }
     const limits = localPreview ? LOCAL_PREVIEW_LIMITS : STANDARD_LIMITS;
+    const protocol = !endpoint ? 'disabled' : nativeOllama ? 'ollama-native' : 'openai-compatible';
     return {
-        enabled: !!endpoint,
+        protocol,
+        enabled: protocol !== 'disabled',
         model,
         reason,
         limits,
@@ -69,7 +111,7 @@ export function createAgentProvider({ env = process.env, fetchImpl = fetch } = {
         identity: `${endpoint || ''}|${model}`,
         /** @param {{signal?: AbortSignal, onMetrics?: (metrics: OllamaMetrics) => void}} [options] */
         async json(system, payload, { signal, onMetrics } = {}) {
-            if (!endpoint) throw fail(reason, 503);
+            if (protocol === 'disabled') throw fail(reason, 503);
             const boundedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(limits.callTimeoutMs)]) : AbortSignal.timeout(limits.callTimeoutMs);
             const outputTokenLimit = localPreview ? localOutputLimit(payload) : 3500;
             const messages = [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(payload) }];

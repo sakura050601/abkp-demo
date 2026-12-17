@@ -33,6 +33,13 @@ const answerSchema = z.object({
     proposal: draftSchema.nullable(), evidenceIds: z.array(z.string().min(1).max(180)).min(1).max(12),
     uncertainties: z.array(z.string().max(600)).max(8), checks: z.array(z.string().max(600)).max(8)
 }).strict();
+const localLedgerAdviceInputSchema = z.object({
+    ledgerVersionId: z.string().regex(/^localpv_[a-f0-9]{64}$/),
+    sourceProjectId: z.string().min(1).max(200), directiveId: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/),
+    version: z.number().int().positive(), method: z.enum(['direct', 'memgpt', 'ga']),
+    relatedDirectiveIds: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,120}$/)).max(4).default([]),
+    draft: draftSchema, question: z.string().max(1000).default('')
+}).strict();
 const reflectionSchema = z.object({ observations: z.array(z.object({ text: z.string().max(900), evidenceIds: z.array(z.string().max(180)).min(1).max(6) }).strict()).min(1).max(6), questions: z.array(z.string().max(600)).max(6) }).strict();
 const actionSchema = z.discriminatedUnion('action', [
     z.object({ action: z.literal('read_memory'), memoryIds: z.array(z.string().max(180)).min(1).max(4) }).strict(),
@@ -285,6 +292,69 @@ export function installAgentAdvice(app, { read, service = createAgentAdvice() })
             // Detect edits/approvals that completed while the model was working.
             const fresh = prepareAdviceContext(await read(req.project), input, req.actor);
             if (fresh.fingerprint !== result.contextHash) fail('関連する台帳が更新されました。再読み込みして参考案を作り直してください。', 409);
+            res.set('Cache-Control', 'private, no-store').json(result);
+        } catch (error) { next(error); }
+        finally { res.off('close', disconnected); }
+    });
+}
+
+// Local catalog advice is deliberately independent of mutable approval state.
+// Its complete scope is supplied explicitly and revalidated against the
+// authenticated project's immutable source snapshot on every request.
+export function createLocalLedgerAgentAdvice({ ledgerApi, env = process.env, fetchImpl = fetch } = {}) {
+    const provider = createAgentProvider({ env, fetchImpl });
+    const config = () => ({ enabled: provider.enabled, reason: provider.reason, model: provider.model,
+        methods: ADVICE_METHODS, implementation: 'lightweight', executionMode: provider.limits.executionMode,
+        requestTimeoutMs: provider.limits.requestTimeoutMs });
+    return {
+        config,
+        async run({ project, actor, input: rawInput, signal }) {
+            const input = localLedgerAdviceInputSchema.parse(rawInput);
+            if (!provider.enabled) fail(provider.reason, 503);
+            const page = await ledgerApi.get(project, input.ledgerVersionId, { limit: 1000, sourceProjectId: input.sourceProjectId });
+            const directives = [...page.directives];
+            let cursor = page.nextCursor;
+            while (cursor) {
+                const next = await ledgerApi.get(project, input.ledgerVersionId, { limit: 1000, sourceProjectId: input.sourceProjectId, cursor });
+                directives.push(...next.directives); cursor = next.nextCursor;
+            }
+            const byId = new Map(directives.map(item => [item.id, item]));
+            const target = byId.get(input.directiveId);
+            if (!target || target.sourceProjectId !== input.sourceProjectId || target.sourceProjectAttribution !== 'source') fail('台帳の版が見つかりません。', 404);
+            if (input.relatedDirectiveIds.some(id => !byId.has(id)) || input.relatedDirectiveIds.includes(input.directiveId)) fail('比較対象は同じ台帳版と来源プロジェクトから選択してください。', 400);
+            const evidenceItems = [target, ...input.relatedDirectiveIds.map(id => byId.get(id))];
+            const evidenceIds = new Set(evidenceItems.map(item => item.id));
+            const memories = evidenceItems.map((item, index) => ({ memoryId: `source:${item.id}`, directiveId: item.id, text: evidenceText(item.text, 12000), scope: short(item.scope, 500), keywords: Array.isArray(item.topics) ? item.topics.slice(0, 30) : [], source: short(item.source, 1500), truncated: item.text.length > 12000, version: 1, kind: 'source' }));
+            const context = { stage: input.method, target: { memoryId: memories[0].memoryId, directiveId: target.id }, draft: input.draft, question: input.question,
+                ledgerScope: { ledgerVersionId: input.ledgerVersionId, sourceProjectId: input.sourceProjectId }, memories };
+            const started = Date.now();
+            const answer = parseModel(answerSchema, await provider.json(commonPrompt + finalFormat, context, { signal }));
+            if (answer.evidenceIds.some(id => !evidenceIds.has(id.replace(/^source:/, '')) || !memories.some(memory => memory.memoryId === id))) fail('模型が参照できない根拠を指定したため、参考案を表示できませんでした。', 502);
+            if (['insufficient', 'consistent'].includes(answer.classification) && answer.proposal) fail('確定できない参考案に修正文が含まれたため、表示を保留しました。', 502);
+            if (answer.proposal && !answer.proposal.reason.trim()) fail('修正理由がないため、参考案を表示できませんでした。', 502);
+            const evidence = [...new Set(answer.evidenceIds)].map(id => {
+                const memory = memories.find(item => item.memoryId === id);
+                return { memoryId: id, directiveId: memory.directiveId, label: memory.directiveId, excerpt: evidenceText(memory.text, 700), source: memory.source, status: 'source', version: 1, truncated: memory.truncated, excerptTruncated: memory.truncated || memory.text.length > 700 };
+            });
+            const { evidenceIds: ignored, ...opinion } = answer;
+            return { runId: randomUUID(), method: input.method, model: provider.model, generatedAt: new Date().toISOString(), baseVersion: input.version,
+                ledgerVersionId: input.ledgerVersionId, sourceProjectId: input.sourceProjectId, directiveId: input.directiveId,
+                contextHash: digest(context), cacheHit: false, advisory: true, implementation: 'lightweight', ...opinion, evidence,
+                trace: [{ step: 'context', label: '対象と根拠の範囲', detail: `選択した台帳版・来源プロジェクト内の ${memories.length} 件のみ参照しました。`, ids: memories.map(item => item.memoryId) },
+                    { step: 'proposal', label: '参考案を作成', detail: '表示だけでは台帳・草稿・承認状態は変わりません。', ids: evidence.map(item => item.memoryId) }],
+                usage: { calls: 1, elapsedMs: Date.now() - started } };
+        }
+    };
+}
+
+export function installLocalLedgerAgentAdvice(app, { ledgerApi, service = createLocalLedgerAgentAdvice({ ledgerApi }) }) {
+    app.get('/api/agent-advice/config', (_, res) => res.set('Cache-Control', 'private, no-store').json(service.config()));
+    app.post('/api/agent-advice', async (req, res, next) => {
+        const controller = new AbortController();
+        const disconnected = () => { if (!res.writableEnded) controller.abort(); };
+        res.once('close', disconnected);
+        try {
+            const result = await service.run({ project: req.project, actor: req.actor, input: req.body, signal: controller.signal });
             res.set('Cache-Control', 'private, no-store').json(result);
         } catch (error) { next(error); }
         finally { res.off('close', disconnected); }

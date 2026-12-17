@@ -11,7 +11,8 @@ import { z } from 'zod';
 import { apply, demoUsers, seed, emptyState, finalizeLedgerVersion } from '../shared/domain.js';
 import { authDatabaseError, installAuth } from './auth.js';
 import { assertLedgerProject, createLedgerCatalog, createLedgerV2Api, createLocalLedgerV2Provider, createLocalLedgerPreviewApi, createLocalLedgerPreviewProvider, createMockLedgerV2Provider } from './ledger-catalog.js';
-import { installAgentAdvice } from './agent-advice.js';
+import { installAgentAdvice, installLocalLedgerAgentAdvice } from './agent-advice.js';
+import { resolveLocalPreviewAgentSettings } from './agent-provider.js';
 const demo = process.env.DEMO_MODE === 'true';
 const demoAuthBypass = process.env.DEMO_AUTH_BYPASS === 'true';
 const localV2Preview = process.env.ABKP_LOCAL_V2_PREVIEW === 'true';
@@ -118,7 +119,11 @@ async function save(project, record) {
 }
 app.post('/api/logout', (req, res) => { sessions.delete((req.headers.authorization || '').replace('Bearer ', '')); res.json({ ok: true }); });
 app.get('/api/state', async (req, res, next) => { try { const record = await read(req.project); res.json({ ...record, user: req.actor, users: req.users, mode: demo ? 'demo' : 'supabase' }); } catch (e) { next(e); } });
-if (!localLedgerPreview) installAgentAdvice(app, { read });
+if (localLedgerPreview) {
+    await resolveLocalPreviewAgentSettings({ env: process.env });
+    installLocalLedgerAgentAdvice(app, { ledgerApi: localLedgerPreviewApi });
+}
+else installAgentAdvice(app, { read });
 app.get('/api/ledger-versions', async (req, res, next) => {
     try {
         assertLedgerProject(req.project, { demo });
