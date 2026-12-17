@@ -66,7 +66,7 @@
         "sourceBlobSha": { "$ref": "#/$defs/gitSha" },
         "contentSha256": { "$ref": "#/$defs/sha256" },
         "sha256": { "$ref": "#/$defs/sha256" },
-        "directiveCount": { "type": "integer", "minimum": 1, "maximum": 10000 },
+      "directiveCount": { "type": "integer", "minimum": 1 },
         "bytes": { "type": "integer", "minimum": 1 },
         "snapshotKey": { "type": "string", "pattern": "^snapshots/[A-Za-z0-9._-]+/lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}\\.json$" }
       }
@@ -154,13 +154,15 @@ v1 目录 `resources/ledgers/index.json`、原快照和现有 `/api/ledger-versi
 
 ## 6. project_id 映射与授权
 
-目前业务映射及 `project_id` 在源数据中的实际位置/作用尚未确认。同步和 API 实现必须遵循以下默认：
+身份分为两层：`internalProjectId` 是服务端认证与访问控制边界；`sourceProjectId` 是上游项目分类。允许多个来源项目显式映射到同一个内部项目，但只有明确获批的 source allowlist 才可聚合。不得因映射、筛选器或“全部项目”界面自动扩大用户授权。
 
-- 仅接受 Supervisor 按负责人决定维护的显式映射 `sourceProjectId → internalProjectId`；缺失、未知、重复、歧义映射全部拒绝，整个批次不得部分发布。
-- 不依据项目名称、directive ID、用户输入或当前单项目部署推断映射。未映射时 v2 目录不可发布；无映射项目的版本 API 不返回数据。
-- API 从认证后的服务端授权上下文确定内部项目。查询参数不能授予权限。详情与 diff 的每个版本都必须属于同一授权项目；越权/不存在统一返回不泄露存在性的响应。
-- 一个 snapshot 只含一个内部项目的数据。混合源项目在分区前即拒绝。无法确认顶层 note、sources、kinds 等全局属性归属时，不复制到项目 snapshot，先停同步并由负责人决定归属。
-- `mappingRevision` 只用于追踪映射配置版本，不作为访问凭据。API 不暴露未授权项目的映射或版本元数据。
+- 同步只接受 Supervisor 按负责人决定维护的显式映射 `sourceProjectId → internalProjectId`。source ID 缺失、未知、重复或未授权必须拒绝整个批次；多个不同 source ID 指向同一 internal ID 仅在聚合授权明确时允许。
+- 不依据项目名称、directive ID 或用户 query 推断授权。映射配置不得从请求参数接受。未映射/未授权来源不得发布或由版本 API 返回。
+- 原始上游记录中的 `project_id` 在解析、完整性校验之后映射为 API/规范化记录字段 `sourceProjectId`。真实原始 snapshot 保持原字节不变。该属性必须保留在版本中，供项目分类筛选；不得在转换中丢弃。
+- 每个返回记录另带 `sourceProjectAttribution`，枚举 `source | inferred | unclassified`。当前台账的原始 `project_id` 为 `source`；历史辅助索引匹配为 `inferred`；缺少分类为 `unclassified`。该字段描述分类来源，绝不是授权凭据。
+- 历史文件没有 `project_id` 时，允许使用独立 sidecar `resources/ledgers/metadata/historical-project-attribution.v1.json`，按 directive ID 关联已验证的新版本。sidecar 记录历史 raw SHA、用于匹配的 source commit/blob、匹配方法和命中项；未命中的记录视为 unclassified。Sidecar 不改写历史 JSON、不自动推断业务事实、不作为访问授权依据，API 不暴露其本机路径。
+- API 从认证后的服务端上下文确定 internal project，并只读取该内部项目获批的 source allowlist。`sourceProjectId` 查询只可收窄结果；不在 allowlist 的过滤值统一拒绝/隐藏。版本详情与 diff 中的每条记录都必须属于当前授权内部项目。
+- Manifest 的 `mappingRevision` 追踪批准配置版本，不作为访问凭据。无法确认顶层 `note`、`sources`、`kinds` 等元数据归属时，不复制到某一来源项目记录；若原始全局元数据不能安全保留，则保存在受限的原始来源归档并停止发布待负责人确认。
 
 ## 7. 版本 API
 
@@ -168,11 +170,11 @@ v1 目录 `resources/ledgers/index.json`、原快照和现有 `/api/ledger-versi
 
 ### `GET /api/v2/ledger-versions?limit=50&cursor=...`
 
-返回当前授权项目的版本摘要，按 sequence 倒序分页，`limit` 缺省 50、上限 100。响应：`{ schemaVersion:2, latestVersionId, versions:[{id,sequence,capturedAt,sourceCommit,directiveCount,bytes,contentSha256}], nextCursor }`。没有已映射版本时返回空列表，不暴露其他项目。
+返回当前授权项目的版本摘要，按 sequence 倒序分页，`limit` 缺省 50、上限 100。响应：`{ schemaVersion:2, latestVersionId, authorizedSourceProjects:[{sourceProjectId}], versions:[{id,sequence,capturedAt,sourceCommit,directiveCount,bytes,contentSha256,sourceProjectCount}], nextCursor }`。source 项目只来自该 internal 项目获批的 allowlist；没有已映射版本时返回空列表，不暴露其他项目。
 
 ### `GET /api/v2/ledger-versions/:versionId?cursor=...`
 
-返回 `{ version, directives, nextCursor }`。directive 按原 snapshot 次序分页；默认每页最多 200 条、上限 1000。cursor 与 version 绑定。目标为 1000 条容量时可单页获取；更大数据由客户端渐进读取。完整读取前 UI 应显示加载状态，不得显示局部图谱为完整图谱。
+返回 `{ version, directives, nextCursor }`。directive 按原 snapshot 次序分页；可选 `sourceProjectId` 只筛选当前授权 internal project 中获准的来源；另以专用值选择 `unclassified`。默认每页最多 200 条、上限 1000；具体页大小可按资源配置调整，不得静默截断有效条目。cursor 与版本及筛选绑定。客户端须渐进读取所有匹配页；完整读取前 UI 应显示加载状态，不得显示局部图谱为完整图谱。每个 directive API 投影含 `sourceProjectId`（无分类时 `null`）和 `sourceProjectAttribution`。
 
 ### `GET /api/v2/ledger-diffs?fromVersionId=...&toVersionId=...`
 
@@ -208,11 +210,11 @@ v1 目录 `resources/ledgers/index.json`、原快照和现有 `/api/ledger-versi
 
 每个图谱来源节点的稳定复合身份为 `(projectId, versionId, directiveId)`；跨版本比较显式连接 `fromVersionId` 和 `toVersionId`，同 ID 不跨项目合并。节点/详情至少带 `directiveId`、`versionId`、`projectId`、`sourceCommit`、`sourceRecordSha256`、`workspaceId?`。点击来源可定位到对应不可变 snapshot 的原始 record；编辑只发生在工作副本，原版只读。删除/修改状态来自 diff，不删除旧节点引用或审批溯源。
 
-## 10. 517 与 1000 条容量门槛
+## 10. 容量验证
 
-当前实现限制 500 条及 1 MiB；不得把它们描述为已扩容。Worker A/B 必须用合成数据覆盖 517 条，并设计并执行 1000 条全链路验证：生成 fixture → JSON 解析与 schema 校验 → ID 唯一性/项目分区 → diff → 不可变存储/manifest → 版本和 diff API（含分页）→ 前端状态与筛选 → 图谱布局/渲染。至少包含等量新增、删除、正文变化、属性变化、混合项目拒绝及最大字段值场景。不得使用真实台账或复制其正文。
+条目总数不是业务上限。移除固定 500 条和 1 MiB 限制；使用可配置字节、内存、请求和速率保护，超限明确失败且不得截断。不得把 517、1000 或其他测试规模定义为产品容量上限。Worker A/B 必须用合成数据覆盖 517 条，并设计并执行 1000 条全链路验证：生成 fixture → JSON 解析与 schema 校验 → ID 唯一性/项目分区 → diff → 不可变存储/manifest → 版本和 diff API（含分页）→ 前端状态与筛选 → 图谱布局/渲染。至少包含等量新增、删除、正文变化、属性变化、混合项目拒绝及最大字段值场景。不得使用真实台账或复制其正文。
 
-记录每环节 wall time、heap 使用峰值、序列化字节数、请求/响应大小、图谱 DOM/节点数、交互是否阻塞、失败/超时/截断。500、501、517、1000 均有断言；任何层不得静默截断。针对 >500 的 schema 上限和 byte 上限必须一起评估；不允许仅放宽 parser 后遗留 API/存储/UI 限制。负责人尚未给出延迟/内存 SLO，因此测试报告须提供实测值并标成待批准门槛，不得虚构合格阈值。测试前后确认原快照字节一致。
+记录每环节 wall time、heap 使用峰值、序列化字节数、请求/响应大小、图谱 DOM/节点数、交互是否阻塞、失败/超时/截断。至少对 500、501、517、1000 条规模断言无丢失并测量整条链路；这些数字是测试样本，不是上限。任何层不得静默截断。需要同时评估 schema、字节、API、存储和 UI 保护，不允许只放宽 parser。负责人尚未给出延迟/内存 SLO，因此测试报告须提供实测值并标成待批准门槛，不得虚构合格阈值。测试前后确认原快照字节一致。
 
 ## 11. 同步失败、并发与恢复
 
