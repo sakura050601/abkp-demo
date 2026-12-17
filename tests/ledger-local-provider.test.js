@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
-import { createLedgerV2Api, createLocalLedgerV2Provider } from '../server/ledger-catalog.js';
+import { createLedgerV2Api, createLocalLedgerV2Provider, createLocalLedgerPreviewApi, createLocalLedgerPreviewProvider } from '../server/ledger-catalog.js';
 import { directiveKindLabel, parseLedger, parseLedgerV2 } from '../shared/directives.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -48,6 +48,49 @@ async function writeV2Fixture(root, { projectId, sourceProjectId, directiveCount
         versions.push({ id, sequence, capturedAt: `2026-02-0${sequence}T00:00:00.000Z`, sourceCommit: 'b'.repeat(40), sourceBlobSha: 'c'.repeat(40), contentSha256, sha256: hash(bytes), directiveCount, bytes: bytes.length, snapshotKey });
     }
     return { projectId, mappingRevision: 'd'.repeat(64), latestVersionId: versions[0].id, versions };
+}
+
+async function writeLocalPreviewFixture(root, { unknownSource = false, historicalCount = 2, latestCount = 3 } = {}) {
+    await mkdir(root, { recursive: true });
+    const historical = { directives: [
+        { id: 'fictional-history-1', kind: 'fictional-kind', text: '合成の初期記録。', scope: '架空の範囲', source: 'fixture', topics: [], local_extension: { note: 'preserve me' } },
+        ...Array.from({ length: Math.max(0, historicalCount - 1) }, (_, index) => ({ id: `fictional-history-${index + 2}`, kind: 'fact', text: `合成の初期記録 ${index + 2}。`, scope: '架空の範囲', source: 'fixture', topics: [] }))
+    ] };
+    const latest = { directives: [
+        { id: 'fictional-latest-1', kind: 'fictional-kind-long', text: '合成の最新記録。', scope: '架空の範囲', source: 'fixture', topics: [], project_id: 'source-a', local_extension: 'retained' },
+        { id: 'fictional-latest-2', kind: 'require', text: '別の合成記録。', scope: '架空の範囲', source: 'fixture', topics: [], project_id: unknownSource ? 'source-unknown' : 'source-b' },
+        { id: 'fictional-latest-3', kind: 'fact', text: '未分类的合成记录。', scope: '架空の範囲', source: 'fixture', topics: [] },
+        ...Array.from({ length: Math.max(0, latestCount - 3) }, (_, index) => ({ id: `fictional-latest-${index + 4}`, kind: 'fact', text: `合成の最新追加記録 ${index + 4}。`, scope: '架空の範囲', source: 'fixture', topics: [], project_id: index % 2 ? 'source-a' : 'source-b' }))
+    ] };
+    const snapshots = [
+        { filename: 'expert_directives_historical.json', captureKind: 'historical', capturedDate: null, ledger: historical },
+        { filename: 'expert_directives_20260203_01.json', captureKind: 'dated', capturedDate: '2026-02-03', ledger: latest }
+    ];
+    const versions = [];
+    for (const snapshot of snapshots) {
+        const bytes = Buffer.from(JSON.stringify(snapshot.ledger));
+        await writeFile(join(root, snapshot.filename), bytes);
+        const sourceProjectIds = new Set(snapshot.ledger.directives.map(record => record.project_id).filter(value => typeof value === 'string' && value));
+        const unclassifiedRecordCount = snapshot.ledger.directives.filter(record => typeof record.project_id !== 'string' || !record.project_id).length;
+        const version = {
+            versionId: `localpv_${hash(canonical(snapshot.ledger))}`,
+            filename: snapshot.filename, captureKind: snapshot.captureKind, capturedAt: null, capturedDate: snapshot.capturedDate,
+            source: { sourceBlobSha: createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') },
+            rawSha256: hash(bytes), contentSha256: hash(canonical(snapshot.ledger)), recordCount: snapshot.ledger.directives.length,
+            sourceProjectCount: sourceProjectIds.size, unclassifiedRecordCount,
+            sourceFiles: [{ filename: snapshot.filename, rawSha256: hash(bytes), sourceBlobSha: createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex') }]
+        };
+        versions.push(version);
+    }
+    const catalog = { schemaVersion: 1, format: 'abkp-local-preview-catalog', initializedAt: '2026-02-04T00:00:00.000Z',
+        source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'main', acquisitionMode: 'existing-local-snapshots' },
+        latestVersionId: versions[1].versionId, versions };
+    catalog.catalogHash = hash(canonical(catalog));
+    const catalogDir = join(root, '.local-preview');
+    await mkdir(catalogDir, { recursive: true });
+    const catalogPath = join(catalogDir, 'catalog.json');
+    await writeFile(catalogPath, JSON.stringify(catalog));
+    return { catalogPath, snapshotsDirectory: root, versions };
 }
 
 test('local v2 provider requires explicit source mapping, permits approved sources to share an internal project, and isolates reads', async t => {
@@ -125,6 +168,75 @@ test('local v2 provider requires explicit source mapping, permits approved sourc
     assert.deepEqual(await readFile(join(directory, oldVersion.snapshotKey)), oldSnapshotBytes, 'a saved correction does not rewrite the local immutable snapshot');
 });
 
+test('local preview catalog adapter preserves complete records, safe historical labels, and explicit source isolation', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'ledger-local-preview-adapter-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const fixture = await writeLocalPreviewFixture(directory);
+    const mapping = [
+        { sourceProjectId: 'source-a', internalProjectId: 'internal-local' },
+        { sourceProjectId: 'source-b', internalProjectId: 'internal-local' }
+    ];
+    const provider = createLocalLedgerPreviewProvider({ ...fixture, internalProjectId: 'internal-local', sourceToInternalProject: mapping });
+    const api = createLocalLedgerPreviewApi({ provider });
+    const listing = await api.list('internal-local', { limit: 1 });
+    assert.equal(listing.ready, true);
+    assert.equal(listing.versions[0].label, '初期データ（2件）');
+    assert.equal(listing.versions[0].capturedAt, null);
+    assert.ok(listing.nextCursor);
+    const latestPage = await api.list('internal-local', { limit: 1, cursor: listing.nextCursor });
+    assert.equal(latestPage.versions[0].label, '2026-02-03（3件）');
+    assert.equal(latestPage.latestVersionId, fixture.versions[1].versionId);
+    assert.deepEqual(latestPage.versions[0].sourceProjectIds, ['source-a', 'source-b']);
+
+    const historical = await api.get('internal-local', fixture.versions[0].versionId, { limit: 1 });
+    assert.equal(historical.directives.length, 1);
+    assert.equal(historical.directives[0].sourceProjectId, null);
+    assert.equal(historical.directives[0].sourceProjectAttribution, 'unclassified');
+    assert.equal(historical.directives[0].kind, 'fictional-kind');
+    assert.deepEqual(historical.directives[0].local_extension, { note: 'preserve me' });
+    const filtered = await api.get('internal-local', fixture.versions[1].versionId, { sourceProjectId: 'source-a', limit: 1 });
+    assert.equal(filtered.directives[0].sourceProjectId, 'source-a');
+    assert.equal(filtered.directives[0].sourceProjectAttribution, 'source');
+    assert.equal(filtered.directives[0].local_extension, 'retained');
+    await assert.rejects(api.get('internal-local', fixture.versions[1].versionId, { sourceProjectId: 'source-unknown' }), { status: 404 });
+    assert.equal((await api.list('another-internal-project')).ready, false);
+});
+
+test('local preview catalog adapter rejects an unmapped snapshot source without partial records', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'ledger-local-preview-unknown-source-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const fixture = await writeLocalPreviewFixture(directory, { unknownSource: true });
+    const provider = createLocalLedgerPreviewProvider({ ...fixture, internalProjectId: 'internal-local', sourceToInternalProject: [
+        { sourceProjectId: 'source-a', internalProjectId: 'internal-local' },
+        { sourceProjectId: 'source-b', internalProjectId: 'internal-local' }
+    ] });
+    await assert.rejects(provider.getVersion('internal-local', fixture.versions[1].versionId), /unmapped source project/);
+});
+
+test('local preview catalog adapter paginates complete synthetic historical and latest snapshots at 405 and 517 records', async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'ledger-local-preview-capacity-'));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const fixture = await writeLocalPreviewFixture(directory, { historicalCount: 405, latestCount: 517 });
+    const provider = createLocalLedgerPreviewProvider({ ...fixture, internalProjectId: 'internal-local', sourceToInternalProject: [
+        { sourceProjectId: 'source-a', internalProjectId: 'internal-local' },
+        { sourceProjectId: 'source-b', internalProjectId: 'internal-local' }
+    ] });
+    const api = createLocalLedgerPreviewApi({ provider });
+    const list = await api.list('internal-local', { limit: 10 });
+    assert.deepEqual(list.versions.map(version => version.directiveCount), [405, 517]);
+    for (const version of list.versions) {
+        const records = [];
+        let page = await api.get('internal-local', version.id, { limit: 200 });
+        records.push(...page.directives);
+        while (page.nextCursor) {
+            page = await api.get('internal-local', version.id, { limit: 200, cursor: page.nextCursor });
+            records.push(...page.directives);
+        }
+        assert.equal(records.length, version.directiveCount);
+        assert.equal(new Set(records.map(record => record.id)).size, version.directiveCount);
+    }
+});
+
 test('opt-in development server binds the authenticated local project to its configured mapping', { timeout: 30000 }, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'ledger-v2-local-http-'));
     const catalogDir = join(directory, 'catalog'), stateDir = join(directory, 'state');
@@ -175,5 +287,62 @@ test('opt-in development server binds the authenticated local project to its con
     assert.equal(page.versions[0].id, project.latestVersionId);
     assert.equal(page.versions.length, 1);
     assert.equal(page.nextCursor !== null, true);
+    assert.equal(logs.includes('API ready:'), true);
+});
+
+test('opt-in localhost catalog adapter serves the complete synthetic local preview without exposing v1 or v2 catalogs', { timeout: 30000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'ledger-local-preview-http-'));
+    const stateDir = join(directory, 'app-state');
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const fixture = await writeLocalPreviewFixture(join(directory, 'source-snapshots'));
+    await mkdir(stateDir, { recursive: true });
+    const probe = createServer();
+    await new Promise((resolve, reject) => { probe.once('error', reject); probe.listen(0, '127.0.0.1', resolve); });
+    const port = probe.address().port;
+    await new Promise(resolve => probe.close(resolve));
+    const origin = `http://127.0.0.1:${port}`;
+    const serverEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(SUPABASE_|TEAMS_|SMTP2GO_|EMAIL_CODE_|MAIL_|AGENT_|LEDGER_|AWS_|VITE_|AUTH_|WEBAUTHN_)/.test(key)));
+    Object.assign(serverEnv, {
+        NODE_ENV: 'development', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'false', DEMO_PASSWORD: 'synthetic-password',
+        ABKP_LOCAL_LEDGER_PREVIEW: 'true', ABKP_BIND_HOST: '127.0.0.1', DEMO_PROJECT_ID: 'internal-local',
+        DATA_DIR: stateDir, LEDGER_LOCAL_PREVIEW_CATALOG: fixture.catalogPath, LEDGER_LOCAL_PREVIEW_SNAPSHOTS_DIR: fixture.snapshotsDirectory,
+        LEDGER_LOCAL_PREVIEW_PROJECT_MAP: JSON.stringify([
+            { sourceProjectId: 'source-a', internalProjectId: 'internal-local' },
+            { sourceProjectId: 'source-b', internalProjectId: 'internal-local' }
+        ]),
+        PORT: String(port), CLIENT_ORIGIN: origin
+    });
+    const child = spawn(process.execPath, ['server/index.js'], { env: serverEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    let logs = '';
+    child.stdout.on('data', bytes => { logs += bytes; });
+    child.stderr.on('data', bytes => { logs += bytes; });
+    t.after(async () => { child.kill(); if (child.exitCode === null) await new Promise(resolve => child.once('exit', resolve)); });
+    let ready = false;
+    for (let attempt = 0; attempt < 100; attempt++) {
+        try { if ((await fetch(`${origin}/api/health`)).ok) { ready = true; break; } } catch {}
+        await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(ready, true, `local preview server did not start: ${logs}`);
+    const login = await fetch(`${origin}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: 'author', password: 'synthetic-password' }) });
+    assert.equal(login.status, 200);
+    const token = (await login.json()).token, headers = { Authorization: `Bearer ${token}` };
+    assert.deepEqual(await (await fetch(`${origin}/api/ledger-versions`, { headers })).json(), { ready: false, latestVersionId: null, versions: [] });
+    assert.deepEqual(await (await fetch(`${origin}/api/v2/ledger-versions`, { headers })).json(), { schemaVersion: 2, latestVersionId: null, versions: [], nextCursor: null });
+    const listing = await fetch(`${origin}/api/local-preview/ledger-versions?limit=1&projectId=other-project`, { headers });
+    const firstPage = await listing.json();
+    assert.equal(listing.status, 200);
+    assert.equal(firstPage.versions[0].label, '初期データ（2件）');
+    assert.equal(firstPage.versions[0].capturedAt, null);
+    assert.ok(firstPage.nextCursor);
+    const latestPageResponse = await fetch(`${origin}/api/local-preview/ledger-versions?limit=1&cursor=${encodeURIComponent(firstPage.nextCursor)}`, { headers });
+    const latestPage = await latestPageResponse.json();
+    assert.equal(latestPage.versions[0].label, '2026-02-03（3件）');
+    const latestId = latestPage.versions[0].id;
+    const sourceDetail = await fetch(`${origin}/api/local-preview/ledger-versions/${latestId}?sourceProjectId=source-a`, { headers });
+    const sourceResult = await sourceDetail.json();
+    assert.equal(sourceDetail.status, 200);
+    assert.equal(sourceResult.directives.length, 1);
+    assert.equal(sourceResult.directives[0].sourceProjectAttribution, 'source');
+    assert.equal(sourceResult.directives[0].local_extension, 'retained');
     assert.equal(logs.includes('API ready:'), true);
 });

@@ -227,3 +227,60 @@ test('v2 graph details render an unknown synthetic kind as a neutral label with 
     assert.deepEqual(errors, []);
     assert.equal(logs, '');
 });
+
+test('local catalog preview defaults to latest, switches full synthetic snapshots, and never enables editing', { timeout: 60000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ledger-local-preview-browser-'));
+    const origin = 'http://127.0.0.1:4422';
+    const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', ABKP_BIND_HOST: '127.0.0.1', PORT: '4422', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: join(dir, 'state') }, stdio: 'pipe' });
+    let logs = '';
+    proc.stderr.on('data', bytes => { logs += bytes; });
+    t.after(async () => { proc.kill(); if (proc.exitCode === null) await new Promise(resolve => proc.once('exit', resolve)); await rm(dir, { recursive: true, force: true }); });
+    for (let i = 0; i < 80; i++) {
+        try { if ((await fetch(`${origin}/api/health`)).ok) break; } catch {}
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const latestId = `localpv_${'b'.repeat(64)}`, historicalId = `localpv_${'a'.repeat(64)}`;
+    const latestDirectives = [
+        { id: 'fixture-local-latest-a', kind: 'fictional-kind-preserved', text: 'Synthetic latest source A record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], project_id: 'fictional-source-a', sourceProjectId: 'fictional-source-a', sourceProjectAttribution: 'source', unknown_attribute: { kept: true } },
+        { id: 'fixture-local-latest-b', kind: 'fact', text: 'Synthetic latest source B record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], project_id: 'fictional-source-b', sourceProjectId: 'fictional-source-b', sourceProjectAttribution: 'source' },
+        { id: 'fixture-local-latest-unclassified', kind: 'fact', text: 'Synthetic latest unclassified record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], sourceProjectId: null, sourceProjectAttribution: 'unclassified' }
+    ];
+    const historicalDirectives = [
+        { id: 'fixture-local-history-1', kind: 'fictional-kind-preserved', text: 'Synthetic historical record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], sourceProjectId: null, sourceProjectAttribution: 'unclassified' },
+        { id: 'fixture-local-history-2', kind: 'fact', text: 'Synthetic historical record two.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], sourceProjectId: null, sourceProjectAttribution: 'unclassified' }
+    ];
+    const summaries = [
+        { id: historicalId, sequence: null, capturedAt: null, captureKind: 'historical', label: '初期データ（2件）', directiveCount: 2, sourceProjectIds: [], unclassifiedCount: 2 },
+        { id: latestId, sequence: null, capturedAt: null, capturedDate: '2026-02-03', captureKind: 'dated', label: '2026-02-03（3件）', directiveCount: 3, sourceProjectIds: ['fictional-source-a', 'fictional-source-b'], unclassifiedCount: 1 }
+    ];
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.route('**/api/local-preview/ledger-versions**', async route => {
+        const url = new URL(route.request().url());
+        const versionId = url.pathname.split('/').at(-1);
+        if (versionId === 'ledger-versions') return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ schemaVersion: 1, ready: true, latestVersionId: latestId, authorizedSourceProjectIds: ['fictional-source-a', 'fictional-source-b'], versions: summaries, nextCursor: null }) });
+        const records = versionId === latestId ? latestDirectives : historicalDirectives;
+        const sourceProjectId = url.searchParams.get('sourceProjectId');
+        const classification = url.searchParams.get('classification');
+        const filtered = records.filter(record => sourceProjectId ? record.sourceProjectId === sourceProjectId
+            : classification === 'unclassified' ? record.sourceProjectAttribution === 'unclassified' : true);
+        const summary = summaries.find(item => item.id === versionId);
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ version: { ...summary, sha256: 'e'.repeat(64), contentSha256: 'd'.repeat(64), bytes: 300 }, directives: filtered, nextCursor: null }) });
+    });
+    await page.goto(origin);
+    const versionSelect = page.getByLabel('台帳の日付', { exact: true });
+    await expect(versionSelect).toHaveValue(latestId);
+    await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '修正案を作成', exact: true })).toHaveCount(0);
+    const sourceFilter = page.getByLabel('来源项目分类', { exact: true });
+    await sourceFilter.selectOption('source:fictional-source-a');
+    await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
+    await expect(page.getByText('Synthetic latest source B record.', { exact: true })).toHaveCount(0);
+    await versionSelect.selectOption(historicalId);
+    await expect(versionSelect).toHaveValue(historicalId);
+    assert.ok((await versionSelect.locator('option:checked').textContent()).includes('初期データ（2件）'));
+    await expect(page.getByText('Synthetic historical record.', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'この版を承認用に確定', exact: true })).toHaveCount(0);
+    assert.equal(logs, '');
+});

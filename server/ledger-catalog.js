@@ -242,6 +242,200 @@ export function createLocalLedgerV2Provider({ directory, sourceToInternalProject
     };
 }
 
+const localPreviewVersionId = /^localpv_[a-f0-9]{64}$/;
+const localPreviewFilename = /^(?:expert_directives_historical\.json|expert_directives_\d{8}_\d{2}\.json)$/;
+const MAX_LOCAL_PREVIEW_CATALOG_BYTES = 4 * 1024 * 1024;
+const MAX_LOCAL_PREVIEW_SNAPSHOT_BYTES = 64 * 1024 * 1024;
+const MAX_LOCAL_PREVIEW_DIRECTIVES = 100000;
+
+function normalizeLocalPreviewMapping(mapping, internalProjectId) {
+    if (!Array.isArray(mapping) || !mapping.length || !safeLocalId(internalProjectId)) throw new Error('An explicit local preview project mapping is required');
+    if (mapping.some(item => !item || typeof item !== 'object' || Array.isArray(item)
+        || Object.keys(item).length !== 2 || !Object.hasOwn(item, 'sourceProjectId') || !Object.hasOwn(item, 'internalProjectId')
+        || !safeLocalId(item.sourceProjectId) || item.internalProjectId !== internalProjectId)) throw new Error('The local preview project mapping is invalid');
+    const sourceIds = mapping.map(item => item.sourceProjectId);
+    if (new Set(sourceIds).size !== sourceIds.length) throw new Error('The local preview project mapping has duplicate source IDs');
+    return new Set(sourceIds);
+}
+
+function parseLocalPreviewSnapshotBytes(bytes) {
+    if (bytes.length > MAX_LOCAL_PREVIEW_SNAPSHOT_BYTES) throw new Error('Local preview snapshot exceeds its configured resource limit');
+    let parsed;
+    try { parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes).replace(/^\uFEFF/, '')); }
+    catch { throw new Error('Local preview snapshot is invalid'); }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !Array.isArray(parsed.directives)
+        || parsed.directives.length < 1 || parsed.directives.length > MAX_LOCAL_PREVIEW_DIRECTIVES) throw new Error('Local preview snapshot record count is invalid');
+    const ids = new Set();
+    for (const record of parsed.directives) {
+        if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.id !== 'string' || !record.id.trim()
+            || typeof record.kind !== 'string' || !record.kind.trim() || typeof record.text !== 'string') throw new Error('Local preview snapshot has an invalid directive');
+        if (ids.has(record.id)) throw new Error('Local preview snapshot has duplicate directive IDs');
+        ids.add(record.id);
+    }
+    return parsed;
+}
+
+/** Read-only adapter for A's opt-in local preview catalog; its project map is local-only. */
+export function createLocalLedgerPreviewProvider({ catalogPath, snapshotsDirectory, internalProjectId, sourceToInternalProject }) {
+    if (typeof catalogPath !== 'string' || !catalogPath.trim() || typeof snapshotsDirectory !== 'string' || !snapshotsDirectory.trim()) throw new Error('Explicit local preview catalog and snapshot directories are required');
+    const catalogFile = resolve(catalogPath), snapshotsRoot = resolve(snapshotsDirectory);
+    const allowedSources = normalizeLocalPreviewMapping(sourceToInternalProject, internalProjectId);
+
+    async function readCatalog() {
+        let bytes;
+        try {
+            const realRoot = await realpath(catalogFile);
+            if ((await stat(realRoot)).size > MAX_LOCAL_PREVIEW_CATALOG_BYTES) throw new Error('Local preview catalog exceeds its configured resource limit');
+            bytes = await readFile(realRoot);
+        } catch (error) {
+            if (error.code === 'ENOENT') throw new Error('Local preview catalog is unavailable');
+            throw error;
+        }
+        let catalog;
+        try { catalog = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes).replace(/^\uFEFF/, '')); }
+        catch { throw new Error('Local preview catalog is invalid'); }
+        if (!catalog || catalog.schemaVersion !== 1 || catalog.format !== 'abkp-local-preview-catalog'
+            || catalog.source?.repository !== 'abist-co-ltd/catia-agent-pipeline' || catalog.source?.path !== 'resources/expert_directives.json' || catalog.source?.ref !== 'main'
+            || !Array.isArray(catalog.versions) || !catalog.versions.length
+            || typeof catalog.catalogHash !== 'string' || !/^[a-f0-9]{64}$/.test(catalog.catalogHash)) throw new Error('Local preview catalog metadata is invalid');
+        const { catalogHash, ...identity } = catalog;
+        if (digest(canonicalJson(identity)) !== catalogHash) throw new Error('Local preview catalog integrity check failed');
+        const ids = new Set();
+        for (const version of catalog.versions) {
+            if (!version || !localPreviewVersionId.test(version.versionId || '') || version.versionId !== `localpv_${version.contentSha256}` || ids.has(version.versionId)
+                || !localPreviewFilename.test(version.filename || '') || !['historical', 'dated'].includes(version.captureKind)
+                || version.captureKind === 'historical' && (version.filename !== 'expert_directives_historical.json' || version.capturedAt !== null || version.capturedDate !== null)
+                || version.captureKind === 'dated' && (version.capturedAt !== null || !/^\d{4}-\d{2}-\d{2}$/.test(version.capturedDate || '') || version.filename.slice(18, 22) !== version.capturedDate.slice(0, 4))
+                || !/^[a-f0-9]{64}$/.test(version.rawSha256 || '') || !/^[a-f0-9]{64}$/.test(version.contentSha256 || '')
+                || !Number.isSafeInteger(version.recordCount) || version.recordCount < 1
+                || !Array.isArray(version.sourceFiles) || !version.sourceFiles.length
+                || !version.sourceFiles.some(file => file?.filename === version.filename && file.rawSha256 === version.rawSha256
+                    && /^[a-f0-9]{40}$/.test(file.sourceBlobSha || ''))) throw new Error('Local preview catalog version metadata is invalid');
+            if (ids.has(version.versionId)) throw new Error('Local preview catalog contains duplicate version identifiers');
+            ids.add(version.versionId);
+        }
+        if (!ids.has(catalog.latestVersionId) || catalog.versions[0].captureKind !== 'historical') throw new Error('Local preview catalog latest or historical version is invalid');
+        return catalog;
+    }
+
+    async function loadVersion(versionId) {
+        if (!localPreviewVersionId.test(versionId || '')) return null;
+        const catalog = await readCatalog();
+        const version = catalog.versions.find(item => item.versionId === versionId);
+        if (!version) return null;
+        const filePath = resolve(snapshotsRoot, version.filename);
+        if (!filePath.startsWith(`${snapshotsRoot}${sep}`) || (await stat(filePath)).size > MAX_LOCAL_PREVIEW_SNAPSHOT_BYTES) throw new Error('Local preview snapshot path or size is invalid');
+        const realRoot = await realpath(snapshotsRoot), realFile = await realpath(filePath);
+        if (!realFile.startsWith(`${realRoot}${sep}`)) throw new Error('Local preview snapshot path is invalid');
+        const bytes = await readFile(realFile);
+        if (digest(bytes) !== version.rawSha256) throw new Error('Local preview snapshot integrity check failed');
+        const ledger = parseLocalPreviewSnapshotBytes(bytes);
+        if (digest(canonicalJson(ledger)) !== version.contentSha256 || ledger.directives.length !== version.recordCount) throw new Error('Local preview snapshot content check failed');
+        let sourceProjectCount = 0, unclassifiedRecordCount = 0;
+        const seenSources = new Set();
+        const directives = ledger.directives.map(record => {
+            const rawProjectId = record.project_id;
+            const sourceProjectId = typeof rawProjectId === 'string' && rawProjectId.trim() ? rawProjectId : null;
+            if (sourceProjectId && !allowedSources.has(sourceProjectId)) throw new Error('Local preview snapshot contains an unmapped source project');
+            if (!sourceProjectId) unclassifiedRecordCount++;
+            else seenSources.add(sourceProjectId);
+            return { ...record, sourceProjectId, sourceProjectAttribution: sourceProjectId ? 'source' : 'unclassified' };
+        });
+        sourceProjectCount = seenSources.size;
+        if (sourceProjectCount !== version.sourceProjectCount || unclassifiedRecordCount !== version.unclassifiedRecordCount) throw new Error('Local preview snapshot classification counts are invalid');
+        const label = version.captureKind === 'historical' ? `初期データ（${version.recordCount}件）` : `${version.capturedDate}（${version.recordCount}件）`;
+        return {
+            id: version.versionId, sequence: null, capturedAt: null, capturedDate: version.capturedDate,
+            captureKind: version.captureKind, label, sourceCommit: version.source?.sourceCommit || null,
+            sourceBlobSha: version.source?.sourceBlobSha || version.sourceFiles[0].sourceBlobSha,
+            contentSha256: version.contentSha256, sha256: version.rawSha256,
+            directiveCount: version.recordCount, bytes: bytes.length,
+            sourceProjectIds: [...seenSources].sort(), unclassifiedCount: unclassifiedRecordCount,
+            directives
+        };
+    }
+
+    return {
+        async getProject(projectId) {
+            if (projectId !== internalProjectId) return null;
+            const catalog = await readCatalog();
+            return { projectId: internalProjectId, latestVersionId: catalog.latestVersionId, authorizedSourceProjectIds: [...allowedSources], versions: catalog.versions };
+        },
+        async getVersion(projectId, versionId) {
+            if (projectId !== internalProjectId) return null;
+            const version = await loadVersion(versionId);
+            return version ? { version, directives: version.directives } : null;
+        },
+        async getDetail(projectId, versionId, options = {}) {
+            if (projectId !== internalProjectId) return null;
+            const version = await loadVersion(versionId);
+            if (!version) return null;
+            const { limit = 200, cursor, sourceProjectId, classification } = options;
+            const pageLimit = Number(limit);
+            if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 1000) fail('limit は1から1000で指定してください。', 400);
+            if (sourceProjectId !== undefined && !allowedSources.has(sourceProjectId)) return null;
+            if (classification !== undefined && classification !== 'unclassified' || sourceProjectId !== undefined && classification !== undefined) fail('分類フィルターが正しくありません。', 400);
+            const filter = sourceProjectId !== undefined ? { sourceProjectId } : classification ? { classification } : {};
+            let offset = 0;
+            if (cursor) {
+                try {
+                    if (!/^[A-Za-z0-9_-]{1,256}$/.test(cursor)) throw new Error();
+                    const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+                    if (decoded.versionId !== versionId || decoded.sourceProjectId !== filter.sourceProjectId || decoded.classification !== filter.classification
+                        || !Number.isSafeInteger(decoded.offset) || decoded.offset < 0) throw new Error();
+                    offset = decoded.offset;
+                } catch { fail('カーソルが正しくありません。', 400); }
+            }
+            const filtered = version.directives.filter(record => sourceProjectId !== undefined
+                ? record.sourceProjectId === sourceProjectId : classification === 'unclassified' ? record.sourceProjectAttribution === 'unclassified' : true);
+            const directives = filtered.slice(offset, offset + pageLimit), nextOffset = offset + directives.length;
+            const { directives: ignored, ...publicVersion } = version;
+            return { version: publicVersion, directives, nextCursor: nextOffset < filtered.length
+                ? Buffer.from(JSON.stringify({ versionId, offset: nextOffset, ...filter })).toString('base64url') : null };
+        }
+    };
+}
+
+/** Narrow API for the local catalog's non-v2 identifiers; never used by production routes. */
+export function createLocalLedgerPreviewApi({ provider }) {
+    return {
+        async list(projectId, { limit = 50, cursor } = {}) {
+            const pageLimit = Number(limit);
+            if (!Number.isInteger(pageLimit) || pageLimit < 1 || pageLimit > 100) fail('limit は1から100で指定してください。', 400);
+            const project = await provider.getProject(projectId);
+            if (!project) return { schemaVersion: 1, ready: false, latestVersionId: null, authorizedSourceProjectIds: [], versions: [], nextCursor: null };
+            let offset = 0;
+            if (cursor) {
+                try {
+                    if (!/^[A-Za-z0-9_-]{1,256}$/.test(cursor)) throw new Error();
+                    const decoded = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+                    if (!Number.isSafeInteger(decoded.offset) || decoded.offset < 0) throw new Error();
+                    offset = decoded.offset;
+                } catch { fail('カーソルが正しくありません。', 400); }
+            }
+            const selected = project.versions.slice(offset, offset + pageLimit);
+            const versions = [];
+            for (const metadata of selected) {
+                const loaded = await provider.getVersion(projectId, metadata.versionId);
+                if (!loaded) throw new Error('Local preview snapshot is unavailable');
+                const { id, sequence, capturedAt, capturedDate, captureKind, label, sourceCommit, sourceBlobSha, contentSha256, sha256, directiveCount, bytes, sourceProjectIds, unclassifiedCount } = loaded.version;
+                versions.push({ id, sequence, capturedAt, capturedDate, captureKind, label, sourceCommit, sourceBlobSha, contentSha256, sha256, directiveCount, bytes, sourceProjectIds, unclassifiedCount });
+            }
+            const nextOffset = offset + selected.length;
+            return {
+                schemaVersion: 1, ready: true, latestVersionId: project.latestVersionId,
+                authorizedSourceProjectIds: [...project.authorizedSourceProjectIds].sort(), versions,
+                nextCursor: nextOffset < project.versions.length ? Buffer.from(JSON.stringify({ offset: nextOffset })).toString('base64url') : null
+            };
+        },
+        async get(projectId, versionId, options = {}) {
+            const detail = await provider.getDetail(projectId, versionId, options);
+            if (!detail) fail('台帳の版が見つかりません。', 404);
+            return detail;
+        }
+    };
+}
+
 const cursorEncode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
 function cursorDecode(value, versionId, filter = {}) {
     if (!value) return 0;

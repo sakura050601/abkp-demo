@@ -5,19 +5,22 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import { createClient } from '@supabase/supabase-js';
 import { randomBytes } from 'node:crypto';
-import { resolve, join } from 'node:path';
+import { resolve, join, sep } from 'node:path';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { z } from 'zod';
 import { apply, demoUsers, seed, emptyState, finalizeLedgerVersion } from '../shared/domain.js';
 import { authDatabaseError, installAuth } from './auth.js';
-import { assertLedgerProject, createLedgerCatalog, createLedgerV2Api, createLocalLedgerV2Provider, createMockLedgerV2Provider } from './ledger-catalog.js';
+import { assertLedgerProject, createLedgerCatalog, createLedgerV2Api, createLocalLedgerV2Provider, createLocalLedgerPreviewApi, createLocalLedgerPreviewProvider, createMockLedgerV2Provider } from './ledger-catalog.js';
 import { installAgentAdvice } from './agent-advice.js';
 const demo = process.env.DEMO_MODE === 'true';
 const demoAuthBypass = process.env.DEMO_AUTH_BYPASS === 'true';
 const localV2Preview = process.env.ABKP_LOCAL_V2_PREVIEW === 'true';
+const localLedgerPreview = process.env.ABKP_LOCAL_LEDGER_PREVIEW === 'true';
+if (localV2Preview && localLedgerPreview) throw new Error('Choose one local ledger preview provider');
 if (demoAuthBypass && (!demo || process.env.NODE_ENV === 'production')) throw new Error('DEMO_AUTH_BYPASS requires DEMO_MODE=true and is not available in production');
 let demoProjectId = 'demo';
 let ledgerV2Api = null;
+let localLedgerPreviewApi = null;
 if (localV2Preview) {
     if (process.env.NODE_ENV !== 'development' || !demo || demoAuthBypass || process.env.ABKP_BIND_HOST !== '127.0.0.1'
         || !process.env.DEMO_PROJECT_ID || !process.env.DEMO_PASSWORD || !process.env.DATA_DIR || !process.env.LEDGER_V2_DATA_DIR || !process.env.LEDGER_V2_PROJECT_MAP) {
@@ -31,6 +34,27 @@ if (localV2Preview) {
     demoProjectId = process.env.DEMO_PROJECT_ID;
     ledgerV2Api = createLedgerV2Api({ provider: createLocalLedgerV2Provider({ directory: process.env.LEDGER_V2_DATA_DIR, sourceToInternalProject: mapping }) });
 }
+if (localLedgerPreview) {
+    if (process.env.NODE_ENV !== 'development' || !demo || demoAuthBypass || process.env.ABKP_BIND_HOST !== '127.0.0.1'
+        || !process.env.DEMO_PROJECT_ID || !process.env.DEMO_PASSWORD || !process.env.DATA_DIR
+        || !process.env.LEDGER_LOCAL_PREVIEW_CATALOG || !process.env.LEDGER_LOCAL_PREVIEW_SNAPSHOTS_DIR || !process.env.LEDGER_LOCAL_PREVIEW_PROJECT_MAP) {
+        throw new Error('Local catalog preview requires development mode, password login, 127.0.0.1, and explicit local state, catalog, snapshots, project, and mapping configuration');
+    }
+    let mapping;
+    try { mapping = JSON.parse(process.env.LEDGER_LOCAL_PREVIEW_PROJECT_MAP); }
+    catch { throw new Error('LEDGER_LOCAL_PREVIEW_PROJECT_MAP must be a JSON array of explicit sourceProjectId/internalProjectId pairs'); }
+    if (!Array.isArray(mapping) || !mapping.some(item => item?.internalProjectId === process.env.DEMO_PROJECT_ID)) throw new Error('DEMO_PROJECT_ID must have an explicit local source mapping');
+    const resolvedState = resolve(process.env.DATA_DIR), resolvedSnapshots = resolve(process.env.LEDGER_LOCAL_PREVIEW_SNAPSHOTS_DIR);
+    if (resolvedState === resolvedSnapshots || resolvedState.startsWith(`${resolvedSnapshots}${sep}`) || resolvedSnapshots.startsWith(`${resolvedState}${sep}`)
+        || resolvedState === resolve(process.env.LEDGER_LOCAL_PREVIEW_CATALOG)) throw new Error('Local application state must be separate from immutable ledger files');
+    demoProjectId = process.env.DEMO_PROJECT_ID;
+    localLedgerPreviewApi = createLocalLedgerPreviewApi({ provider: createLocalLedgerPreviewProvider({
+        catalogPath: process.env.LEDGER_LOCAL_PREVIEW_CATALOG,
+        snapshotsDirectory: resolvedSnapshots,
+        internalProjectId: demoProjectId,
+        sourceToInternalProject: mapping
+    }) });
+}
 const demoUser = demoUsers.find(user => user.id === (process.env.DEMO_USER_ID || 'author'));
 if (demoAuthBypass && !demoUser) throw new Error(`DEMO_USER_ID is invalid: ${process.env.DEMO_USER_ID}`);
 const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KEY;
@@ -39,7 +63,7 @@ const db = demo ? null : createClient(url, key, { auth: { persistSession: false,
 const app = express(), sessions = new Map();
 // In local v2 mode, keep the legacy reader pointed at an empty private path so
 // the preview cannot accidentally discover a repository v1 catalog.
-const ledgerCatalog = createLedgerCatalog(localV2Preview ? resolve(process.env.DATA_DIR, 'v1-read-only-empty') : undefined);
+const ledgerCatalog = createLedgerCatalog(localV2Preview || localLedgerPreview ? resolve(process.env.DATA_DIR, 'v1-read-only-empty') : undefined);
 if (!localV2Preview && process.env.NODE_ENV === 'test' && process.env.LEDGER_V2_MOCK_PROVIDER === 'true') ledgerV2Api = createLedgerV2Api({ provider: createMockLedgerV2Provider({ projectId: process.env.LEDGER_V2_MOCK_PROJECT_ID || 'demo', directiveCount: Number(process.env.LEDGER_V2_MOCK_DIRECTIVE_COUNT) || 2 }) });
 app.set('trust proxy', 1);
 app.use(helmet({ referrerPolicy: { policy: 'no-referrer' } })); app.use(cors({ origin: demo ? (process.env.CLIENT_ORIGIN || 'http://127.0.0.1:5173').split(',').map(s => s.trim()) : process.env.AUTH_ORIGIN, credentials: true }));
@@ -93,7 +117,7 @@ async function save(project, record) {
 }
 app.post('/api/logout', (req, res) => { sessions.delete((req.headers.authorization || '').replace('Bearer ', '')); res.json({ ok: true }); });
 app.get('/api/state', async (req, res, next) => { try { const record = await read(req.project); res.json({ ...record, user: req.actor, users: req.users, mode: demo ? 'demo' : 'supabase' }); } catch (e) { next(e); } });
-installAgentAdvice(app, { read });
+if (!localLedgerPreview) installAgentAdvice(app, { read });
 app.get('/api/ledger-versions', async (req, res, next) => {
     try {
         assertLedgerProject(req.project, { demo });
@@ -104,6 +128,23 @@ app.get('/api/ledger-versions/:id', async (req, res, next) => {
     try {
         assertLedgerProject(req.project, { demo });
         res.set('Cache-Control', 'private, no-store').json(await ledgerCatalog.get(req.params.id));
+    } catch (error) { next(error); }
+});
+app.get('/api/local-preview/ledger-versions', async (req, res, next) => {
+    try {
+        if (!localLedgerPreviewApi) throw Object.assign(new Error('ローカル台帳プレビューは有効ではありません。'), { status: 404 });
+        const result = await localLedgerPreviewApi.list(req.project, { limit: req.query.limit, cursor: req.query.cursor });
+        res.set('Cache-Control', 'private, no-store').json(result);
+    } catch (error) { next(error); }
+});
+app.get('/api/local-preview/ledger-versions/:versionId', async (req, res, next) => {
+    try {
+        if (!localLedgerPreviewApi) throw Object.assign(new Error('ローカル台帳プレビューは有効ではありません。'), { status: 404 });
+        const result = await localLedgerPreviewApi.get(req.project, req.params.versionId, {
+            cursor: req.query.cursor, limit: req.query.limit,
+            sourceProjectId: req.query.sourceProjectId, classification: req.query.classification
+        });
+        res.set('Cache-Control', 'private, no-store').json(result);
     } catch (error) { next(error); }
 });
 app.get('/api/v2/ledger-versions', async (req, res, next) => {
