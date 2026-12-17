@@ -256,7 +256,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox'] });
     t.after(() => browser.close());
     const page = await browser.newPage();
-    let workspace = null;
+    const workspaces = [];
     await page.route('**/api/local-preview/ledger-versions**', async route => {
         const url = new URL(route.request().url());
         const versionId = url.pathname.split('/').at(-1);
@@ -272,37 +272,46 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await page.route('**/api/local-preview/ledger-workspaces**', async route => {
         const request = route.request(), url = new URL(request.url());
         if (request.method() === 'POST') {
-            const { sourceVersionId } = request.postDataJSON();
+            const { sourceVersionId, sourceProjectId, directiveId } = request.postDataJSON();
             const records = sourceVersionId === latestId ? latestDirectives : historicalDirectives;
-            workspace = { id: 'fictional-workspace-local-1', projectId: 'fictional-internal-project', sourceVersionId, state: 'draft', entries: records.map(directive => ({ directiveId: directive.id, directive: structuredClone(directive), state: 'draft' })), events: [] };
+            let workspace = workspaces.find(item => item.sourceVersionId === sourceVersionId && item.sourceProjectId === sourceProjectId && item.directiveId === directiveId);
+            if (!workspace) {
+                const directive = records.find(item => item.id === directiveId);
+                assert.ok(directive, 'synthetic correction targets one record in the selected version');
+                workspace = { id: `fictional-workspace-local-${workspaces.length + 1}`, projectId: 'fictional-internal-project', sourceProjectId, sourceVersionId, directiveId, state: 'draft', entries: [{ directiveId, directive: structuredClone(directive), state: 'draft' }], events: [] };
+                workspaces.push(workspace);
+            }
             return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId, state: 'draft', createdAt: '2026-02-04T00:00:00.000Z' }) });
         }
         if (request.method() === 'PUT') {
-            const correction = request.postDataJSON(), directiveId = url.pathname.split('/').at(-1), entry = workspace.entries.find(item => item.directiveId === directiveId);
+            const correction = request.postDataJSON(), workspaceId = url.pathname.split('/')[4], directiveId = url.pathname.split('/').at(-1), workspace = workspaces.find(item => item.id === workspaceId), entry = workspace?.entries.find(item => item.directiveId === directiveId);
+            assert.ok(entry, 'the correction path is scoped to the selected workspace record');
             entry.pendingCorrection = { directive: { ...entry.directive, text: correction.text, scope: correction.scope, topics: correction.keywords }, reason: correction.reason, actorId: 'fictional-designer' };
             return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId: workspace.sourceVersionId, directiveId, state: 'draft', pendingCorrection: entry.pendingCorrection }) });
         }
-        const sourceVersionId = url.searchParams.get('sourceVersionId');
-        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspace: workspace?.sourceVersionId === sourceVersionId ? workspace : null }) });
+        const sourceVersionId = url.searchParams.get('sourceVersionId'), sourceProjectId = url.searchParams.get('sourceProjectId'), directiveId = url.searchParams.get('directiveId');
+        const workspace = workspaces.find(item => item.sourceVersionId === sourceVersionId && (!sourceProjectId || item.sourceProjectId === sourceProjectId) && (!directiveId || item.directiveId === directiveId));
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspace: workspace || null }) });
     });
     await page.goto(origin);
     const versionSelect = page.getByLabel('台帳の日付', { exact: true });
     await expect(versionSelect).toHaveValue(latestId);
     await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: '修正案を作成', exact: true })).toHaveCount(0);
-    await page.getByRole('button', { name: 'この版の作業コピーを作成', exact: true }).click();
-    await page.getByLabel('この版から新しい作業コピーを作成することを確認しました。').check();
-    await page.getByRole('button', { name: '作業コピーを作成する', exact: true }).click();
-    await expect(page.getByText('作業コピーを編集中', { exact: true })).toBeVisible();
     await page.locator('.network-result > button').first().click();
+    await page.getByRole('button', { name: '修正案を作成', exact: true }).click();
+    await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
+    await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
+    await expect(page.getByText('作業コピーを編集中', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: '作業コピーに修正を保存', exact: true }).click();
     await page.getByLabel('修正後の指示').fill('Synthetic correction saved only to the selected latest workspace.');
     await page.getByLabel('適用範囲').fill('Synthetic correction scope');
     await page.getByLabel('修正理由').fill('Synthetic version isolation browser test.');
     await page.getByRole('button', { name: '作業コピーに保存', exact: true }).click();
     await expect(page.getByText('修正案があります。上の本文は反映前の内容です。最終承認後に更新されます。', { exact: true })).toBeVisible();
-    assert.equal(workspace.sourceVersionId, latestId);
-    assert.equal(workspace.entries[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');
+    const latestWorkspace = workspaces.find(item => item.sourceVersionId === latestId);
+    assert.equal(latestWorkspace.entries.length, 1, 'a correction workspace contains only its selected record');
+    assert.equal(latestWorkspace.directiveId, 'fixture-local-latest-a');
+    assert.equal(latestWorkspace.entries[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');
     const sourceFilter = page.getByLabel('来源项目分类', { exact: true });
     await sourceFilter.selectOption('source:fictional-source-a');
     await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
@@ -311,7 +320,8 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await expect(versionSelect).toHaveValue(historicalId);
     assert.ok((await versionSelect.locator('option:checked').textContent()).includes('初期データ（2件）'));
     await expect(page.getByText('Synthetic historical record.', { exact: true })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'この版の作業コピーを作成', exact: true })).toBeVisible();
-    assert.notEqual(workspace.sourceVersionId, historicalId, 'switching versions does not carry the latest workspace correction into history');
+    await expect(page.getByRole('button', { name: '修正案を作成', exact: true })).toHaveCount(0);
+    assert.notEqual(latestWorkspace.sourceVersionId, historicalId, 'switching versions does not carry the latest workspace correction into history');
+    assert.equal(workspaces.some(item => item.sourceVersionId === historicalId), false, 'switching versions does not create a correction workspace implicitly');
     assert.equal(logs, '');
 });

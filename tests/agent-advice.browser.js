@@ -30,7 +30,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   apply(state, demoUsers[0], demoUsers, "import_directives", { ledger: JSON.stringify({ directives: [target, { ...target, id: "dir-0002", text: "保守作業では工具の操作空間を確認する。", source: "テスト資料 B" }] }), consent: true });
   await writeFile(join(dir, "state.json"), JSON.stringify({ revision: 0, payload: state }));
   const port = 4429, origin = `http://127.0.0.1:${port}`;
-  const proc = spawn(process.execPath, ["server/index.js"], { env: { ...process.env, NODE_ENV: "test", PORT: String(port), DEMO_MODE: "true", DEMO_AUTH_BYPASS: "true", DATA_DIR: dir }, stdio: "pipe" });
+  const proc = spawn(process.execPath, ["server/index.js"], { env: { ...process.env, NODE_ENV: "test", ABKP_BIND_HOST: "127.0.0.1", PORT: String(port), DEMO_MODE: "true", DEMO_AUTH_BYPASS: "true", DATA_DIR: dir }, stdio: "pipe" });
   let logs = "";
   proc.stderr.on("data", (value) => { logs += value; });
   t.after(async () => { proc.kill(); if (proc.exitCode === null) await new Promise((resolve) => proc.once("exit", resolve)); await rm(dir, { recursive: true, force: true }); });
@@ -45,10 +45,12 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   page.on("pageerror", (error) => errors.push(String(error)));
   let enabled = true;
   let memgptUnavailable = true;
+  let forcedFailure = "モデルから応答を取得できませんでした。";
   const calls = [];
   await page.route("**/api/agent-advice/config", (route) => route.fulfill({ json: { enabled, reason: enabled ? "" : "AIモデルが未設定です。", model: "test-fixture", implementation: "lightweight", executionMode: "serial", requestTimeoutMs: 305000, methods: [{ id: "direct", label: "直接比較", description: "関連知識を参照" }, { id: "memgpt", label: "MemGPT型", description: "必要な履歴を追加参照" }, { id: "ga", label: "GA型", description: "記録を振り返る" }] } }));
   await page.route("**/api/agent-advice", async (route) => {
     const body = route.request().postDataJSON();
+    assert.deepEqual(Object.keys(body).sort(), ["cardId", "draft", "method", "question", "relatedCardIds", "version"].sort(), "legacy advice keeps its established request payload");
     calls.push(body);
     if (nextPause?.method === body.method) {
       const gate = nextPause;
@@ -61,7 +63,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
       }
       gate.finish();
     }
-    if (body.method === "memgpt" && memgptUnavailable) return route.fulfill({ status: 502, json: { error: "テスト用：この方式だけモデル応答を受信できませんでした。" } });
+    if (body.method === "memgpt" && memgptUnavailable) return route.fulfill({ status: 502, json: { error: forcedFailure } });
     return route.fulfill({ json: {
       runId: `test-${body.method}-${calls.length}`, method: body.method, model: "test-fixture", generatedAt: new Date().toISOString(), baseVersion: body.version, contextHash: "fixture", cacheHit: false, advisory: true, implementation: "lightweight", classification: "scope_difference",
       summary: body.method === "ga" ? "作業場面を分ける案です（テスト応答）。" : body.method === "memgpt" ? "過去の確認内容を参照し、条件を追記する案です（テスト応答）。" : "対象条件を追記する案です（テスト応答）。",
@@ -81,6 +83,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(comparison.getByRole("heading", { name: "AI参考案", exact: true })).toBeVisible();
   const generate = page.getByRole("button", { name: "AI参考案を作成", exact: true });
   await expect(generate).toBeEnabled();
+  await expect(comparison.locator('.agent-connection-status')).toHaveText('接続設定済み');
   const originals = await comparison.locator('.network-comparison-originals').boundingBox();
   const advice = await comparison.locator('.network-comparison-advice').boundingBox();
   assert.ok(originals && advice && originals.y < advice.y, 'the two original ledger texts must precede AI controls');
@@ -98,7 +101,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   firstMethod.resume();
   await expect(generate).toBeEnabled();
   assert.deepEqual(calls.map((body) => body.method), ["direct", "memgpt", "ga"], "each method starts after its predecessor, including after a failed method");
-  await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText("この方式だけモデル応答");
+  await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText("モデルに接続できません");
   await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
   await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
   await expect(comparison.locator('.agent-selected-preview')).toHaveCount(0);
@@ -132,6 +135,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
   await expect(adopt).toBeEnabled();
   await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText(proposedDirect);
+  await expect(comparison.locator('.agent-connection-status')).toHaveText('接続済み');
   await page.setViewportSize({ width: 1080, height: 1000 });
   await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-reference-preview.png" });
   await page.setViewportSize({ width: 390, height: 844 });
@@ -159,11 +163,32 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(adopt).toBeEnabled();
   await adopt.click();
   await expect(page.getByLabel("修正後の指示", { exact: true })).toHaveValue(proposedDirect);
-  await expect(page.getByLabel("修正理由", { exact: true })).toHaveValue(/AI参考案：直接比較 \/ test-fixture/);
+  await expect(page.getByLabel("修正理由", { exact: true })).toHaveValue(/AI参考案：直接比較 \/ 設定済みモデル/);
   assert.equal(calls.length, 11, "opening a prefilled correction form must not regenerate advice");
   const afterAdopt = await getState();
   assert.equal(afterAdopt.revision, 0, "adopting advice only changes local form state");
   assert.equal(afterAdopt.payload.cards[0].directive.text, target.text);
+
+  // Synthetic failures exercise safe connection states and result isolation.
+  for (const [failure, status] of [
+    ["モデルから応答を取得できませんでした。", "モデルに接続できません"],
+    ["model not found", "モデルが見つかりません"],
+    ["AI参考案の生成が時間内に完了しませんでした。", "応答がタイムアウト"],
+    ["モデルの応答形式を確認できませんでした。", "応答形式を確認できません"],
+    ["synthetic API failure", "AI APIエラー"],
+  ]) {
+    forcedFailure = failure;
+    memgptUnavailable = true;
+    await comparison.locator('.agent-methods input[type="checkbox"]').nth(0).uncheck();
+    await comparison.locator('.agent-methods input[type="checkbox"]').nth(2).uncheck();
+    await generate.click();
+    await expect(generate).toBeEnabled();
+    await expect(comparison.locator('.agent-connection-status')).toHaveText(status);
+    await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
+    await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
+  }
+  memgptUnavailable = false;
+  await comparison.getByRole('button', { name: '3方式を選択', exact: true }).click();
   await page.getByRole("button", { name: "保存して承認経路を設定", exact: true }).click();
   await expect(page.locator(".correction-preview")).toBeVisible();
   const saved = await getState();
@@ -178,12 +203,16 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.getByRole("navigation").getByRole("button", { name: "知識ネットワーク", exact: true }).click();
   await page.locator(".network-result > button").filter({ hasText: "dir-0001" }).click();
   await page.getByRole("button", { name: "修正案を作成", exact: true }).click();
-  await expect(page.locator('.agent-advice')).toContainText('AI未接続');
+  await expect(page.locator('.agent-advice')).toContainText('AI未設定');
   await expect(generate).toHaveCount(0);
   await expect(page.locator('.agent-methods')).toHaveCount(0);
   await expect(page.locator('.agent-result')).toHaveCount(0);
   await expect(page.getByLabel('特に確認したいこと（任意）', { exact: true })).toHaveCount(0);
-  assert.equal(calls.length, 11);
+  await expect(page.getByLabel('修正後の指示', { exact: true })).toBeEnabled();
+  await expect(page.getByLabel('適用範囲', { exact: true })).toBeEnabled();
+  await expect(page.getByLabel('修正理由', { exact: true })).toBeEnabled();
+  await page.getByRole('button', { name: 'キャンセル', exact: true }).click();
+  assert.equal(calls.length, 16);
   assert.deepEqual(errors, []);
   assert.equal(logs, "");
   assert.equal(JSON.parse(await readFile(join(dir, "state.json"), "utf8")).revision, 1);

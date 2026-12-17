@@ -19,8 +19,36 @@ const valueText = (value) =>
   typeof value === "string" ? value : value?.label || value?.detail || "";
 const methodLabel = (id) => METHOD_LABELS[id] || id;
 
+function connectionMessage(config, configError, checking, connected, failure) {
+  if (failure) return failure;
+  if (checking) return { label: "接続を確認中…", detail: "AI参考案の接続状態を確認しています。" };
+  if (configError) {
+    const timeout = /タイムアウト|時間切れ/.test(configError);
+    return timeout
+      ? { label: "接続確認がタイムアウト", detail: "接続確認に時間がかかっています。時間をおいて再確認してください。" }
+      : { label: "接続確認でエラー", detail: "接続設定を確認できませんでした。時間をおいて再確認してください。" };
+  }
+  if (!config?.enabled) {
+    const unconfigured = !config || /未接続|未設定/.test(config.reason || "");
+    return unconfigured
+      ? { label: "AI未設定", detail: "AI参考案は設定されていません。手動で修正内容を入力できます。" }
+      : { label: "モデルを利用できません", detail: "AIモデルを利用できません。接続設定またはモデルの起動状態を確認してください。" };
+  }
+  if (connected) return { label: "接続済み", detail: "AIモデルへの応答を確認しました。" };
+  return { label: "接続設定済み", detail: "AIモデルの接続はまだ実行で確認されていません。" };
+}
+
+function safeRunError(error) {
+  const message = String(error?.message || "");
+  if (/タイムアウト|時間切れ|TimeoutError/i.test(message)) return { label: "応答がタイムアウト", detail: "応答がタイムアウトしました。しばらくしてから再試行してください。", error: "応答がタイムアウトしました。しばらくしてから再試行してください。" };
+  if (/HTTP\s*404|model\s+(not found|does not exist)|モデル.{0,12}(見つかりません|存在しません)/i.test(message)) return { label: "モデルが見つかりません", detail: "指定されたモデルが見つかりません。利用できるモデル名を確認してください。", error: "指定されたモデルが見つかりません。利用できるモデル名を確認してください。" };
+  if (/HTTP\s*502|HTTP\s*503|接続できません|利用できません|モデルから応答を取得できません|ECONNREFUSED|fetch failed/i.test(message)) return { label: "モデルに接続できません", detail: "モデルに接続できません。モデルが起動しているか確認してください。", error: "モデルに接続できません。モデルが起動しているか確認してください。" };
+  if (/応答形式|JSON|読み取れませんでした|想定外の応答/i.test(message)) return { label: "応答形式を確認できません", detail: "モデルの応答形式を確認できませんでした。再実行してください。", error: "モデルの応答形式を確認できませんでした。再実行してください。" };
+  return { label: "AI APIエラー", detail: "AI参考案の作成中にエラーが発生しました。接続状況を確認して再試行してください。", error: "AI参考案の作成中にエラーが発生しました。接続状況を確認して再試行してください。" };
+}
+
 export function agentProposalReason(proposal, result) {
-  const note = `\n\n[AI参考案：${methodLabel(result.method)} / ${String(result.model || "").slice(0, 160)} / ${String(result.runId || "").slice(0, 80)}]`;
+  const note = `\n\n[AI参考案：${methodLabel(result.method)} / 設定済みモデル / ${String(result.runId || "").slice(0, 80)}]`;
   return proposal.reason.slice(0, Math.max(0, 2000 - note.length)) + note;
 }
 
@@ -68,7 +96,7 @@ function ResultEvidence({ result }) {
       <ol>{(result.trace || []).map((step, index) => <li key={`${step.step}-${index}`}><b>{step.label}</b>{step.detail && <p>{step.detail}</p>}{step.ids?.length > 0 && <small>参照：{step.ids.join(" / ")}</small>}
         {step.scores?.length > 0 && <div className="agent-score-scroll"><table className="agent-scores"><caption>検索の順位付けに使った値（正しさの確率ではありません）</caption><thead><tr><th>記憶</th><th>関連性</th><th>重要度</th><th>新しさ</th><th>合計</th></tr></thead><tbody>{step.scores.map((score, scoreIndex) => <tr key={`${score.memoryId}-${scoreIndex}`}><th scope="row">{score.memoryId}</th>{["relevance", "importance", "recency", "total"].map((key) => <td key={key}>{Number.isFinite(score[key]) ? score[key].toFixed(2) : "—"}</td>)}</tr>)}</tbody></table></div>}
       </li>)}</ol>
-      <p>モデル：{result.model || "未指定"}／呼出し：{result.usage?.calls ?? "—"}回</p>
+      <p>モデル：{result.model ? "設定済みモデル" : "未指定"}／呼出し：{result.usage?.calls ?? "—"}回</p>
       {Number.isFinite(result.usage?.elapsedMs) && <p>処理時間：{(result.usage.elapsedMs / 1000).toFixed(1)}秒</p>}
       <p className="agent-run-id">実行ID：{result.runId}</p>
     </details>
@@ -76,7 +104,7 @@ function ResultEvidence({ result }) {
 }
 
 export default function AgentAdvice({
-  card, relatedCardIds = [], draft, request, onAdopt, busy = false,
+  card, relatedCardIds = [], relatedDirectiveIds = [], draft, request, onAdopt, busy = false,
   placement = "editor", adoptDisabled = false, adoptDisabledReason = "",
   generationDisabled = false, generationDisabledReason = "",
   targetControl = null,
@@ -85,6 +113,9 @@ export default function AgentAdvice({
   const comparison = placement === "comparison";
   const [config, setConfig] = useState(null);
   const [configError, setConfigError] = useState("");
+  const [checkingConfig, setCheckingConfig] = useState(true);
+  const [connected, setConnected] = useState(false);
+  const [connectionFailure, setConnectionFailure] = useState(null);
   const [selectedMethods, setSelectedMethods] = useState(() => comparison ? DEFAULT_METHODS.map((method) => method.id) : ["direct"]);
   const [question, setQuestion] = useState("");
   const [runs, setRuns] = useState({});
@@ -94,7 +125,9 @@ export default function AgentAdvice({
   const active = useRef({ sequence: 0, controller: null });
   const mounted = useRef(true);
   const related = [...new Set(relatedCardIds.filter((id) => id !== card.id))].sort();
-  const inputKey = JSON.stringify({ cardId: card.id, version: card.version, relatedCardIds: related, draft, question });
+  const scopedRelatedDirectives = [...new Set(relatedDirectiveIds)].filter(id => id !== card.directive.id).sort();
+  const localPreviewScope = typeof card.ledgerVersionId === "string" && card.ledgerVersionId.startsWith("localpv_") && typeof card.sourceProjectId === "string" && card.sourceProjectId.length > 0;
+  const inputKey = JSON.stringify({ cardId: card.id, ledgerVersionId: card.ledgerVersionId, sourceProjectId: card.sourceProjectId, directiveId: card.directive.id, version: card.version, relatedCardIds: related, relatedDirectiveIds: scopedRelatedDirectives, draft, question });
   const latestInputKey = useRef(inputKey);
   latestInputKey.current = inputKey;
   const methods = useMemo(() => {
@@ -118,13 +151,17 @@ export default function AgentAdvice({
     let current = true;
     setConfig(null);
     setConfigError("");
+    setCheckingConfig(true);
+    setConnected(false);
+    setConnectionFailure(null);
     if (!request) {
       setConfig({ enabled: false, reason: "AI参考案の接続が設定されていません。" });
+      setCheckingConfig(false);
       return () => { current = false; };
     }
     request("/agent-advice/config", { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(20000)]) })
-      .then((value) => { if (current) setConfig(value); })
-      .catch((error) => { if (current && !controller.signal.aborted) setConfigError(error.message || "AI設定を確認できませんでした。"); });
+      .then((value) => { if (current) { setConfig(value); setCheckingConfig(false); } })
+      .catch((error) => { if (current && !controller.signal.aborted) { setConfigError(error.message || "AI設定を確認できませんでした。"); setCheckingConfig(false); } });
     return () => { current = false; controller.abort(); };
   }, [request]);
 
@@ -140,13 +177,14 @@ export default function AgentAdvice({
     const sequence = ++active.current.sequence;
     active.current.controller = controller;
     const snapshotKey = inputKey;
-    const payload = { cardId: card.id, version: card.version, relatedCardIds: related, draft: structuredClone(draft), question };
+    const common = { version: card.version, draft: structuredClone(draft), question };
     setGenerating(true);
     setAdoptedRunId(null);
+    setConnectionFailure({ label: "応答を確認中…", detail: "AIモデルの応答を確認しています。" });
     setPreviewMethod(comparison ? null : ids[0]);
     const serial = config.executionMode === "serial";
     const requestTimeout = Number.isFinite(config.requestTimeoutMs) ? Math.min(365000, Math.max(95000, config.requestTimeoutMs)) : 95000;
-    setRuns(Object.fromEntries(ids.map((method) => [method, { status: serial ? "queued" : "pending", inputKey: snapshotKey }])));
+    setRuns((previous) => ({ ...previous, ...Object.fromEntries(ids.map((method) => [method, { status: serial ? "queued" : "pending", inputKey: snapshotKey }])) }));
     const isCurrent = () => mounted.current && active.current.sequence === sequence && !controller.signal.aborted;
     const runMethod = async (method) => {
       if (!isCurrent()) return;
@@ -154,15 +192,22 @@ export default function AgentAdvice({
       try {
         const result = await request("/agent-advice", {
           method: "POST",
-          body: JSON.stringify({ ...payload, method }),
+          body: JSON.stringify(localPreviewScope
+            ? { ledgerVersionId: card.ledgerVersionId, sourceProjectId: card.sourceProjectId, directiveId: card.directive.id, ...common, method, relatedDirectiveIds: scopedRelatedDirectives }
+            : { cardId: card.id, relatedCardIds: related, ...common, method }),
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
         });
         if (!isCurrent()) return;
         if (!result || result.method !== method || typeof result.summary !== "string" || result.baseVersion !== card.version) throw new Error("参考案の応答形式を確認できませんでした。再実行してください。");
+        setConnected(true);
+        setConnectionFailure(null);
         setRuns((previous) => ({ ...previous, [method]: { status: "completed", result, inputKey: snapshotKey } }));
       } catch (error) {
         if (!isCurrent()) return;
-        setRuns((previous) => ({ ...previous, [method]: { status: "error", error: error.message || "参考案を作成できませんでした。", inputKey: snapshotKey } }));
+        const failure = safeRunError(error);
+        setConnectionFailure(failure);
+        if (failure.label === "モデルに接続できません") setConnected(false);
+        setRuns((previous) => ({ ...previous, [method]: { status: "error", error: failure.error, inputKey: snapshotKey } }));
       }
     };
     if (serial) {
@@ -191,6 +236,7 @@ export default function AgentAdvice({
   ));
   const adopted = result?.runId === adoptedRunId;
   const anyStale = Object.values(runs).some((run) => run.inputKey !== inputKey && run.result?.runId !== adoptedRunId);
+  const connection = connectionMessage(config, configError, checkingConfig, connected, connectionFailure);
 
   function adopt() {
     if (!result || !proposal || !hasChange || busy || adoptDisabled || !onAdopt || preview.inputKey !== latestInputKey.current || adopted) return;
@@ -201,7 +247,7 @@ export default function AgentAdvice({
   return <section className={`agent-advice${comparison ? " agent-advice-comparison" : ""}`} aria-labelledby={`${fieldId}-title`}>
     <div className="agent-action-row">
       <h4 id={`${fieldId}-title`}><Lightbulb size={16} />AI参考案</h4>
-      <span className="agent-connection-status" role="status" title={enabled ? config.model : ""}>{enabled ? config.model || "モデル設定済み" : configError ? "接続確認に失敗" : config ? "AI未接続" : "接続を確認中…"}</span>
+      <span className="agent-connection-status" role="status" title={connection.detail}>{connection.label}</span>
       {enabled && <>
         {targetControl}
         <button type="button" className="secondary agent-generate" disabled={generationDisabled || generating || busy || !selectedMethods.length} onClick={generate}>
@@ -209,8 +255,8 @@ export default function AgentAdvice({
         </button>
         {generating && <button type="button" className="text-button" onClick={cancelGeneration}>生成を中止</button>}
       </>}
-      {!enabled && (config || configError) && <details className="agent-connection-help"><summary>接続方法</summary>
-        <p>{configError || config?.reason || "モデルの接続先とモデル名を確認してください。"}</p>
+      {!enabled && !checkingConfig && <details className="agent-connection-help"><summary>接続方法</summary>
+        <p>{connection.detail}</p>
         {localPreview && <><p>本機のOllamaを起動して、プレビューを再起動すると利用できるモデルを確認します。モデルが複数ある場合は、使うモデル名を指定してください。</p><code>npm run preview:ollama -- モデル名 --port {location.port || "3007"}</code><p>モデル名は <code>ollama list</code> で確認できます。会社のモデル接続情報はサーバー側の設定を使用します。</p></>}
       </details>}
     </div>

@@ -993,14 +993,17 @@ function ComparisonAdvice({ cards, canEdit, request, busy, onAdopt, comparisonEr
   const [targetId, setTargetId] = useState(() => (cards.find(canEdit) || cards[0]).id);
   const target = cards.find(c => c.id === targetId) || cards[0];
   const directive = target.pendingCorrection?.directive || target.directive;
-  const allowed = canEdit(target) && !comparisonError;
-  const disabledReason = comparisonError || "参考案を作成できるのは、この知識の所有者で、草案・差戻し・承認済みの状態の場合です。別の対象を選ぶか、所有者に確認してください。";
+  const localLedger = typeof target.ledgerVersionId === "string" && target.ledgerVersionId.startsWith("localpv_");
+  const scopeMissing = localLedger && (!target.sourceProjectId || !target.directive?.id);
+  const allowed = canEdit(target) && !comparisonError && !scopeMissing;
+  const disabledReason = comparisonError || (scopeMissing ? "来源项目または指示 ID を確認できないため、AI参考案は作成できません。手動修正は利用できます。" : "参考案を作成できるのは、この知識の所有者で、草案・差戻し・承認済みの状態の場合です。別の対象を選ぶか、所有者に確認してください。");
   return <section className="network-comparison-advice" aria-label="比較から参考案を作成">
     <AgentAdvice
       key={target.id}
       placement="comparison"
       card={target}
       relatedCardIds={cards.filter(c => c.id !== target.id).map(c => c.id)}
+      relatedDirectiveIds={cards.filter(c => c.id !== target.id && c.ledgerVersionId === target.ledgerVersionId && c.sourceProjectId === target.sourceProjectId).map(c => c.directive.id)}
       draft={{ text: directive.text, scope: directive.scope, keywords: directive.topics, reason: target.pendingCorrection?.reason || `関連知識 ${cards.map(c => c.directive.id).join(" / ")} の食い違いを確認：\n` }}
       request={request}
       busy={busy}

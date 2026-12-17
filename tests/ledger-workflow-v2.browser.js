@@ -55,6 +55,7 @@ test('local snapshot comparison opens a scoped correction and existing approval 
         ] });
         if (path === '/agent-advice' && route.request().method() === 'POST') {
             const body = route.request().postDataJSON();
+            assert.deepEqual(Object.keys(body).sort(), ['directiveId', 'draft', 'ledgerVersionId', 'method', 'question', 'relatedDirectiveIds', 'sourceProjectId', 'version'].sort(), 'local-preview advice uses its strict version and source scoped contract');
             adviceCalls.push(body);
             return json({ runId: `mock-${body.method}-${adviceCalls.length}`, method: body.method, model: 'synthetic-mock', generatedAt: '2026-02-05T00:00:00.000Z', baseVersion: body.version, contextHash: 'fixture', cacheHit: false, advisory: true, implementation: 'lightweight', classification: 'scope_difference', summary: `合成モック結果 ${body.method}`, proposal: { text: `架空の修正案 ${body.method}。`, scope: '架空の修正範囲', keywords: ['fixture'], reason: '合成テストの提案理由' }, evidence: [], uncertainties: [], checks: [], trace: [], usage: { calls: 1, elapsedMs: 1 } });
         }
@@ -111,7 +112,7 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     await page.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
     await expect(page.getByRole('article', { name: 'GA型の結果' })).toContainText('合成モック結果 ga');
     assert.deepEqual(adviceCalls.map(call => call.method), ['direct', 'memgpt', 'ga']);
-    assert.ok(adviceCalls.every(call => call.relatedCardIds.length === 1), 'all three methods compare the selected target with the other record');
+    assert.ok(adviceCalls.every(call => call.ledgerVersionId === versionId && call.sourceProjectId === 'source-a' && call.directiveId === 'fixture-compare-right' && call.version === 1 && call.relatedDirectiveIds.length === 1 && call.relatedDirectiveIds[0] === 'fixture-compare-left'), 'all methods stay within the selected ledger version, source project, directive, and comparison scope');
     await page.getByRole('button', { name: 'GA型の詳細・変更案を見る', exact: true }).click();
     await page.getByRole('button', { name: 'この案で修正フォームを開く', exact: true }).click();
     await expect(page.getByRole('region', { name: '修正作業コピーの確認' })).toContainText('架空の修正案 ga。');
