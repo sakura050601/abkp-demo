@@ -77,6 +77,7 @@ export default function KnowledgeGraph({
   workspaceCorrection = false,
   onWorkspaceCorrectionSave,
   localPreviewCorrection = false,
+  localPreviewApprovalMode = false,
   onWorkspaceConfirm,
 }) {
   const [query, setQuery] = useState(""),
@@ -849,12 +850,12 @@ export default function KnowledgeGraph({
                   initialAdvice={localPreviewCorrection ? correctionDraft : correctionDraft?.cardId === card.id && correctionDraft?.version === card.version ? correctionDraft : null}
                   command={command}
                   workspaceMode={workspaceCorrection || localPreviewCorrection}
-                  localPreviewMode={localPreviewCorrection}
+                  localPreviewMode={localPreviewCorrection || localPreviewApprovalMode}
                   onSave={workspaceCorrection || localPreviewCorrection ? payload => onWorkspaceCorrectionSave(card, payload) : null}
                   busy={busy}
                   cancel={() => setEditing(false)}
                   complete={result => {
-                    if (localPreviewCorrection) { setEditing(false); (onCorrectionSaved || open)(result?.cardId); }
+                    if (localPreviewCorrection || localPreviewApprovalMode) { setEditing(false); (onCorrectionSaved || open)(result?.cardId); }
                     else if (workspaceCorrection) setEditing(false);
                     else (onCorrectionSaved || open)(card.id);
                   }}

@@ -119,8 +119,10 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     assert.equal(workspaces.length, 0, 'workspace initialization waits for explicit confirmation');
     await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
     await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '作業コピーに修正を保存', exact: true })).toBeVisible();
     await expect(page.getByLabel('修正後の指示', { exact: true })).toHaveValue('架空の修正案 ga。');
     await expect(page.getByLabel('修正理由', { exact: true })).toHaveValue(/合成テストの提案理由/);
+    await expect(page.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toBeEnabled();
     await page.getByRole('button', { name: '保存して承認タスクを開く', exact: true }).click();
     await expect(page.getByRole('heading', { name: '承認経路を設定して申請', exact: true })).toBeVisible();
     await expect(page.locator('.correction-preview')).toContainText('架空の修正案 ga。');

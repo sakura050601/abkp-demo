@@ -271,10 +271,10 @@ export default function LedgerVersions({
             {...(!source ? {
                 agentRequest: request, command, busy, open, commandError, onCorrectionSaved,
                 imports, raw, directiveIds: registered ? directiveIds : null, clearFilter
-            } : snapshot?.localPreview ? { agentRequest: request, localPreviewCorrection: true, workspaceCorrection: workspaceMode,
-                onWorkspaceConfirm: confirmLocalWorkspace, onWorkspaceCorrectionSave: saveWorkspaceCorrection,
-                onCorrectionSaved, busy, commandError: workspaceError }
-                : workspaceMode ? { workspaceCorrection: true, onWorkspaceCorrectionSave: saveWorkspaceCorrection, busy, commandError: workspaceError } : {})}
+            } : workspaceMode ? { workspaceCorrection: true, localPreviewApprovalMode: Boolean(snapshot?.localPreview),
+                onWorkspaceCorrectionSave: saveWorkspaceCorrection, onCorrectionSaved, busy, commandError: workspaceError }
+                : snapshot?.localPreview ? { agentRequest: request, localPreviewCorrection: true, onWorkspaceConfirm: confirmLocalWorkspace,
+                    onWorkspaceCorrectionSave: saveWorkspaceCorrection, onCorrectionSaved, busy, commandError: workspaceError } : {})}
         />}
     </section>;
 }

@@ -40,7 +40,7 @@ function connectionMessage(config, configError, checking, connected, failure) {
 
 function safeRunError(error) {
   const message = String(error?.message || "");
-  if (/タイムアウト|時間切れ|TimeoutError/i.test(message)) return { label: "応答がタイムアウト", detail: "応答がタイムアウトしました。しばらくしてから再試行してください。", error: "応答がタイムアウトしました。しばらくしてから再試行してください。" };
+  if (/タイムアウト|時間切れ|時間内に完了|時間内に終わ|TimeoutError/i.test(message)) return { label: "応答がタイムアウト", detail: "応答がタイムアウトしました。しばらくしてから再試行してください。", error: "応答がタイムアウトしました。しばらくしてから再試行してください。" };
   if (/HTTP\s*404|model\s+(not found|does not exist)|モデル.{0,12}(見つかりません|存在しません)/i.test(message)) return { label: "モデルが見つかりません", detail: "指定されたモデルが見つかりません。利用できるモデル名を確認してください。", error: "指定されたモデルが見つかりません。利用できるモデル名を確認してください。" };
   if (/HTTP\s*502|HTTP\s*503|接続できません|利用できません|モデルから応答を取得できません|ECONNREFUSED|fetch failed/i.test(message)) return { label: "モデルに接続できません", detail: "モデルに接続できません。モデルが起動しているか確認してください。", error: "モデルに接続できません。モデルが起動しているか確認してください。" };
   if (/応答形式|JSON|読み取れませんでした|想定外の応答/i.test(message)) return { label: "応答形式を確認できません", detail: "モデルの応答形式を確認できませんでした。再実行してください。", error: "モデルの応答形式を確認できませんでした。再実行してください。" };
