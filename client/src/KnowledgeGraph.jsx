@@ -756,6 +756,7 @@ export default function KnowledgeGraph({
                 <dd>{card.directive.scope}</dd>
                 <dt>出典</dt>
                 <dd>{card.directive.source}</dd>
+                {card.ledgerVersionId && <><dt>台帳版</dt><dd>{card.ledgerVersionId}</dd>{card.sourceCommit && <><dt>取得元 commit</dt><dd>{card.sourceCommit}</dd></>}{card.sourceRecordSha256 && <><dt>原本 record hash</dt><dd>{card.sourceRecordSha256}</dd></>}{card.workspaceId && <><dt>作業コピー</dt><dd>{card.workspaceId}</dd></>}</>}
               </dl>
               {card.pendingCorrection && (
                 <div className="hint">

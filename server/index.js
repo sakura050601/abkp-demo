@@ -10,7 +10,7 @@ import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { z } from 'zod';
 import { apply, demoUsers, seed, emptyState, finalizeLedgerVersion } from '../shared/domain.js';
 import { authDatabaseError, installAuth } from './auth.js';
-import { assertLedgerProject, createLedgerCatalog } from './ledger-catalog.js';
+import { assertLedgerProject, createLedgerCatalog, createLedgerV2Api, createMockLedgerV2Provider } from './ledger-catalog.js';
 import { installAgentAdvice } from './agent-advice.js';
 const demo = process.env.DEMO_MODE === 'true';
 const demoAuthBypass = process.env.DEMO_AUTH_BYPASS === 'true';
@@ -22,6 +22,9 @@ if (!demo && (!url || !key)) throw new Error('Configure Supabase or explicitly s
 const db = demo ? null : createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
 const app = express(), sessions = new Map();
 const ledgerCatalog = createLedgerCatalog();
+const ledgerV2Api = process.env.NODE_ENV === 'test' && process.env.LEDGER_V2_MOCK_PROVIDER === 'true'
+    ? createLedgerV2Api({ provider: createMockLedgerV2Provider({ projectId: process.env.LEDGER_V2_MOCK_PROJECT_ID || 'demo', directiveCount: Number(process.env.LEDGER_V2_MOCK_DIRECTIVE_COUNT) || 2 }) })
+    : null;
 app.set('trust proxy', 1);
 app.use(helmet({ referrerPolicy: { policy: 'no-referrer' } })); app.use(cors({ origin: demo ? (process.env.CLIENT_ORIGIN || 'http://127.0.0.1:5173').split(',').map(s => s.trim()) : process.env.AUTH_ORIGIN, credentials: true }));
 app.use('/api/auth', express.json({ limit: '32kb' })); app.use(express.json({ limit: '8mb' })); app.use('/api', rateLimit({ windowMs: 60000, limit: 180, standardHeaders: 'draft-8', legacyHeaders: false }));
@@ -85,6 +88,43 @@ app.get('/api/ledger-versions/:id', async (req, res, next) => {
     try {
         assertLedgerProject(req.project, { demo });
         res.set('Cache-Control', 'private, no-store').json(await ledgerCatalog.get(req.params.id));
+    } catch (error) { next(error); }
+});
+app.get('/api/v2/ledger-versions', async (req, res, next) => {
+    try {
+        if (!ledgerV2Api) return res.set('Cache-Control', 'private, no-store').json({ schemaVersion: 2, latestVersionId: null, versions: [], nextCursor: null });
+        const result = await ledgerV2Api.list(req.project, { limit: req.query.limit, cursor: req.query.cursor });
+        res.set('Cache-Control', 'private, no-store').json(result);
+    } catch (error) { next(error); }
+});
+app.get('/api/v2/ledger-versions/:versionId', async (req, res, next) => {
+    try {
+        if (!ledgerV2Api) throw Object.assign(new Error('台帳の版が見つかりません。'), { status: 404 });
+        const result = await ledgerV2Api.get(req.project, req.params.versionId, { cursor: req.query.cursor, limit: req.query.limit });
+        res.set('Cache-Control', 'private, no-store').json(result);
+    } catch (error) { next(error); }
+});
+app.get('/api/v2/ledger-diffs', async (req, res, next) => {
+    try {
+        if (!ledgerV2Api) throw Object.assign(new Error('台帳の版が見つかりません。'), { status: 404 });
+        const result = await ledgerV2Api.diff(req.project, req.query.fromVersionId, req.query.toVersionId);
+        res.set('Cache-Control', 'private, no-store').json(result);
+    } catch (error) { next(error); }
+});
+const ledgerWorkspaceRequest = z.object({ sourceVersionId: z.string().min(1).max(120), confirm: z.boolean(), idempotencyKey: z.string().min(8).max(128) }).strict();
+app.post('/api/v2/ledger-workspaces', async (req, res, next) => {
+    try {
+        if (!ledgerV2Api) throw Object.assign(new Error('このプロジェクトでは台帳バージョンを利用できません。'), { status: 403 });
+        const input = ledgerWorkspaceRequest.parse(req.body);
+        const work = queue.then(async () => {
+            const record = await read(req.project);
+            const result = await ledgerV2Api.createWorkspace({ projectId: req.project, actor: req.actor, state: record.payload, ...input });
+            if (result.created) { record.revision++; await save(req.project, record); }
+            const { created, ...response } = result;
+            return response;
+        });
+        queue = work.catch(() => { });
+        res.set('Cache-Control', 'private, no-store').json(await work);
     } catch (error) { next(error); }
 });
 app.post('/api/profile/role', async (req, res, next) => {

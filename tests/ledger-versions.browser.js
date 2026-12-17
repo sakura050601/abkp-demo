@@ -84,3 +84,43 @@ test('one compact graph prioritizes ledger content, switches history and keeps a
     assert.deepEqual(errors, []);
     assert.equal(logs, '');
 });
+
+test('v2 mock browser switches versions, displays diff, and creates an isolated confirmed workspace', { timeout: 60000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ledger-v2-browser-'));
+    const catalogDir = join(dir, 'catalog');
+    await writeCatalogFixture(catalogDir);
+    const origin = 'http://127.0.0.1:4419';
+    const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', LEDGER_V2_MOCK_PROVIDER: 'true', LEDGER_V2_MOCK_PROJECT_ID: 'demo', LEDGER_V2_MOCK_DIRECTIVE_COUNT: '1000', PORT: '4419', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: join(dir, 'state'), LEDGER_PROJECT_ID: 'demo', LEDGER_CATALOG_DIR: catalogDir }, stdio: 'pipe' });
+    let logs = '';
+    proc.stderr.on('data', bytes => { logs += bytes; });
+    t.after(async () => { proc.kill(); if (proc.exitCode === null) await new Promise(resolve => proc.once('exit', resolve)); await rm(dir, { recursive: true, force: true }); });
+    for (let i = 0; i < 80; i++) {
+        try { if ((await fetch(`${origin}/api/health`)).ok) break; } catch {}
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const errors = [];
+    page.on('pageerror', error => errors.push(String(error)));
+    const before = await (await fetch(`${origin}/api/state`)).json();
+    await page.goto(origin);
+    await expect(page.getByLabel('台帳の日付', { exact: true })).toHaveValue('lv2_aaaaaaaaaaaa_00000002_2222222222222222');
+    await expect(page.locator('.network-result')).toHaveCount(20);
+    await expect(page.getByRole('region', { name: '知識ネットワーク図', exact: true })).toBeVisible();
+    await page.getByLabel('差分の比較元', { exact: true }).selectOption('lv2_aaaaaaaaaaaa_00000001_1111111111111111');
+    await page.getByRole('button', { name: '差分を表示', exact: true }).click();
+    await expect(page.getByText('追加 1 · 削除 1 · 変更 0 · 変更なし 1', { exact: true })).toBeVisible();
+    await page.getByText('追加（1）', { exact: true }).click();
+    await expect(page.getByText('fixture-new', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: 'この版の作業コピーを作成', exact: true }).click();
+    await page.getByLabel('この版から新しい作業コピーを作成することを確認しました。').check();
+    await page.getByRole('button', { name: '作業コピーを作成する', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: '作業コピーを作成しました' })).toBeVisible();
+    const after = await (await fetch(`${origin}/api/state`)).json();
+    assert.equal(after.payload.ledgerWorkspaces.length, 1);
+    assert.equal(after.payload.ledgerWorkspaces[0].entries.length, 1000);
+    assert.deepEqual({ raw: after.payload.raw, cards: after.payload.cards, cores: after.payload.cores, events: after.payload.events, ledgerBaseline: after.payload.ledgerBaseline }, { raw: before.payload.raw, cards: before.payload.cards, cores: before.payload.cores, events: before.payload.events, ledgerBaseline: before.payload.ledgerBaseline });
+    assert.deepEqual(errors, []);
+    assert.equal(logs, '');
+});

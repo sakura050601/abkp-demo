@@ -49,6 +49,23 @@ test("bounded graph retains complete searchable data and uses stable finite posi
   assert.ok(focus.nodes.length <= 100);
   assert.equal(focus.nodes[0].id, g.keywords[0].id);
 });
+test("bounded graph renders 517 and 1000 synthetic records without silent truncation", t => {
+  for (const count of [517, 1000]) {
+    const heapBefore = process.memoryUsage().heapUsed,
+      started = performance.now(),
+      directives = syntheticDirectives(count),
+      graph = buildKnowledgeGraph(directives.map((d) => ({ id: d.id, directive: d, title: d.text }))),
+      projection = projectGraph(graph),
+      positions = layoutGraph(projection),
+      elapsedMs = performance.now() - started;
+    assert.equal(graph.cards.length, count);
+    assert.equal(new Set(directives.map(d => d.id)).size, count);
+    assert.ok(projection.nodes.length <= 100);
+    assert.equal(positions.size, projection.nodes.length);
+    assert.ok([...positions.values()].every(node => Number.isFinite(node.x) && Number.isFinite(node.y)));
+    t.diagnostic(JSON.stringify({ count, elapsedMs: Number(elapsedMs.toFixed(2)), heapDeltaBytes: process.memoryUsage().heapUsed - heapBefore, domNodeUpperBound: positions.size }));
+  }
+});
 test("empty and keyword-free ledgers remain valid", () => {
   assert.equal(projectGraph(buildKnowledgeGraph([])).nodes.length, 0);
   const g = buildKnowledgeGraph([card("a", [])]);
