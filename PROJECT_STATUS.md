@@ -10,11 +10,11 @@ Worker A/B 共同代码基准：`86de73274894768398ee03ca41e0174280da7277`；当
 | Worker | Orca 状态 / Worktree | 分支与 HEAD | 当前改动 / 交付 | 测试与阻塞 | 下一步 |
 |---|---|---|---|---|---|
 | A · Ledger & Data | Orca 的 A 实现任务与 follow-up 均标记 completed/succeeded；Agent liveness 曾为 `unverifiable/reclaimable`。不得据此推断 Agent 已退出，也不停止或重启。Worktree `.../ledger-sync` | `feat/ledger-sync-v2`；当前 HEAD 仍为共同基准 | 未提交：`scripts/ledger-sync.mjs`、`shared/directives.js`、`shared/ledger-version-contract.js`、`shared/ledger-diff.js`、`tests/ledger-sync-v2.test.js`、`tests/ledger-diff-v2.test.js` | Worker 报告 35/35 聚焦测试、517/1000 A 侧解析/diff/持久化通过，build 成功；1000 条 payload 1,624,830 bytes、A 侧总耗时 171.1 ms、heap 增量采样 22,424,448 bytes。`npm test` 有 16 项因本地监听 EPERM 失败。提交因 `.git/worktrees/ledger-sync/index.lock` Operation not permitted 失败，index 未改变。数据映射未获批准，生产默认拒绝。 | 只有在允许写入该 Worktree Git 元数据的安全环境中，按明确路径提交 A 的 6 个文件；不从 Supervisor 侧覆盖或提交 Worker 文件。 |
-| B · Application | Orca task `task_7b9c935cabcf` 仍为 dispatched/live/in-progress；Orca 检查多次报告需人工处理的交互提示。Worktree `.../knowledge-workflow` | `feat/knowledge-workflow-v2`；HEAD `bf16c37c78a24b6be2d40644598113b077ce40b7` | 已提交 v2 API、图谱/版本界面 seam 与测试，共 8 个文件；当前工作树干净。 | B 报告聚焦测试通过、`npm test` 134 项通过且 build 成功；浏览器测试有 Chromium sandbox SIGABRT，后续结果待确认。Agent Advice 兼容性结果及正式完成报告仍待 Worker 报告。 | 在 Orca Worker B 界面处理 Codex 正等待的人工交互提示，再要求完成剩余浏览器/Agent Advice 验证并回报；不重复启动。 |
+| B · Application | Orca task `task_7b9c935cabcf` succeeded，worker_done 已收到；终端可回收。Worktree `.../knowledge-workflow` | `feat/knowledge-workflow-v2`；HEAD `bf16c37c78a24b6be2d40644598113b077ce40b7` | 已提交 v2 API、图谱/版本界面 seam 与测试，共 8 个文件；工作树干净。 | Worker 报告 `npm test` 136 项通过、build 成功；Knowledge Graph 浏览器 1 项、Ledger Versions 2 项、Agent Advice 1 项通过。517/1000 合成记录分页完整，图谱投影保留全部记录并渲染 13 个节点。仍缺 A 的实际 provider、经批准的项目映射、审批工作副本集成、图谱记录 hash 溯源及完整 517/1000 端到端 diff/SLO 测量。 | 等 A 的契约实现后由 Supervisor 复核接口与隔离行为；集成审查交由 C，暂不合并。 |
 | C · Independent QA | Orca task `task_eca828c2080c` live/in-progress；dispatch `ctx_1c604032bf83`。Worktree `.../ledger-v2-qa` | `sakura050601/ledger-v2-qa`；基于 `be477b56`，初始工作树干净 | 正在准备验收计划和审查清单；只允许 `docs/qa/**` 与新建 `tests/integration/ledger-v2/**`。正式集成审查必须针对 A+B 组合后的明确 commit。 | 已读取冻结契约和 C 任务书；尚无测试结果。Orca 发过需人工处理的提示通知，但最新 worker-show 未显示当前交互等待。 | 继续准备计划；待 A+B 集成 commit 后再运行正式集成测试。 |
 | D · DevOps & Release | Orca task `task_c136c10093e4` live/in-progress；dispatch `ctx_2a75d138a1d2`。Worktree `.../devops-release` | `sakura050601/devops-release-v2`；基于 `be477b56`，初始工作树干净 | 只读审查主 Worktree 保留的部署文件；仅可修改 `docs/deployment/release-plan.md`、`docs/deployment/artifact-migration-review.md`。 | 已启动；尚无调查结论。镜像构建上下文存在可能携带 `resources/ledgers` 的风险；未运行 Docker/AWS/GitHub 写操作。 | 形成数据与代码发布解耦方案，保留并逐项审查既有本地部署成果。 |
 
-**注意：**A 的 `worker_done` 报告表示任务行完成，不代表本地 commit 已建立；B 仍处于运行/待输入状态。所有 Worktree 均按只读方式检查，未被删除或合并。
+**注意：**A 的任务行已完成但本地 commit 未建立；B 已完成并建立本地 commit。C/D 正在执行。所有 Worktree 均保留，未删除、合并或发布。
 
 ## Git 与保留文件状态
 
@@ -42,7 +42,7 @@ Worker A/B 共同代码基准：`86de73274894768398ee03ca41e0174280da7277`；当
 
 ## 下一步顺序
 
-1. 不打断 A/B；Worker B 需要在其 Orca 交互界面处理人工提示，A 的提交受 Worktree Git 元数据权限阻塞。
+1. 不打断 A；A 的提交受 Worktree Git 元数据权限阻塞，需在安全、获准的本机 Orca 环境中处理。
 2. A/B 独立提交后，Supervisor 做文件清单/敏感信息/接口一致性审查；本阶段不合并。
 3. C 准备验收矩阵；D 编写安全迁移/发布方案。
 4. A+B 集成后才安排 C 正式回归；部署候选必须先移除 image/data 耦合风险并通过人工审查。
