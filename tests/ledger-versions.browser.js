@@ -241,7 +241,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     }
     const latestId = `localpv_${'b'.repeat(64)}`, historicalId = `localpv_${'a'.repeat(64)}`;
     const latestDirectives = [
-        { id: 'fixture-local-latest-a', kind: 'fictional-kind-preserved', text: 'Synthetic latest source A record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], project_id: 'fictional-source-a', sourceProjectId: 'fictional-source-a', sourceProjectAttribution: 'source', unknown_attribute: { kept: true } },
+        { id: 'fixture-local-latest-a', kind: 'fact', text: 'Synthetic latest source A record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], project_id: 'fictional-source-a', sourceProjectId: 'fictional-source-a', sourceProjectAttribution: 'source', unknown_attribute: { kept: true } },
         { id: 'fixture-local-latest-b', kind: 'fact', text: 'Synthetic latest source B record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], project_id: 'fictional-source-b', sourceProjectId: 'fictional-source-b', sourceProjectAttribution: 'source' },
         { id: 'fixture-local-latest-unclassified', kind: 'fact', text: 'Synthetic latest unclassified record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], sourceProjectId: null, sourceProjectAttribution: 'unclassified' }
     ];
