@@ -9,6 +9,9 @@
 !server/**
 !shared/
 !shared/**
+!resources/
+!resources/ledgers/
+!resources/ledgers/README.md
 **/.env
 **/.env.*
 **/*.pem
