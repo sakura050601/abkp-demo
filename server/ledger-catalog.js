@@ -245,6 +245,8 @@ export function createLocalLedgerV2Provider({ directory, sourceToInternalProject
 const localPreviewVersionId = /^localpv_[a-f0-9]{64}$/;
 const safeSourceProjectId = value => typeof value === 'string'
     && /^[\x21-\x7e]{1,200}$/.test(value);
+const safeLocalPreviewDirectiveId = value => typeof value === 'string'
+    && /^[A-Za-z0-9._-]{1,120}$/.test(value);
 const localPreviewFilename = /^(?:expert_directives_historical\.json|expert_directives_\d{8}_\d{2}\.json)$/;
 const MAX_LOCAL_PREVIEW_CATALOG_BYTES = 4 * 1024 * 1024;
 const MAX_LOCAL_PREVIEW_SNAPSHOT_BYTES = 64 * 1024 * 1024;
@@ -442,7 +444,7 @@ export function createLocalLedgerPreviewApi({ provider, now = () => new Date().t
             if (!localPreviewVersionId.test(sourceVersionId || '') || !/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey || '')) fail('入力形式が正しくありません。', 400);
             if (confirm !== true) fail('明示的な確認が必要です。', 400);
             if (!canApprove(actor?.role)) fail('この操作は許可されていません。', 403);
-            if (!safeSourceProjectId(sourceProjectId) || !/^[A-Za-z0-9._-]{1,120}$/.test(directiveId || '')) fail('修正対象が正しくありません。', 400);
+            if (!safeSourceProjectId(sourceProjectId) || !safeLocalPreviewDirectiveId(directiveId)) fail('修正対象が正しくありません。', 400);
             const source = await provider.getVersion(projectId, sourceVersionId);
             if (!source) fail('台帳の版が見つかりません。', 404);
             if (source.directives.some(directive => !/^[A-Za-z0-9._-]{1,120}$/.test(directive.id || '') || !/^[a-f0-9]{64}$/.test(source.recordHashes?.[directive.id] || ''))) fail('台帳版の検証が完了していません。', 503);
@@ -469,10 +471,11 @@ export function createLocalLedgerPreviewApi({ provider, now = () => new Date().t
             return { workspaceId: workspace.id, sourceVersionId, state: workspace.state, createdAt, created: true };
         },
         async getWorkspace({ projectId, state, sourceVersionId, sourceProjectId, directiveId }) {
-            if (!localPreviewVersionId.test(sourceVersionId || '') || !await provider.getVersion(projectId, sourceVersionId)) fail('台帳の版が見つかりません。', 404);
+            if (!localPreviewVersionId.test(sourceVersionId || '') || !safeSourceProjectId(sourceProjectId)
+                || !safeLocalPreviewDirectiveId(directiveId)) fail('修正対象が正しくありません。', 400);
+            if (!await provider.getVersion(projectId, sourceVersionId)) fail('台帳の版が見つかりません。', 404);
             const workspace = (state.ledgerWorkspaces || []).find(item => item.projectId === projectId && item.sourceVersionId === sourceVersionId
-                && (sourceProjectId === undefined || item.sourceProjectId === sourceProjectId)
-                && (directiveId === undefined || item.directiveId === directiveId));
+                && item.sourceProjectId === sourceProjectId && item.directiveId === directiveId);
             return workspace ? structuredClone(workspace) : null;
         },
         async saveWorkspaceCorrection({ projectId, actor, users = demoUsers, state, workspaceId, directiveId, correction }) {

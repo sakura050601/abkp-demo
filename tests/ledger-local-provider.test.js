@@ -234,6 +234,16 @@ test('local preview correction workspaces are lazy, record scoped, and enter the
     assert.equal(created.workspaceId, reused.workspaceId, 'the full internal/source/version/directive scope reuses its confirmed workspace');
     assert.notEqual(created.workspaceId, otherRecord.workspaceId, 'another source record in the same version has an independent workspace');
     assert.notEqual(created.workspaceId, otherVersion.workspaceId, 'the same source record in another version has an independent workspace');
+    const validWorkspaceScope = { projectId: 'internal-local', state, sourceVersionId: versionId, sourceProjectId: 'source-a', directiveId: 'fictional-latest-1' };
+    for (const field of ['sourceVersionId', 'sourceProjectId', 'directiveId']) {
+        const incompleteScope = { ...validWorkspaceScope };
+        delete incompleteScope[field];
+        await assert.rejects(api.getWorkspace(incompleteScope), { status: 400 }, `missing ${field} must fail closed`);
+    }
+    for (const [field, value] of [['sourceVersionId', 'localpv_invalid'], ['sourceProjectId', 'source project'], ['directiveId', 'fictional/latest-1']]) {
+        await assert.rejects(api.getWorkspace({ ...validWorkspaceScope, [field]: value }), { status: 400 }, `malformed ${field} must fail closed`);
+    }
+    assert.equal((await api.getWorkspace(validWorkspaceScope)).id, created.workspaceId, 'the complete valid tuple resolves only its matching workspace');
     assert.equal((await api.getWorkspace({ projectId: 'internal-local', state, sourceVersionId: alternateVersionId, sourceProjectId: 'source-a', directiveId: 'fictional-latest-1' })).id, otherVersion.workspaceId, 'workspace history lookup is scoped to its exact version');
     const workspace = await api.getWorkspace({ projectId: 'internal-local', state, sourceVersionId: versionId, sourceProjectId: 'source-a', directiveId: 'fictional-latest-1' });
     assert.equal(workspace.entries.length, 1, 'opening one correction entry copies only that immutable record');
@@ -445,6 +455,20 @@ test('opt-in localhost catalog adapter serves the complete synthetic local previ
     const latestPath = `/api/local-preview/ledger-workspaces?sourceVersionId=${encodeURIComponent(latestId)}&sourceProjectId=source-a&directiveId=fictional-latest-1`;
     const latestResult = await (await fetch(`${origin}${latestPath}`, { headers })).json();
     assert.equal(latestResult.workspace.entries.length, 1);
+    const workspaceQuery = new URLSearchParams({ sourceVersionId: latestId, sourceProjectId: 'source-a', directiveId: 'fictional-latest-1' });
+    for (const field of ['sourceVersionId', 'sourceProjectId', 'directiveId']) {
+        const incompleteQuery = new URLSearchParams(workspaceQuery);
+        incompleteQuery.delete(field);
+        const response = await fetch(`${origin}/api/local-preview/ledger-workspaces?${incompleteQuery}`, { headers });
+        assert.equal(response.status, 400, `GET rejects missing ${field}`);
+    }
+    for (const [field, value] of [['sourceVersionId', 'localpv_invalid'], ['sourceProjectId', 'source project'], ['directiveId', 'fictional/latest-1']]) {
+        const malformedQuery = new URLSearchParams(workspaceQuery);
+        malformedQuery.set(field, value);
+        const response = await fetch(`${origin}/api/local-preview/ledger-workspaces?${malformedQuery}`, { headers });
+        assert.equal(response.status, 400, `GET rejects malformed ${field}`);
+    }
+    assert.equal(latestResult.workspace.id, latestWorkspace.workspaceId, 'GET with the exact full tuple resolves only its workspace');
     const latestEntry = latestResult.workspace.entries[0];
     const savedCorrection = await fetch(`${origin}/api/local-preview/ledger-workspaces/${encodeURIComponent(latestWorkspace.workspaceId)}/entries/${encodeURIComponent(latestEntry.directiveId)}`, {
         method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' },
