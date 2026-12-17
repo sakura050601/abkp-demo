@@ -179,7 +179,13 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   ]) {
     forcedFailure = failure;
     memgptUnavailable = true;
+    const methodOptions = comparison.locator('details.agent-options');
+    const openMethodOptions = async () => {
+      if (!await methodOptions.evaluate(element => element.open)) await methodOptions.locator('summary').click();
+    };
+    await openMethodOptions();
     await comparison.locator('.agent-methods input[type="checkbox"]').nth(0).uncheck();
+    await openMethodOptions();
     await comparison.locator('.agent-methods input[type="checkbox"]').nth(2).uncheck();
     await generate.click();
     await expect(generate).toBeEnabled();
