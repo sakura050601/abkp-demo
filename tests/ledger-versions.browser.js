@@ -311,7 +311,9 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     const latestWorkspace = workspaces.find(item => item.sourceVersionId === latestId);
     assert.equal(latestWorkspace.entries.length, 1, 'a correction workspace contains only its selected record');
     assert.equal(latestWorkspace.directiveId, 'fixture-local-latest-a');
+    assert.equal(latestWorkspace.entries[0].directive.text, latestDirectives[0].text, 'saving a correction leaves the source record unchanged');
     assert.equal(latestWorkspace.entries[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');
+    assert.equal(latestDirectives[1].text, 'Synthetic latest source B record.', 'a correction for one record does not affect other records');
     const sourceFilter = page.getByLabel('来源项目分类', { exact: true });
     await sourceFilter.selectOption('source:fictional-source-a');
     await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();

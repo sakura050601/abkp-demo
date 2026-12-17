@@ -200,6 +200,7 @@ export default function LedgerVersions({
         const scopeQuery = `sourceVersionId=${encodeURIComponent(snapshot.version.id)}&sourceProjectId=${encodeURIComponent(card.sourceProjectId)}&directiveId=${encodeURIComponent(card.directive.id)}`;
         const loaded = await request(`${workspaceApi}?${scopeQuery}`);
         setWorkspace(loaded.workspace);
+        setWorkspaceActive(true);
         return loaded.workspace;
     }
     async function loadDiff() {
