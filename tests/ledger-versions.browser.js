@@ -261,7 +261,8 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     const state = emptyState();
     const user = demoUsers[0];
     let revision = 0;
-    apply(state, user, demoUsers, 'import_directives', { ledger: JSON.stringify({ directives: [latestDirectives[0]] }), consent: true });
+    const approvalDirective = (({ id, kind, text, scope, source, topics }) => ({ id, kind, text, scope, source, topics }))(latestDirectives[0]);
+    apply(state, user, demoUsers, 'import_directives', { ledger: JSON.stringify({ directives: [approvalDirective] }), consent: true });
     await page.route('**/api/state', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ revision, payload: state, user, users: demoUsers, mode: 'demo' }) }));
     await page.route('**/api/commands', async route => {
         const body = route.request().postDataJSON();
