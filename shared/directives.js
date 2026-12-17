@@ -72,6 +72,28 @@ export function parseLedgerV2(text) {
     return parseLedgerWithLimits(text, { maxBytes: MAX_LEDGER_V2_BYTES, maxDirectives: 10000, maxIdLength: 120, v2: true });
 }
 
+/** Local preview parser preserves sourceProjectId, unknown kinds, and valid JSON attrs. */
+export function parseLocalPreviewLedger(text, { maxBytes = 64 * 1024 * 1024, maxDirectives = 100000 } = {}) {
+    const invalid = (message, status = 400) => Object.assign(new Error(message), { status });
+    if (typeof text !== 'string') throw invalid('Ledger JSON input is required.');
+    if (new TextEncoder().encode(text).length > maxBytes) throw invalid(`Ledger JSON exceeds the local preview resource limit (${maxBytes} bytes).`, 413);
+    let data;
+    try { data = JSON.parse(text.replace(/^\uFEFF/, '')); }
+    catch { throw invalid('Ledger JSON is malformed.'); }
+    if (!data || typeof data !== 'object' || Array.isArray(data) || !Array.isArray(data.directives) || data.directives.length < 1 || data.directives.length > maxDirectives) {
+        throw invalid(`Ledger directives must contain 1 through ${maxDirectives} records.`, data?.directives?.length > maxDirectives ? 413 : 400);
+    }
+    const ids = new Set();
+    for (const record of data.directives) {
+        if (!record || typeof record !== 'object' || Array.isArray(record) || typeof record.id !== 'string' || !record.id.trim() || typeof record.kind !== 'string' || !record.kind.trim() || typeof record.text !== 'string') {
+            throw invalid('Ledger directive is missing a valid id, kind, or text.');
+        }
+        if (ids.has(record.id)) throw invalid('Ledger contains duplicate directive IDs.');
+        ids.add(record.id);
+    }
+    return data;
+}
+
 export const directiveKinds = { forbid: '禁止', require: '必須', rule: 'ルール', exercise: '演習', fact: '事実', reference: '参考' };
 export function directiveKindLabel(kind) {
     return Object.hasOwn(directiveKinds, kind) ? `${directiveKinds[kind]} (${kind})` : `未分類 (${String(kind)})`;
