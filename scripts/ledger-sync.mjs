@@ -2,11 +2,12 @@
 /** Fetch immutable ledger snapshots. This never writes project/approval state. */
 import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
-import { copyFile, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { copyFile, link, mkdir, open, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
-import { MAX_LEDGER_BYTES, parseLedger } from '../shared/directives.js';
+import { MAX_LEDGER_BYTES, parseLedger, parseLedgerV2 } from '../shared/directives.js';
+import { LEDGER_V2_SOURCE, catalogHashForV2, contentSha256, projectDirectivesFromSource, sha256, validateManifestV2, versionIdFor } from '../shared/ledger-version-contract.js';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -213,8 +214,9 @@ async function collectSourceFiles(readGithub, options) {
     if (entry.type !== 'blob' || !['100644', '100755'].includes(entry.mode) || !shaPattern.test(entry.sha || '')) {
       throw new Error(`Ledger must be a regular file: ${entry.path}`);
     }
-    if (!Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > MAX_LEDGER_BYTES) {
-      throw new Error(`Ledger file is empty or exceeds the parser limit (${MAX_LEDGER_BYTES} bytes): ${entry.path}`);
+    const maxBytes = options.maxBytes || MAX_LEDGER_BYTES;
+    if (!Number.isSafeInteger(entry.size) || entry.size < 1 || entry.size > maxBytes) {
+      throw new Error(`Ledger file is empty or exceeds the parser limit (${maxBytes} bytes): ${entry.path}`);
     }
     files.push({ ...selected, blobSha: entry.sha, size: entry.size });
   }
@@ -432,17 +434,243 @@ export async function syncLedgers(input = {}) {
   } finally { await rm(lock, { recursive: true, force: true }); }
 }
 
+const V2_MAX_BYTES = 16 * 1024 * 1024;
+const gitShaValid = value => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value || '');
+
+/** Local persistent adapter for the v2 LedgerVersionStore contract. */
+export function createLocalLedgerVersionStore(root) {
+  const base = resolve(root);
+  const pathFor = key => {
+    if (typeof key !== 'string' || !/^snapshots\/[A-Za-z0-9._-]+\/lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}\.json$/.test(key)) throw new Error('Unsafe snapshot key.');
+    const target = resolve(base, key);
+    if (!target.startsWith(`${base}/`)) throw new Error('Snapshot key escapes storage root.');
+    return target;
+  };
+  async function compareAndSwapManifestUnlocked(expectedHash, nextManifest) {
+    const path = join(base, 'index.json');
+    let existing;
+    try { existing = await readFile(path); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+    if ((existing ? sha256(existing) : null) !== expectedHash) return false;
+    await mkdir(base, { recursive: true });
+    const temp = join(base, `.manifest-${randomUUID()}.tmp`);
+    let handle;
+    try {
+      handle = await open(temp, 'wx', 0o600);
+      await handle.writeFile(`${JSON.stringify(nextManifest, null, 2)}\n`);
+      await handle.sync(); await handle.close(); handle = null;
+      await rename(temp, path);
+      const directory = await open(base, 'r');
+      try { await directory.sync(); } finally { await directory.close(); }
+    } finally { if (handle) await handle.close().catch(() => {}); await rm(temp, { force: true }); }
+    return true;
+  }
+  async function withManifestLock(fn) {
+    await mkdir(base, { recursive: true });
+    const lock = join(base, '.manifest.lock');
+    const started = Date.now();
+    while (true) {
+      try { await mkdir(lock, { mode: 0o700 }); break; }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (Date.now() - started > 30_000) throw new Error('Ledger manifest lock is busy or stale; refusing publication.');
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+    }
+    try {
+      await writeFile(join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), { flag: 'wx', mode: 0o600 });
+      const lockedStore = {
+        readManifest: async () => {
+          try { return JSON.parse(await readFile(join(base, 'index.json'), 'utf8')); }
+          catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+        },
+        manifestHash: async () => {
+          try { return sha256(await readFile(join(base, 'index.json'))); }
+          catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+        },
+        readSnapshot: key => readFile(pathFor(key)),
+        compareAndSwapManifest: compareAndSwapManifestUnlocked,
+      };
+      return await fn(lockedStore);
+    } finally { await rm(lock, { recursive: true, force: true }); }
+  }
+  return {
+    async readManifest() {
+      try { return JSON.parse(await readFile(join(base, 'index.json'), 'utf8')); }
+      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    },
+    async manifestHash() {
+      try { return sha256(await readFile(join(base, 'index.json'))); }
+      catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+    },
+    async putSnapshotImmutable(key, bytes, expectedSha256) {
+      if (sha256(bytes) !== expectedSha256) throw new Error('Snapshot bytes do not match expected SHA-256.');
+      const target = pathFor(key);
+      await mkdir(dirname(target), { recursive: true });
+      const staging = join(dirname(target), `.snapshot-${randomUUID()}.tmp`);
+      let handle;
+      try {
+        handle = await open(staging, 'wx', 0o600);
+        await handle.writeFile(bytes);
+        await handle.sync();
+        await handle.close(); handle = null;
+        try { await link(staging, target); }
+        catch (error) { if (error.code !== 'EEXIST') throw error; }
+        const published = await readFile(target);
+        if (sha256(published) !== expectedSha256) throw new Error('Existing immutable snapshot hash mismatch.');
+        const directory = await open(dirname(target), 'r');
+        try { await directory.sync(); } finally { await directory.close(); }
+      } catch (error) {
+        if (handle) await handle.close().catch(() => {});
+        throw error;
+      } finally { await rm(staging, { force: true }); }
+    },
+    readSnapshot(key) { return readFile(pathFor(key)); },
+    async compareAndSwapManifest(expectedHash, nextManifest) {
+      return withManifestLock(locked => locked.compareAndSwapManifest(expectedHash, nextManifest));
+    },
+    withManifestLock,
+    async withProjectLock(projectId, fn) {
+      const locks = join(base, '.locks');
+      await mkdir(locks, { recursive: true });
+      const lock = join(locks, `${sha256(projectId)}.lock`);
+      try { await mkdir(lock, { mode: 0o700 }); }
+      catch (error) { if (error.code === 'EEXIST') throw new Error('Ledger project lock is busy; refusing concurrent sequence allocation.'); throw error; }
+      try {
+        await writeFile(join(lock, 'owner.json'), JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), { flag: 'wx', mode: 0o600 });
+        return await fn();
+      } finally { await rm(lock, { recursive: true, force: true }); }
+    },
+  };
+}
+
+function normalizeApprovedMappings(raw) {
+  const sourceProjectIdField = raw?.sourceProjectIdField;
+  const pairs = raw?.mappings;
+  if (!raw || Object.keys(raw).some(key => !['sourceProjectIdField', 'mappings'].includes(key))) throw new Error('Unsupported project mapping configuration; refusing v2 publication.');
+  if (typeof sourceProjectIdField !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(sourceProjectIdField)) throw new Error('Approved source project ID field is required; refusing v2 publication.');
+  if (!Array.isArray(pairs) || pairs.length === 0) throw new Error('Approved project mapping is required; refusing v2 publication.');
+  const sourceIds = new Set(), internalIds = new Set(), map = new Map();
+  for (const pair of pairs) {
+    if (!pair || !/^[A-Za-z0-9._-]{1,120}$/.test(pair.sourceProjectId || '') || !/^[A-Za-z0-9._-]{1,120}$/.test(pair.internalProjectId || '') || sourceIds.has(pair.sourceProjectId) || internalIds.has(pair.internalProjectId)) {
+      throw new Error('Missing, invalid, duplicate, or ambiguous project mapping; refusing v2 publication.');
+    }
+    sourceIds.add(pair.sourceProjectId); internalIds.add(pair.internalProjectId); map.set(pair.sourceProjectId, pair.internalProjectId);
+  }
+  return { map, sourceProjectIdField, revision: sha256(canonicalJson({ sourceProjectIdField, mappings: pairs.map(pair => ({ sourceProjectId: pair.sourceProjectId, internalProjectId: pair.internalProjectId })).sort((a, b) => a.sourceProjectId.localeCompare(b.sourceProjectId)) })) };
+}
+
+async function validateStoredManifest(store, manifest) {
+  if (!manifest) return null;
+  const snapshots = new Map();
+  for (const project of manifest.projects || []) for (const version of project.versions || []) snapshots.set(version.snapshotKey, await store.readSnapshot(version.snapshotKey));
+  return validateManifestV2(manifest, { readSnapshot: key => snapshots.get(key) });
+}
+
+/** Syncs the one frozen upstream file. Network is injectable; runtime mappings are never inferred. */
+export async function syncLedgerV2(input = {}) {
+  const ref = input.ref || 'main';
+  if (ref !== 'main') throw new Error('v2 source ref is fixed to main.');
+  const { map, sourceProjectIdField, revision } = normalizeApprovedMappings(typeof input.mappingProvider === 'function' ? await input.mappingProvider() : input.mappings);
+  if (typeof input.token !== 'string' || !input.token || /[\r\n]/.test(input.token)) throw new Error('A source read token must be injected by the caller.');
+  const outputDir = resolve(input.outputDir || join(projectRoot, 'resources/ledgers/v2'));
+  const store = input.store || createLocalLedgerVersionStore(outputDir);
+  const options = { repo: 'abist-co-ltd/catia-agent-pipeline', ref, directory: 'resources', mode: 'fixed', filename: 'expert_directives.json', token: input.token, fetchImpl: input.fetchImpl || globalThis.fetch, maxBytes: V2_MAX_BYTES };
+  const readGithub = createGithubReader(options);
+  const { commitSha, files, repositoryPath } = await collectSourceFiles(readGithub, options);
+  if (files.length !== 1 || files[0].filename !== LEDGER_V2_SOURCE.path.split('/').at(-1)) throw new Error('Fixed v2 source file is missing or ambiguous.');
+  const entry = files[0], blob = await readGithub(`${repositoryPath}/git/blobs/${entry.blobSha}`);
+  if (blob.encoding !== 'base64' || typeof blob.content !== 'string' || blob.sha !== entry.blobSha) throw new Error('Invalid fixed source blob response.');
+  const encoded = blob.content.replace(/[\r\n]/g, '');
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(encoded) || encoded.length % 4) throw new Error('Invalid source base64.');
+  const rawBytes = Buffer.from(encoded, 'base64');
+  if (rawBytes.length !== entry.size || rawBytes.length !== blob.size || rawBytes.length > V2_MAX_BYTES) throw new Error('Source byte count mismatch or capacity exceeded.');
+  const computedBlob = createHash(entry.blobSha.length === 40 ? 'sha1' : 'sha256').update(`blob ${rawBytes.length}\0`).update(rawBytes).digest('hex');
+  if (computedBlob !== entry.blobSha) throw new Error('Source blob hash mismatch.');
+  const rawText = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rawBytes);
+  const parseStarted = performance.now();
+  let rawLedger;
+  try { rawLedger = JSON.parse(rawText.replace(/^\uFEFF/, '')); } catch { throw new Error('Fixed source is invalid JSON.'); }
+  if (!rawLedger || typeof rawLedger !== 'object' || Array.isArray(rawLedger) || Object.keys(rawLedger).some(key => ![sourceProjectIdField, 'directives'].includes(key))) throw new Error('Unclassified global source fields; refusing to partition or publish.');
+  const { projectId, ledger } = projectDirectivesFromSource(rawLedger, map, sourceProjectIdField);
+  const data = Buffer.from(JSON.stringify(ledger));
+  const parsed = parseLedgerV2(data.toString('utf8'));
+  const parseMs = +(performance.now() - parseStarted).toFixed(3);
+  const contentHash = contentSha256(parsed), snapshotHash = sha256(data), projectKey = sha256(projectId).slice(0, 12);
+  const fetchedAt = new Date().toISOString();
+  return store.withProjectLock(projectId, async () => {
+    const publish = store.withManifestLock || (fn => fn(store));
+    return publish(async manifestStore => {
+    const previous = await manifestStore.readManifest();
+    if (!previous && !input.store) {
+      let artifacts = [];
+      try { artifacts = await readdir(join(outputDir, 'snapshots')); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (artifacts.length) throw new Error('v2 snapshots exist without an active manifest; restore history before syncing.');
+    }
+    await validateStoredManifest(manifestStore, previous);
+    if (previous && (previous.source.repository !== LEDGER_V2_SOURCE.repository || previous.source.path !== LEDGER_V2_SOURCE.path || previous.source.ref !== ref)) throw new Error('Existing v2 history belongs to a different fixed source.');
+    const priorProject = previous?.projects.find(project => project.projectId === projectId);
+    const latest = priorProject?.versions[0];
+    if (latest?.contentSha256 === contentHash) {
+      const next = { ...previous, source: { ...previous.source, commitSha, blobSha: entry.blobSha, fetchedAt }, catalogHash: '' };
+      next.catalogHash = catalogHashForV2(next);
+      validateManifestV2(next);
+      const manifestStarted = performance.now();
+      if (!await manifestStore.compareAndSwapManifest(await manifestStore.manifestHash(), next)) throw new Error('Manifest compare-and-swap failed; latest was not changed.');
+      const manifestMs = +(performance.now() - manifestStarted).toFixed(3);
+      return { changed: false, manifest: next, version: latest, sourceCheck: { commitSha, blobSha: entry.blobSha, fetchedAt }, metrics: { sourceBytes: rawBytes.length, snapshotBytes: latest.bytes, parseMs, persistSnapshotMs: 0, manifestMs } };
+    }
+    const capturedAt = new Date(input.now ? input.now() : Date.now()).toISOString();
+    const sequence = (latest?.sequence || 0) + 1;
+    if (sequence > 99999999 || (priorProject?.versions.length || 0) >= 10000) throw new Error('Ledger project version capacity exceeded.');
+    const id = versionIdFor(projectId, sequence, contentHash), snapshotKey = `snapshots/${projectKey}/${id}.json`;
+    const version = { id, sequence, capturedAt, sourceCommit: commitSha, sourceBlobSha: entry.blobSha, contentSha256: contentHash, sha256: snapshotHash, directiveCount: parsed.directives.length, bytes: data.length, snapshotKey };
+    const projects = previous ? previous.projects.map(project => project.projectId === projectId
+      ? { ...project, mappingRevision: revision, latestVersionId: id, versions: [version, ...project.versions] }
+      : project) : [];
+    if (!priorProject) projects.push({ projectId, mappingRevision: revision, latestVersionId: id, versions: [version] });
+    const next = { schemaVersion: 2, catalogHash: '', source: { repository: LEDGER_V2_SOURCE.repository, path: LEDGER_V2_SOURCE.path, ref, commitSha, blobSha: entry.blobSha, fetchedAt }, projects };
+    next.catalogHash = catalogHashForV2(next);
+    validateManifestV2(next);
+    const persistStarted = performance.now();
+    await store.putSnapshotImmutable(snapshotKey, data, snapshotHash);
+    const persistSnapshotMs = +(performance.now() - persistStarted).toFixed(3);
+    const manifestStarted = performance.now();
+    if (!await manifestStore.compareAndSwapManifest(await manifestStore.manifestHash(), next)) throw new Error('Manifest compare-and-swap failed; latest was not changed.');
+    const manifestMs = +(performance.now() - manifestStarted).toFixed(3);
+    return { changed: true, manifest: next, version, sourceCheck: { commitSha, blobSha: entry.blobSha, fetchedAt }, metrics: { sourceBytes: rawBytes.length, snapshotBytes: data.length, contentBytes: Buffer.byteLength(canonicalJson(parsed)), parseMs, persistSnapshotMs, manifestMs } };
+    });
+  });
+}
+
+/** Explicit CLI adapter: mapping data is read only from the caller-selected config file. */
+export async function runLedgerV2Cli({ mappingConfigPath, outputDir, token, fetchImpl, now } = {}) {
+  if (typeof mappingConfigPath !== 'string' || !mappingConfigPath) throw new Error('v2 sync requires an explicit --mapping-config file.');
+  let mappingConfig;
+  try { mappingConfig = JSON.parse(await readFile(resolve(mappingConfigPath), 'utf8')); }
+  catch { throw new Error('v2 mapping configuration could not be read as JSON.'); }
+  return syncLedgerV2({ mappings: mappingConfig, outputDir, token, fetchImpl, now });
+}
+
 async function main() {
   const { values } = parseArgs({ options: {
     repo: { type: 'string' }, ref: { type: 'string' }, directory: { type: 'string' }, output: { type: 'string' },
-    mode: { type: 'string' }, file: { type: 'string' },
+    mode: { type: 'string' }, file: { type: 'string' }, 'mapping-config': { type: 'string' },
     'dry-run': { type: 'boolean', default: false }, help: { type: 'boolean', short: 'h' },
   } });
   if (values.help) {
-    console.log('Usage: node scripts/ledger-sync.mjs [--mode dated|fixed] [--file expert_directives.json] [--repo owner/repo] [--ref main] [--directory resources] [--output resources/ledgers] [--dry-run]\nToken: LEDGER_SOURCE_TOKEN (read-only source repository token). Fixed mode requires a persistent output directory and adds a version only when JSON content changes. No AWS or approval-state writes.');
+    console.log('Usage: node scripts/ledger-sync.mjs [--mode dated|fixed|v2] [--mapping-config approved-mapping.json] [--file expert_directives.json] [--repo owner/repo] [--ref main] [--directory resources] [--output resources/ledgers] [--dry-run]\nToken: LEDGER_SOURCE_TOKEN (read-only source repository token). v2 requires an explicit Supervisor-maintained mapping config, writes under resources/ledgers/v2 by default, and is fixed to the contract source/ref. No AWS or approval-state writes.');
     return;
   }
   const options = getSyncOptionsFromEnv();
+  if (values.mode === 'v2') {
+    if (values.repo || values.directory || values.file || (values.ref && values.ref !== 'main') || values['dry-run']) {
+      throw new Error('v2 CLI source and execution mode are fixed; only output and mapping config may be selected.');
+    }
+    const outputDir = values.output ? resolve(values.output) : join(options.outputDir, 'v2');
+    const result = await runLedgerV2Cli({ mappingConfigPath: values['mapping-config'], outputDir, token: options.token });
+    console.log(JSON.stringify({ changed: result.changed, latestVersionId: result.version.id, commitSha: result.sourceCheck.commitSha, blobSha: result.sourceCheck.blobSha }, null, 2));
+    return;
+  }
   for (const key of ['repo', 'ref', 'directory', 'mode']) if (values[key]) options[key] = values[key];
   if (values.file) options.filename = values.file;
   if (values.output) options.outputDir = values.output;

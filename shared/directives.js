@@ -26,17 +26,18 @@ const ledger = z.object({
     sources: descriptions.optional()
 }).strict();
 
-export function parseLedger(text) {
+export function parseLedger(text, { maxBytes = MAX_LEDGER_BYTES, maxDirectives = 500 } = {}) {
     const invalid = (message, status = 400) => Object.assign(new Error(message), { status });
     if (typeof text !== 'string') throw invalid('台帳 JSON を入力してください。');
-    if (new TextEncoder().encode(text).length > MAX_LEDGER_BYTES) throw invalid('台帳 JSON は 1 MiB 以下にしてください。', 413);
+    if (new TextEncoder().encode(text).length > maxBytes) throw invalid(`台帳 JSON は ${maxBytes} bytes 以下にしてください。`, 413);
     let data;
     try { data = JSON.parse(text.replace(/^\uFEFF/, '')); }
     catch { throw invalid('JSON の書式を確認してください。'); }
-    const result = ledger.safeParse(data);
+    const schema = maxDirectives === 500 ? ledger : ledger.extend({ directives: z.array(record).min(1).max(maxDirectives) });
+    const result = schema.safeParse(data);
     if (!result.success) {
         const path = result.error.issues[0].path.join('.') || 'ルート';
-        throw invalid(`台帳の項目が無効です: ${path}（directives は 1〜500 件）`);
+        throw invalid(`台帳の項目が無効です: ${path}（directives は 1〜${maxDirectives} 件）`);
     }
     const ids = new Set();
     for (const { id } of result.data.directives) {
@@ -44,6 +45,11 @@ export function parseLedger(text) {
         ids.add(id);
     }
     return result.data;
+}
+
+/** v2 capacity is deliberately opt-in; legacy callers retain the v1 limits. */
+export function parseLedgerV2(text, options = {}) {
+    return parseLedger(text, { maxBytes: options.maxBytes ?? 16 * 1024 * 1024, maxDirectives: options.maxDirectives ?? 10000 });
 }
 
 export const directiveKinds = { forbid: '禁止', require: '必須', rule: 'ルール', exercise: '演習', fact: '事実', reference: '参考' };
