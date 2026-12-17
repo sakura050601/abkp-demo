@@ -1,11 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import {
   buildKnowledgeGraph,
   projectGraph,
   layoutGraph,
 } from "../client/src/knowledgeGraphModel.js";
+import { syntheticDirectives } from "./ledger-fixtures.js";
 const card = (id, topics, match = []) => ({
   id,
   title: id,
@@ -29,16 +29,14 @@ test("deduplicates keyword membership and counts cooccurrence rather than invent
   );
 });
 test("bounded graph retains complete searchable data and uses stable finite positions", () => {
-  const directives = JSON.parse(
-    readFileSync(new URL("../docs/expert_directives.json", import.meta.url)),
-  ).directives;
+  const directives = syntheticDirectives(517);
   const g = buildKnowledgeGraph(
     directives.map((d) => ({ id: d.id, directive: d, title: d.text })),
   );
   const p = projectGraph(g);
   assert.ok(p.nodes.length <= 100);
   assert.ok(p.edges.length <= 220);
-  assert.equal(g.cards.length, directives.length);
+  assert.equal(g.cards.length, 517);
   const a = layoutGraph(p),
     b = layoutGraph(p);
   assert.deepEqual(a, b);

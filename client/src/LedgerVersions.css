@@ -1,0 +1,40 @@
+/* The ledger is the page; source and approval metadata are optional details. */
+.content:has(> .unified-graph-page) { padding-top: 18px; }
+.unified-graph-page { min-width: 0; }
+.unified-graph-page .ledger-visually-hidden { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+.unified-graph-page .graph-toolbar { display: flex; flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: 8px; margin: 0 0 12px; min-width: 0; }
+.unified-graph-page .ledger-compact-version { display: flex; align-items: center; gap: 7px; flex: 0 1 330px; min-width: 180px; max-width: 100%; margin: 0; color: #527278; }
+.unified-graph-page .ledger-compact-version > svg { flex-shrink: 0; }
+.unified-graph-page .ledger-compact-version select { width: 100%; min-width: 0; height: 38px; margin: 0; padding: 7px 26px 7px 10px; font-size: 12px; background: #fff; border: 1px solid #d9e2e5; border-radius: 6px; overflow: hidden; text-overflow: ellipsis; }
+.unified-graph-page .graph-toolbar .search { flex: 1 1 230px; max-width: none; min-width: 150px; height: 38px; margin: 0; padding: 0 10px; gap: 8px; border-radius: 6px; }
+.unified-graph-page .graph-toolbar .search input { width: 100%; min-width: 0; padding: 8px 0; font-size: 12px; }
+.unified-graph-page .graph-toolbar .search > svg { flex-shrink: 0; width: 16px; height: 16px; }
+.unified-graph-page .ledger-toolbar-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; flex: 0 0 auto; min-width: 0; }
+.unified-graph-page .ledger-mode-chip { padding: 4px 6px; border-radius: 4px; background: #edf3f4; color: #61777d; font-size: 10px; white-space: nowrap; }
+.unified-graph-page .ledger-tool-button, .unified-graph-page .ledger-info-menu > summary { display: flex; align-items: center; justify-content: center; width: 34px; height: 36px; padding: 0; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #5b767d; cursor: pointer; }
+.unified-graph-page .ledger-tool-button:hover, .unified-graph-page .ledger-info-menu > summary:hover, .unified-graph-page .ledger-info-menu[open] > summary { background: #e9f1f0; color: #246c6a; }
+.unified-graph-page .ledger-tool-button:focus-visible, .unified-graph-page .ledger-info-menu > summary:focus-visible { outline: 2px solid #297c78; outline-offset: 2px; }
+.unified-graph-page .ledger-tool-button:disabled { opacity: .5; cursor: default; }
+.unified-graph-page .ledger-finalize-button { min-height: 34px; padding: 7px 9px; font-size: 11px; white-space: nowrap; }
+.unified-graph-page .ledger-info-menu { position: relative; margin: 0; padding: 0; border: 0; }
+.unified-graph-page .ledger-info-menu > summary { list-style: none; }
+.unified-graph-page .ledger-info-menu > summary::-webkit-details-marker { display: none; }
+.unified-graph-page .ledger-info-popover { position: absolute; z-index: 12; top: calc(100% + 5px); right: 0; width: min(360px, calc(100vw - 54px)); max-height: min(440px, 70vh); overflow: auto; padding: 16px; background: #fff; border: 1px solid #d7e2e3; border-radius: 9px; box-shadow: 0 8px 28px #143b4526; color: #49656d; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
+.unified-graph-page .ledger-info-popover > strong { display: block; font-size: 12px; }
+.unified-graph-page .ledger-info-popover p { margin: 8px 0 12px; font-size: 12px; line-height: 1.8; }
+.unified-graph-page .ledger-info-popover .text-button { display: flex; align-items: center; gap: 4px; padding: 5px 0; font-size: 12px; }
+.unified-graph-page .network-summary { margin-bottom: 10px; font-size: 11px; }
+.unified-graph-page .ledger-loading-message { margin: 14px 0; font-size: 12px; color: #6a7c82; }
+@media (max-width: 900px) {
+    .unified-graph-page .ledger-compact-version { flex-basis: 260px; }
+    .unified-graph-page .ledger-mode-chip { display: none; }
+}
+@media (max-width: 620px) {
+    .content:has(> .unified-graph-page) { padding-top: 12px; }
+    .unified-graph-page .graph-toolbar { gap: 7px; }
+    .unified-graph-page .ledger-compact-version { flex: 1 1 180px; min-width: 130px; order: 0; }
+    .unified-graph-page .ledger-toolbar-actions { margin-left: auto; order: 1; }
+    .unified-graph-page .graph-toolbar .search { flex-basis: 100%; order: 2; }
+    .unified-graph-page .graph-toolbar .network-ledger { order: 3; }
+    .unified-graph-page .ledger-finalize-button { max-width: 100px; white-space: normal; line-height: 1.4; }
+}

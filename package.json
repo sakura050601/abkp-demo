@@ -8,6 +8,9 @@
     },
     "scripts": {
         "dev": "concurrently -k \"npm:dev:server\" \"npm:dev:client\"",
+        "preview:local": "node scripts/start-local-preview.mjs",
+        "preview:sample": "node scripts/start-local-preview.mjs --demo",
+        "preview:ollama": "node scripts/start-local-preview.mjs --ollama",
         "dev:server": "node --env-file-if-exists=.env --watch server/index.js",
         "dev:client": "vite --host 127.0.0.1",
         "dev:passkey": "npm run build && node tests/auth-support.js",
@@ -19,7 +22,10 @@
         "auth:recover": "node --env-file-if-exists=.env server/auth-admin.js --recover",
         "test:browser": "npm run build && node --test tests/auth.browser.js",
         "test": "node --test tests/*.test.js",
-        "test:graph:browser": "npm run build && node --test tests/knowledge-graph.browser.js"
+        "test:graph:browser": "npm run build && node --test tests/knowledge-graph.browser.js",
+        "ledger:sync": "node scripts/ledger-sync.mjs",
+        "test:ledger:browser": "npm run build && node --test tests/ledger-versions.browser.js",
+        "test:agent:browser": "npm run build && node --test tests/agent-advice.browser.js"
     },
     "dependencies": {
         "@simplewebauthn/browser": "^14.0.0",

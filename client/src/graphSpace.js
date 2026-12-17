@@ -156,9 +156,10 @@ export function dragNeighborhood(
 }
 
 // Evidence extraction, not semantic contradiction classification. Keep later resolutions visible.
-export function conflictEvidence(cards) {
+export function conflictEvidence(cards, cohortFor = (card) => card.ledgerVersionId || 'legacy') {
+  const keyFor = (card, directiveId) => JSON.stringify([cohortFor(card), directiveId]);
   const byDirective = new Map(
-    cards.filter((c) => c.directive).map((c) => [c.directive.id, c]),
+    cards.filter((c) => c.directive).map((c) => [keyFor(c, c.directive.id), c]),
   );
   return cards.flatMap((c) => {
     if (!c.directive) return [];
@@ -180,7 +181,7 @@ export function conflictEvidence(cards) {
       );
     const references = [...new Set(text.match(/\bdir-\d+\b/g) || [])]
       .filter((id) => id !== c.directive.id)
-      .map((id) => byDirective.get(id))
+      .map((id) => byDirective.get(keyFor(c, id)))
       .filter(Boolean);
     return [
       {

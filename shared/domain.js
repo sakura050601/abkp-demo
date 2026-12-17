@@ -147,3 +147,29 @@ export function apply(s, actor, users, command, p) {
     return c.id;
 }
 export function seed() { const s = emptyState(); const id = apply(s, demoUsers[0], demoUsers, 'create', { text: sampleText, consent: true }); const c = s.cards[0]; c.title = '接続部変更時の関連資料の確認'; return s; }
+
+// Source versions are immutable. Only an explicit finalization creates the
+// working copy used by the existing correction and approval commands.
+export function finalizeLedgerVersion(s, actor, users, { version, ledger, consent }) {
+    if (!canApprove(actor.role)) fail('承認用の台帳は設計担当者が確定してください。', 403);
+    if (!consent) fail('この版を承認対象にすることを確認してください。');
+    if (s.ledgerBaseline) {
+        if (s.ledgerBaseline.versionId !== version.id || s.ledgerBaseline.sha256 !== version.sha256) fail('承認対象の台帳は確定済みです。自動取得した別の版には切り替わりません。', 409);
+        return { imported: 0, baseline: s.ledgerBaseline, cardIds: s.ledgerBaseline.cardIds };
+    }
+    // Use a separate staging state: legacy/manual imports can contain the same
+    // directive IDs, but must not prevent or overwrite this final working copy.
+    const staged = emptyState();
+    apply(staged, actor, users, 'import_directives', { ledger: JSON.stringify(ledger), filename: version.filename, consent: true });
+    for (const raw of staged.raw) raw.source = { ...raw.source, provider: 'dated-ledger', ledgerVersionId: version.id, sha256: version.sha256 };
+    for (const card of staged.cards) card.ledgerVersionId = version.id;
+    for (const batch of staged.directiveImports) batch.ledgerVersionId = version.id;
+    const baseline = { versionId: version.id, label: version.label, date: version.date, filename: version.filename, sha256: version.sha256, finalizedAt: new Date().toISOString(), finalizedBy: actor.id, cardIds: staged.cards.map(card => card.id) };
+    s.raw.unshift(...staged.raw);
+    s.cards.unshift(...staged.cards);
+    (s.directiveImports ??= []).unshift(...staged.directiveImports);
+    s.events.unshift(...staged.events);
+    s.ledgerBaseline = baseline;
+    event(s, actor, '承認用の台帳を確定', version.id, version.filename);
+    return { imported: staged.cards.length, baseline, cardIds: baseline.cardIds };
+}

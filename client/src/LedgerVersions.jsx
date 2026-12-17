@@ -1,0 +1,168 @@
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { CalendarDays, ChevronRight, Info, RefreshCw, Search } from 'lucide-react';
+import KnowledgeGraph from './KnowledgeGraph.jsx';
+import './LedgerVersions.css';
+
+const capturedTime = new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+});
+const WORKING = 'working', REGISTERED = 'registered';
+const compactVersionLabel = version => version?.sequence
+    ? `v${String(version.sequence).padStart(4, '0')} · ${version.date}`
+    : String(version?.label || '').replace(/\s*（ローカルファイル）$/, '');
+
+// One graph workspace. Selecting a source version never changes the separately
+// pinned approval copy; only explicit finalization creates that working copy.
+export default function LedgerVersions({
+    request, user, baseline, command, busy, showCards, cards = [], imports = [], raw = [],
+    directiveIds, clearFilter, commandError, onCorrectionSaved, open
+}) {
+    const [catalog, setCatalog] = useState(null), [versionId, setVersionId] = useState('');
+    const [snapshot, setSnapshot] = useState(null), [catalogError, setCatalogError] = useState(''), [snapshotError, setSnapshotError] = useState('');
+    const [catalogLoading, setCatalogLoading] = useState(true), [snapshotLoading, setSnapshotLoading] = useState(false), [reload, setReload] = useState(0);
+    const [confirming, setConfirming] = useState(false), [confirmed, setConfirmed] = useState(false);
+    const versionInfo = useRef(null);
+    const current = useRef({ baseline, directiveIds });
+    current.current = { baseline, directiveIds };
+
+    useEffect(() => {
+        const closeOutside = event => {
+            if (versionInfo.current?.open && !versionInfo.current.contains(event.target)) versionInfo.current.open = false;
+        };
+        const closeEscape = event => {
+            if (event.key === 'Escape' && versionInfo.current?.open) {
+                versionInfo.current.open = false;
+                versionInfo.current.querySelector('summary')?.focus();
+            }
+        };
+        document.addEventListener('pointerdown', closeOutside);
+        document.addEventListener('keydown', closeEscape);
+        return () => {
+            document.removeEventListener('pointerdown', closeOutside);
+            document.removeEventListener('keydown', closeEscape);
+        };
+    }, []);
+
+    useEffect(() => {
+        let active = true;
+        const controller = new AbortController();
+        setCatalogLoading(true); setCatalogError(''); setSnapshot(null); setVersionId('');
+        setConfirming(false); setConfirmed(false);
+        request('/ledger-versions', { signal: controller.signal }).then(data => {
+            if (!active) return;
+            const { baseline: pinned, directiveIds: filter } = current.current;
+            const latest = data.versions.find(version => version.id === data.latestVersionId);
+            const pinnedLatest = pinned && latest && pinned.versionId === latest.id && pinned.sha256 === latest.sha256;
+            setCatalog(data);
+            setVersionId(filter ? REGISTERED : pinnedLatest ? WORKING : data.latestVersionId || (pinned ? WORKING : REGISTERED));
+            setCatalogLoading(false);
+        }).catch(e => {
+            if (!active) return;
+            setCatalogError(e.message); setCatalogLoading(false);
+            setVersionId(current.current.directiveIds || !current.current.baseline ? REGISTERED : WORKING);
+        });
+        return () => { active = false; controller.abort(); };
+    }, [reload, request]);
+
+    useEffect(() => {
+        if (directiveIds) {
+            setVersionId(REGISTERED); setConfirming(false); setConfirmed(false);
+        }
+    }, [directiveIds]);
+
+    useEffect(() => {
+        setSnapshot(null); setSnapshotError(''); setConfirming(false); setConfirmed(false);
+        if (!versionId || versionId === WORKING || versionId === REGISTERED) {
+            setSnapshotLoading(false);
+            return;
+        }
+        let active = true;
+        const controller = new AbortController();
+        setSnapshotLoading(true);
+        request(`/ledger-versions/${encodeURIComponent(versionId)}`, { signal: controller.signal }).then(data => {
+            if (active) { setSnapshot(data); setSnapshotLoading(false); }
+        }).catch(e => { if (active) { setSnapshotError(e.message); setSnapshotLoading(false); } });
+        return () => { active = false; controller.abort(); };
+    }, [versionId, request]);
+
+    const baselineIds = useMemo(() => new Set(baseline?.cardIds || []), [baseline?.cardIds]);
+    const approvalCards = useMemo(() => cards.filter(card => baselineIds.has(card.id)), [cards, baselineIds]);
+    const sourceCards = useMemo(() => (snapshot?.ledger.directives || []).map(directive => ({
+        id: `source:${snapshot.version.id}:${directive.id}`, directive, title: directive.text,
+        ledgerVersionId: snapshot.version.id, version: 1, versions: [], status: 'source', owner: null
+    })), [snapshot]);
+    const working = versionId === WORKING;
+    const registered = versionId === REGISTERED;
+    const source = Boolean(versionId && !working && !registered);
+    const latest = source && versionId === catalog?.latestVersionId;
+    const loading = catalogLoading || (source && snapshotLoading);
+    const error = catalogError || snapshotError;
+    const canFinalize = ['designer', 'senior', 'supervisor'].includes(user.role);
+    const hasOtherCards = cards.some(card => card.directive && !baselineIds.has(card.id));
+    const showRegistered = !baseline || hasOtherCards || registered || directiveIds;
+    const metadata = source ? snapshot?.version : working ? catalog?.versions.find(version => version.id === baseline?.versionId) : null;
+    const displayedCards = working ? approvalCards : registered ? cards : sourceCards;
+    const versionLabel = working ? `承認・修正用コピー：${baseline?.label || ''}` : registered ? '登録済みの知識' : snapshot?.version.label;
+
+    function selectVersion(value) {
+        if (versionInfo.current) versionInfo.current.open = false;
+        setSnapshot(null); setSnapshotError(''); setVersionId(value); setConfirming(false); setConfirmed(false);
+        if (value !== REGISTERED && directiveIds) clearFilter?.();
+    }
+    async function finalize() {
+        if (!confirmed || !snapshot || busy || baseline) return;
+        const result = await command('finalize_ledger_version', { versionId: snapshot.version.id, consent: true });
+        if (result) selectVersion(WORKING);
+    }
+
+    const toolbarStart = <label className="ledger-compact-version" title={versionLabel || '台帳の版・日付'}>
+        <CalendarDays size={16} aria-hidden="true" /><span className="ledger-visually-hidden">台帳の版・日付</span>
+        <select aria-label="台帳の日付" value={versionId} disabled={busy || catalogLoading} onChange={e => selectVersion(e.target.value)}>
+            {!versionId && <option value="">台帳を確認しています…</option>}
+            {baseline && <option value={WORKING}>承認・修正用 · {compactVersionLabel(metadata?.id === baseline.versionId ? metadata : baseline)}</option>}
+            {(catalog?.versions || []).map(version => <option key={version.id} value={version.id}>{compactVersionLabel(version)} · {version.id === catalog.latestVersionId ? '最新原本' : '原本'}</option>)}
+            {showRegistered && <option value={REGISTERED}>{baseline ? '登録済み知識（手動取込を含む）' : '登録済みの知識'}</option>}
+        </select>
+    </label>;
+    const toolbarEnd = <div className="ledger-toolbar-actions">
+        {source && !loading && <span className="ledger-mode-chip" title="取得元の台帳は閲覧のみです。">{latest ? '最新版を表示' : '過去の版を表示'}</span>}
+        {source && snapshot && !baseline && canFinalize && <button className="secondary ledger-finalize-button" disabled={busy} onClick={() => { setConfirming(value => !value); setConfirmed(false); }}>この版を承認用に確定</button>}
+        <button className="ledger-tool-button" aria-label="最新版を確認" title="最新版を確認" disabled={busy || catalogLoading} onClick={() => setReload(value => value + 1)}><RefreshCw size={17} /></button>
+        <details ref={versionInfo} className="ledger-info-menu">
+            <summary aria-label="版・取得情報" title="版・取得情報"><Info size={17} /></summary>
+            <div className="ledger-info-popover">
+                <strong>版・取得情報</strong>
+                {versionLabel && <p>{versionLabel}</p>}
+                {(metadata || (working && baseline)) && <p>ファイル：{metadata?.filename || baseline?.filename}</p>}
+                {source && <p>取得元の原本は閲覧のみです。</p>}
+                {metadata?.dateKind === 'captured' && <p>取得元：{metadata.sourceFilename}<br />取得日時（日本時間）：{capturedTime.format(new Date(metadata.capturedAt))}<br />内容に変化があったときの取得日時です。元ファイルの生成日時ではありません。</p>}
+                {baseline ? <><strong>承認対象：{baseline.label}</strong><p>表示する版を変えても、承認対象は変わりません。修正は独立した承認用コピーで行います。</p>{!working && <button className="text-button" disabled={busy} onClick={() => selectVersion(WORKING)}>承認用コピーで修正<ChevronRight size={14} /></button>}<button className="text-button" onClick={() => showCards?.(new Set(baseline.cardIds))}>承認用のカードを見る<ChevronRight size={14} /></button></>
+                    : source && snapshot ? <p>台帳の更新が終わったら、使用する最終版を承認用に確定します。</p> : null}
+                {!catalogLoading && !catalogError && catalog && !catalog.versions.length && <p>自動取得した台帳はまだありません。毎日の更新後、ここで最新と過去の版を選べます。</p>}
+            </div>
+        </details>
+    </div>;
+    const graphReady = !loading && (working || registered || (source && snapshot));
+
+    return <section className="ledger-page unified-graph-page" aria-label="版を選んで確認する知識ネットワーク">
+        <h1 className="ledger-visually-hidden">知識ネットワーク</h1>
+        {error && <div role="alert" className="alert">{error}<button className="text-button" onClick={() => setReload(value => value + 1)}>再試行</button></div>}
+        {!graphReady && <div className="graph-toolbar ledger-loading-toolbar">{toolbarStart}<label className="search"><Search size={18} /><input aria-label="知識ネットワークを検索" placeholder="キーワード・指示 ID・本文を検索" disabled /></label>{toolbarEnd}</div>}
+        {confirming && !baseline && snapshot && <section className="panel ledger-confirm" aria-label="承認対象の確認"><h2>{snapshot.version.label} を承認対象にします</h2><p>この台帳の承認用コピーを作成します。以後、自動取得される別の日付の台帳には切り替わりません。</p>{snapshot.ledger.incomplete && <p className="hint">取得元には未完了の注記があります。最終版として利用できることを確認してください。</p>}
+            <label className="checkbox"><input type="checkbox" checked={confirmed} onChange={e => setConfirmed(e.target.checked)} />台帳の更新が完了し、この版を承認に使用することを確認しました。</label>
+            <div className="form-bottom"><button className="secondary" disabled={busy} onClick={() => setConfirming(false)}>キャンセル</button><button className="primary" disabled={busy || !confirmed} onClick={finalize}>承認用に確定する</button></div>
+        </section>}
+        {loading && <p className="ledger-loading-message" role="status">台帳を読み込んでいます…</p>}
+        {graphReady && <KnowledgeGraph
+            key={versionId}
+            hideHeading hideBatchFilter={!registered || imports.length < 2}
+            toolbarStart={toolbarStart} toolbarEnd={toolbarEnd}
+            cards={displayedCards} user={user} readOnly={source}
+            {...(!source ? {
+                agentRequest: request, command, busy, open, commandError, onCorrectionSaved,
+                imports, raw, directiveIds: registered ? directiveIds : null, clearFilter
+            } : {})}
+        />}
+    </section>;
+}

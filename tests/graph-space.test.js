@@ -1,6 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import {
   buildKnowledgeGraph,
   projectGraph,
@@ -14,9 +13,8 @@ import {
   conflictEvidence,
   evidenceForSelection,
 } from "../client/src/graphSpace.js";
-const cards = JSON.parse(
-  readFileSync(new URL("../docs/expert_directives.json", import.meta.url)),
-).directives.map((d) => ({ id: d.id, directive: d }));
+import { graphFixtureDirectives } from "./ledger-fixtures.js";
+const cards = graphFixtureDirectives().map((d) => ({ id: d.id, directive: d }));
 test("3D layout is stable, finite, depth sorted and changes perspective when orbiting", () => {
   const g = projectGraph(buildKnowledgeGraph(cards)),
     p = layoutSpace(g);
@@ -99,6 +97,17 @@ test("extracts recorded issues and preserves resolution notices instead of inven
     0,
   );
   assert.deepEqual(evidenceForSelection(evidence, null), []);
+});
+
+test("conflict references stay in the same source version or manual import batch", () => {
+  const rows = [
+    { id: 'new-a', ledgerVersionId: 'dated-a', directive: { id: 'dir-0001', text: 'dir-0002 と食い違いを確認。' } },
+    { id: 'new-b', ledgerVersionId: 'dated-a', directive: { id: 'dir-0002', text: '現在版の根拠。' } },
+    { id: 'old-b', ledgerVersionId: 'dated-b', directive: { id: 'dir-0002', text: '別の版の根拠。' } }
+  ];
+  assert.equal(conflictEvidence(rows)[0].references[0].id, 'new-b');
+  const manual = rows.map(({ ledgerVersionId, ...row }) => ({ ...row, batch: ledgerVersionId }));
+  assert.equal(conflictEvidence(manual, row => row.batch)[0].references[0].id, 'new-b');
 });
 
 test("focus centers and enlarges selection, separates two hops, and leaves world data untouched", () => {

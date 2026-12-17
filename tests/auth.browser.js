@@ -5,10 +5,13 @@ import { mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { authFixture, authenticator, enroll } from './auth-support.js';
+const browserOptions = process.env.CHROMIUM_PATH
+    ? { executablePath: process.env.CHROMIUM_PATH, headless: true, args: ['--no-sandbox'] }
+    : { channel: 'chromium', headless: true };
 
 test('browser: import a directive file and pasted JSON as drafts', { timeout: 90000 }, async t => {
     const fixture = await authFixture(t);
-    const browser = await chromium.launch({ channel: 'chromium', headless: true });
+    const browser = await chromium.launch(browserOptions);
     t.after(() => browser.close());
     const page = await browser.newPage();
     const cdp = await page.context().newCDPSession(page);
@@ -18,7 +21,7 @@ test('browser: import a directive file and pasted JSON as drafts', { timeout: 90
     await page.goto(`${fixture.origin}/#enroll=${invitation.token}`);
     await page.getByRole('button', { name: 'パスキーを登録', exact: true }).click();
     const sidebar = page.getByRole('navigation');
-    await expect(sidebar.getByRole('button', { name: /台帳/ })).toHaveCount(0);
+    await expect(sidebar.getByRole('button', { name: '知識ネットワーク', exact: true })).toBeVisible();
     await sidebar.getByRole('button', { name: '新規登録', exact: true }).click();
     const material = page.getByLabel('テキスト', { exact: true });
     await material.fill('作成中の資料');
@@ -78,7 +81,7 @@ test('browser: import a directive file and pasted JSON as drafts', { timeout: 90
 
 test('browser: invited passkey enrollment, backup, reauthentication, reload and login on desktop/mobile', { timeout: 90000 }, async t => {
     const fixture = await authFixture(t);
-    const browser = await chromium.launch({ channel: 'chromium', headless: true });
+    const browser = await chromium.launch(browserOptions);
     t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     const errors = [];
@@ -102,7 +105,7 @@ test('browser: invited passkey enrollment, backup, reauthentication, reload and 
     const registrationOptions = page.waitForResponse(response => response.url().endsWith('/api/auth/register/options'));
     await page.getByRole('button', { name: 'パスキーを登録', exact: true }).click();
     assert.equal((await (await registrationOptions).json()).options.user.name, 'person@abist.co.jp');
-    await expect(page.getByRole('heading', { name: 'ホーム', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '知識ネットワーク', exact: true })).toHaveCount(1);
     assert.equal(await page.evaluate(() => sessionStorage.getItem('app-token')), null);
     assert.equal(await page.evaluate(() => sessionStorage.getItem('demo-token')), null);
     assert.equal(await page.evaluate(() => document.cookie.includes('kp-session')), false);
@@ -123,7 +126,7 @@ test('browser: invited passkey enrollment, backup, reauthentication, reload and 
     await page.screenshot({ path: join(screenshots, 'mobile-settings.png'), fullPage: true });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await page.reload();
-    await expect(page.getByRole('heading', { name: 'ホーム', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '知識ネットワーク', exact: true })).toHaveCount(1);
     await page.getByRole('button', { name: 'メニュー', exact: true }).click();
     await page.getByRole('button', { name: /個人設定$/ }).click();
     await expect(page.getByRole('heading', { name: '個人設定', exact: true })).toBeVisible();
@@ -140,7 +143,7 @@ test('browser: invited passkey enrollment, backup, reauthentication, reload and 
 
 test('browser: employee email signup, profile role and name changes', { timeout: 90000 }, async t => {
     const fixture = await authFixture(t);
-    const browser = await chromium.launch({ channel: 'chromium', headless: true });
+    const browser = await chromium.launch(browserOptions);
     t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     let sessionRequests = 0, registrationVerifications = 0;
@@ -176,7 +179,7 @@ test('browser: employee email signup, profile role and name changes', { timeout:
     assert.equal(registrationVerifications, 0, 'cancelling the prompt must not submit a registration');
     await expect(register).toBeEnabled();
     await register.click();
-    await expect(page.getByRole('heading', { name: 'ホーム', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { name: '知識ネットワーク', exact: true })).toHaveCount(1);
     assert.equal(sessionRequests, 1, 'initial session is reused throughout email verification and passkey registration');
     await page.getByRole('button', { name: '個人設定を開く', exact: true }).click();
     await expect(page.getByRole('heading', { name: '自分の役割', exact: true })).toBeVisible();
@@ -213,7 +216,7 @@ test('browser: employee email signup, profile role and name changes', { timeout:
 
 test('browser: fixed company suffix composes numeric and dotted email usernames without layout overflow', { timeout: 90000 }, async t => {
     const fixture = await authFixture(t);
-    const browser = await chromium.launch({ channel: 'chromium', headless: true });
+    const browser = await chromium.launch(browserOptions);
     t.after(() => browser.close());
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     const screenshots = await mkdtemp(join(tmpdir(), 'kp-company-email-'));
@@ -242,7 +245,7 @@ test('browser: fixed company suffix composes numeric and dotted email usernames 
 
 test('browser: verification handles HTML platform responses without losing input or automatically replaying codes', { timeout: 90000 }, async t => {
     const fixture = await authFixture(t);
-    const browser = await chromium.launch({ channel: 'chromium', headless: true });
+    const browser = await chromium.launch(browserOptions);
     t.after(() => browser.close());
     const page = await browser.newPage();
     await page.goto(fixture.origin);
@@ -275,7 +278,7 @@ test('browser: verification handles HTML platform responses without losing input
 
 test('browser: CSRF synchronizes once before execution; expired registration returns to email without automatic resend', { timeout: 90000 }, async t => {
     const fixture = await authFixture(t);
-    const browser = await chromium.launch({ channel: 'chromium', headless: true });
+    const browser = await chromium.launch(browserOptions);
     t.after(() => browser.close());
     const page = await browser.newPage();
     let sendRequests = 0, verifyRequests = 0, sessionRequests = 0;
@@ -312,7 +315,7 @@ test('browser: account changes during synchronization never replay an operation 
     const client = fixture.client();
     await enroll(client, authenticator(), fixture.origin, invitation.token);
     const second = await fixture.issue('second@abist.co.jp');
-    const browser = await chromium.launch({ channel: 'chromium', headless: true });
+    const browser = await chromium.launch(browserOptions);
     t.after(() => browser.close());
     const page = await browser.newPage();
     const [name, value] = client.cookie.split('=');
@@ -320,7 +323,7 @@ test('browser: account changes during synchronization never replay an operation 
     let roleRequests = 0;
     page.on('request', request => { if (new URL(request.url()).pathname === '/api/profile/role') roleRequests++; });
     await page.goto(fixture.origin);
-    await page.getByRole('button', { name: '管理・セキュリティ', exact: true }).click();
+    await page.getByRole('button', { name: '個人設定を開く', exact: true }).click();
     await page.getByRole('combobox', { name: '役割', exact: true }).selectOption('it');
     await fixture.db.query('update auth_sessions set user_id=$1,csrf_token=$2 where user_id=$3', [second.userId, 'second-account-csrf', invitation.userId]);
     await page.getByRole('button', { name: '本人確認して変更' }).click();

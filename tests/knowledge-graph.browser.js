@@ -1,21 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { chromium, expect } from "@playwright/test";
-import { mkdtemp, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { emptyState, apply, demoUsers } from "../shared/domain.js";
+import { graphFixtureDirectives, syntheticLedger } from "./ledger-fixtures.js";
 test(
-  "graph explorer with the complete ledger: inspect, expand, compare, history and correction",
+  "graph explorer with a fictional fixture: inspect, expand, compare, history and correction",
   { timeout: 60000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "abkp-graph-"));
     const s = emptyState(),
-      ledger = await readFile(
-        new URL("../docs/expert_directives.json", import.meta.url),
-        "utf8",
-      );
+      directives = graphFixtureDirectives(),
+      ledger = syntheticLedger(directives);
     apply(s, demoUsers[0], demoUsers, "import_directives", {
       ledger,
       filename: "expert_directives.json",
@@ -69,6 +68,7 @@ test(
     await expect(
       page.getByRole("heading", { name: "知識ネットワーク", exact: true }),
     ).toBeVisible();
+    await expect(page.getByLabel("台帳の日付", { exact: true })).toBeVisible();
     assert.ok((await page.locator(".graph-node").count()) <= 100);
     await page.screenshot({
       path: "/tmp/abkp-graph-overview.png",
@@ -82,12 +82,8 @@ test(
       .getByRole("button", { name: firstId, exact: true })
       .getAttribute("transform");
     await page.getByRole("button", { name: "右に回転", exact: true }).click();
-    assert.notEqual(
-      await page
-        .getByRole("button", { name: firstId, exact: true })
-        .getAttribute("transform"),
-      initial,
-    );
+    await expect(page.getByRole("button", { name: firstId, exact: true }))
+      .not.toHaveAttribute("transform", initial);
     await page
       .getByRole("button", { name: "表示位置をリセット", exact: true })
       .click();
@@ -122,6 +118,7 @@ test(
     await expect(page.getByLabel("修正理由", { exact: true })).toHaveValue(
       /食い違い/,
     );
+    await expect(page.getByRole("textbox", { name: "修正理由", exact: true })).toHaveAccessibleName("修正理由");
     await page
       .getByLabel("修正後の指示", { exact: true })
       .fill("テスト用の修正内容。承認後にのみ反映する。");

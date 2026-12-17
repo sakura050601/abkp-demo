@@ -1,4 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import AgentAdvice, { agentProposalReason } from "./AgentAdvice.jsx";
 import {
   Check,
   GitFork,
@@ -41,6 +42,7 @@ const status = (c) =>
         review: "承認中",
         returned: "差戻し",
         rejected: "却下",
+        source: "取得元の原本",
       }[c.status] || "草案";
 export default function KnowledgeGraph({
   cards,
@@ -54,6 +56,12 @@ export default function KnowledgeGraph({
   open,
   commandError,
   onCorrectionSaved,
+  agentRequest,
+  readOnly = false,
+  hideHeading = false,
+  hideBatchFilter = false,
+  toolbarStart = null,
+  toolbarEnd = null,
 }) {
   const [query, setQuery] = useState(""),
     [batch, setBatch] = useState(""),
@@ -65,6 +73,7 @@ export default function KnowledgeGraph({
     [showCompare, setShowCompare] = useState(false),
     [listPage, setListPage] = useState(0),
     [evidenceLimit, setEvidenceLimit] = useState(8);
+  const [correctionDraft, setCorrectionDraft] = useState(null);
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 }),
     [overrides, setOverrides] = useState({});
   const [rotation, setRotation] = useState({ yaw: 0, pitch: 0 }),
@@ -116,8 +125,11 @@ export default function KnowledgeGraph({
   );
   const positions = useFocusTransition(targetPositions, selected);
   const evidence = useMemo(
-    () => conflictEvidence(visibleCards),
-    [visibleCards],
+    () => conflictEvidence(visibleCards, (c) =>
+      c.ledgerVersionId ? `ledger:${c.ledgerVersionId}` :
+        batchByRaw.get(c.rawId) ? `batch:${batchByRaw.get(c.rawId)}` :
+          readOnly ? "source-view" : `card:${c.id}`),
+    [visibleCards, batchByRaw, readOnly],
   );
   const issueIds = useMemo(
     () => new Set(evidence.map((e) => e.card.id)),
@@ -149,12 +161,15 @@ export default function KnowledgeGraph({
         .flatMap((e) => [e.source, e.target]),
     );
   const compared = cards.filter((c) => compare.includes(c.id));
+  const comparisonCohorts = new Set(compared.map(c => c.ledgerVersionId ? `ledger:${c.ledgerVersionId}` : batchByRaw.get(c.rawId) ? `batch:${batchByRaw.get(c.rawId)}` : `card:${c.id}`));
+  const comparisonAdviceError = comparisonCohorts.size > 1 ? "AI参考案の比較対象は、同じ台帳版・同じ取込に含まれる知識から選んでください。" : "";
   const canEdit = (c) =>
-    c?.owner === user.id && ["draft", "returned", "core"].includes(c.status);
+    !readOnly && c?.owner === user?.id && ["draft", "returned", "core"].includes(c.status);
   useEffect(() => {
     setSelected(null);
     setFocus(null);
     setEditing(false);
+    setCorrectionDraft(null);
     setOverrides({});
     setView({ x: 0, y: 0, scale: 1 });
     setRotation({ yaw: 0, pitch: 0 });
@@ -171,7 +186,7 @@ export default function KnowledgeGraph({
   useEffect(() => {
     if (showCompare)
       comparisonPanel.current?.scrollIntoView({
-        block: "nearest",
+        block: "start",
         behavior: "smooth",
       });
   }, [showCompare]);
@@ -184,6 +199,7 @@ export default function KnowledgeGraph({
     setEvidenceLimit(8);
     setSelected(id);
     setEditing(false);
+    setCorrectionDraft(null);
     setListPage(0);
   }
   function expand(id) {
@@ -294,10 +310,15 @@ export default function KnowledgeGraph({
   }
   function compareEvidence(entry, other) {
     setCompare([entry.card.id, other.id]);
+    setEditing(false);
     setShowCompare(true);
   }
-  function correction(c) {
+  function correction(c, proposal = null, result = null) {
+    if (!canEdit(c) || (result && result.baseVersion !== c.version)) return;
     choose(c.id);
+    if (proposal && result) {
+      setCorrectionDraft({ cardId: c.id, version: c.version, proposal, result });
+    }
     setEditing(true);
     setShowCompare(false);
   }
@@ -325,16 +346,17 @@ export default function KnowledgeGraph({
   }
   return (
     <>
-      <div className="page-heading graph-heading">
+      {!hideHeading && <div className="page-heading graph-heading">
         <div>
           <span className="eyebrow">LEDGER EXPLORER</span>
           <h1>知識ネットワーク</h1>
           <p>
-            キーワードから知識をたどる。食い違いを比較し、承認を経て台帳を更新します。
+            {readOnly ? '選択した日付の台帳を、キーワードと関連から確認できます。' : 'キーワードから知識をたどる。食い違いを比較し、承認を経て台帳を更新します。'}
           </p>
         </div>
-      </div>
+      </div>}
       <div className="graph-toolbar">
+        {toolbarStart}
         <label className="search">
           <Search size={18} />
           <input
@@ -344,7 +366,7 @@ export default function KnowledgeGraph({
             onChange={(e) => setQuery(e.target.value)}
           />
         </label>
-        <label className="network-ledger">
+        {!readOnly && !hideBatchFilter && <label className="network-ledger">
           台帳
           <select
             aria-label="表示する台帳"
@@ -358,7 +380,8 @@ export default function KnowledgeGraph({
               </option>
             ))}
           </select>
-        </label>
+        </label>}
+        {toolbarEnd}
       </div>
       {directiveIds && (
         <div className="hint import-filter">
@@ -376,7 +399,7 @@ export default function KnowledgeGraph({
           関連は共通キーワードを示します。矛盾の自動判定ではありません。
         </span>
       </div>
-      <div className="graph-layout network-workspace">
+      <div className={`graph-layout network-workspace${editing ? " network-editing" : ""}`}>
         <section
           className="panel graph-canvas-wrap network-canvas"
           aria-label="知識ネットワーク図"
@@ -638,16 +661,10 @@ export default function KnowledgeGraph({
                 このノードの周辺を表示
               </button>
             </>
-          ) : (
-            <>
-              <span className="eyebrow">EXPLORE</span>
-              <h2>気になる知識から</h2>
-              <p className="muted">
-                ノードを選ぶと関連知識が表示されます。検索や一覧から、図に表示されていない知識にもアクセスできます。
-              </p>
-            </>
-          )}
+          ) : null}
           {node && (
+            <details key={node.id} className="network-issue-disclosure">
+              <summary><AlertTriangle size={15} />食い違いの記載（{selectedEvidence.length}件）</summary>
             <section className="network-conflicts" aria-label="食い違いの確認">
               <div className="conflict-title">
                 <AlertTriangle size={19} />
@@ -712,6 +729,7 @@ export default function KnowledgeGraph({
                 </button>
               )}
             </section>
+            </details>
           )}
           {card && (
             <>
@@ -745,9 +763,9 @@ export default function KnowledgeGraph({
                 </div>
               )}
               <div className="inspector-actions">
-                <button className="primary" onClick={() => open(card.id)}>
+                {!readOnly && <button className="primary" onClick={() => open(card.id)}>
                   承認・詳細を見る
-                </button>
+                </button>}
                 {canEdit(card) && (
                   <button
                     className="secondary"
@@ -764,20 +782,24 @@ export default function KnowledgeGraph({
                   {compare.includes(card.id) ? "比較から外す" : "比較に追加"}
                 </button>
               </div>
-              {!canEdit(card) && (
+              {!readOnly && !canEdit(card) && (
                 <p className="muted">
                   修正案は所有者が草案・差戻し・承認済みの状態で作成できます。
                 </p>
               )}
               {editing && (
                 <CorrectionForm
-                  key={`${card.id}:${card.version}`}
+                  key={`${card.id}:${card.version}:${correctionDraft?.result.runId || "manual"}`}
                   card={card}
+                  initialAdvice={correctionDraft?.cardId === card.id && correctionDraft?.version === card.version ? correctionDraft : null}
                   command={command}
                   busy={busy}
                   cancel={() => setEditing(false)}
                   complete={() => (onCorrectionSaved || open)(card.id)}
                   commandError={commandError}
+                  agentRequest={agentRequest}
+                  relatedCardIds={compared.filter((other) => other.id !== card.id).map((other) => other.id)}
+                  adviceDisabledReason={comparisonAdviceError}
                   comparisonReason={
                     compared.length === 2
                       ? `関連知識 ${compared.map((c) => c.directive.id).join(" / ")} の食い違いを確認：\n`
@@ -785,7 +807,7 @@ export default function KnowledgeGraph({
                   }
                 />
               )}
-              <details className="network-history">
+              {!readOnly && <details className="network-history">
                 <summary>
                   <History size={15} />
                   版の履歴 ({(card.versions || []).length})
@@ -805,7 +827,7 @@ export default function KnowledgeGraph({
                     )}
                   </div>
                 ))}
-              </details>
+              </details>}
             </>
           )}
           <h3>
@@ -845,7 +867,10 @@ export default function KnowledgeGraph({
           <button
             className="primary"
             disabled={compare.length !== 2}
-            onClick={() => setShowCompare((v) => !v)}
+            onClick={() => {
+              if (!showCompare) setEditing(false);
+              setShowCompare((v) => !v);
+            }}
           >
             食い違いを比較
           </button>
@@ -861,50 +886,87 @@ export default function KnowledgeGraph({
         </div>
       )}
       {showCompare && compared.length === 2 && (
-        <section ref={comparisonPanel} className="panel network-comparison">
-          <h2>知識を比較する</h2>
-          <p>
-            適用範囲と出典を確認し、修正する知識を選んでください。保存後は既存の承認フローへ進みます。
-          </p>
-          <div>
+        <section ref={comparisonPanel} className="panel network-comparison" aria-label="知識の比較">
+          <div className="network-comparison-heading"><h2>知識を比較する</h2><button type="button" className="text-button" onClick={() => setShowCompare(false)}>閉じる</button></div>
+          <div className="network-comparison-originals">
             {compared.map((c) => (
               <article key={c.id}>
                 <span className="eyebrow">
                   {c.directive.id} · v{c.version}
                 </span>
                 <h3>{c.directive.scope}</h3>
-                <p>{c.directive.text}</p>
-                <small>出典：{c.directive.source}</small>
-                <button
+                <p className="network-original-text" tabIndex={0}>{c.directive.text}</p>
+                <details className="network-original-source"><summary>出典</summary><small>{c.directive.source}</small></details>
+                {!readOnly && <button
                   className="secondary"
                   disabled={!canEdit(c)}
                   onClick={() => correction(c)}
                 >
                   この知識の修正案を作成
-                </button>
+                </button>}
               </article>
             ))}
           </div>
+          {readOnly ? <p className="network-advice-readonly">取得元の原本を表示中です。AI参考案と修正は、承認用コピーで利用できます。</p> : <ComparisonAdvice
+            key={compared.map(c => `${c.id}:${c.version}`).join("|")}
+            cards={compared}
+            canEdit={canEdit}
+            request={agentRequest}
+            busy={busy}
+            comparisonError={comparisonAdviceError}
+            onAdopt={correction}
+          />}
         </section>
       )}
     </>
   );
 }
+
+function ComparisonAdvice({ cards, canEdit, request, busy, onAdopt, comparisonError }) {
+  const [targetId, setTargetId] = useState(() => (cards.find(canEdit) || cards[0]).id);
+  const target = cards.find(c => c.id === targetId) || cards[0];
+  const directive = target.pendingCorrection?.directive || target.directive;
+  const allowed = canEdit(target) && !comparisonError;
+  const disabledReason = comparisonError || "参考案を作成できるのは、この知識の所有者で、草案・差戻し・承認済みの状態の場合です。別の対象を選ぶか、所有者に確認してください。";
+  return <section className="network-comparison-advice" aria-label="比較から参考案を作成">
+    <AgentAdvice
+      key={target.id}
+      placement="comparison"
+      card={target}
+      relatedCardIds={cards.filter(c => c.id !== target.id).map(c => c.id)}
+      draft={{ text: directive.text, scope: directive.scope, keywords: directive.topics, reason: target.pendingCorrection?.reason || `関連知識 ${cards.map(c => c.directive.id).join(" / ")} の食い違いを確認：\n` }}
+      request={request}
+      busy={busy}
+      generationDisabled={!allowed}
+      generationDisabledReason={disabledReason}
+      adoptDisabled={!allowed}
+      adoptDisabledReason={disabledReason}
+      targetControl={<label className="network-advice-target">修正対象<select aria-label="参考案を作る対象" value={target.id} disabled={busy} onChange={event => setTargetId(event.target.value)}>{cards.map(c => <option key={c.id} value={c.id}>{c.directive.id}</option>)}</select></label>}
+      onAdopt={(proposal, result) => onAdopt(target, proposal, result)}
+    />
+  </section>;
+}
+
 function CorrectionForm({
   card,
+  initialAdvice = null,
   command,
   busy,
   cancel,
   complete,
   comparisonReason = "",
   commandError,
+  agentRequest,
+  relatedCardIds = [],
+  adviceDisabledReason = "",
 }) {
-  const directive = card.pendingCorrection?.directive || card.directive;
+  const fieldId = useId();
+  const directive = initialAdvice ? { text: initialAdvice.proposal.text, scope: initialAdvice.proposal.scope, topics: initialAdvice.proposal.keywords } : card.pendingCorrection?.directive || card.directive;
   const [text, setText] = useState(directive.text);
   const [scope, setScope] = useState(directive.scope);
   const [keywords, setKeywords] = useState(directive.topics.join(", "));
   const [reason, setReason] = useState(
-    card.pendingCorrection?.reason || comparisonReason,
+    initialAdvice ? agentProposalReason(initialAdvice.proposal, initialAdvice.result) : card.pendingCorrection?.reason || comparisonReason,
   );
   const [saveError, setSaveError] = useState("");
   async function submit(event) {
@@ -930,12 +992,30 @@ function CorrectionForm({
   return (
     <form className="correction-form" onSubmit={submit}>
       <h3>修正案を作成</h3>
+      {initialAdvice && <p className="hint" role="status">選択したAI参考案を入力欄へ反映しました。まだ保存されていません。内容を確認してから承認経路へ進んでください。</p>}
       <p className="muted">
         保存後、承認経路の設定へ進みます。最終承認が完了すると台帳原文へ反映されます。修正理由だけでなく、本文・適用範囲・キーワードのいずれかを変更してください。
       </p>
+      <AgentAdvice
+        card={card}
+        relatedCardIds={relatedCardIds}
+        request={agentRequest}
+        busy={busy}
+        generationDisabled={Boolean(adviceDisabledReason)}
+        generationDisabledReason={adviceDisabledReason}
+        draft={{ text, scope, keywords: keywords.split(",").map((value) => value.trim()).filter(Boolean), reason }}
+        onAdopt={(proposal, result) => {
+          setText(proposal.text);
+          setScope(proposal.scope);
+          setKeywords(proposal.keywords.join(", "));
+          setReason(agentProposalReason(proposal, result));
+          setSaveError("");
+        }}
+      />
       <label>
-        修正後の指示
+        <span id={`${fieldId}-text-label`}>修正後の指示</span>
         <textarea
+          aria-labelledby={`${fieldId}-text-label`}
           rows={5}
           maxLength={12000}
           value={text}
@@ -944,8 +1024,9 @@ function CorrectionForm({
         />
       </label>
       <label>
-        適用範囲
+        <span id={`${fieldId}-scope-label`}>適用範囲</span>
         <input
+          aria-labelledby={`${fieldId}-scope-label`}
           maxLength={500}
           value={scope}
           onChange={(event) => setScope(event.target.value)}
@@ -953,16 +1034,18 @@ function CorrectionForm({
         />
       </label>
       <label>
-        キーワード
+        <span id={`${fieldId}-keywords-label`}>キーワード</span>
         <input
+          aria-labelledby={`${fieldId}-keywords-label`}
           value={keywords}
           onChange={(event) => setKeywords(event.target.value)}
           placeholder="カンマ区切り"
         />
       </label>
       <label>
-        修正理由
+        <span id={`${fieldId}-reason-label`}>修正理由</span>
         <textarea
+          aria-labelledby={`${fieldId}-reason-label`}
           rows={3}
           maxLength={2000}
           value={reason}

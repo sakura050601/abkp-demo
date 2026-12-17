@@ -1,0 +1,129 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createAgentProvider } from '../server/agent-provider.js';
+
+const env = {
+    DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama',
+    AGENT_MODEL_URL: 'http://127.0.0.1:11434/v1', AGENT_MODEL: 'qwen2.5:3b',
+    AGENT_API_KEY: 'private-provider-key'
+};
+const payload = (text = '工具の操作空間を確認する。', stage = 'direct') => ({
+    stage, target: { memoryId: 'M1', directiveId: 'dir-0001' },
+    memories: [{ memoryId: 'M1', text }, { memoryId: 'M2', text: '比較先の指示。' }]
+});
+const nativeEnvelope = (answer = { classification: 'insufficient', proposal: null }, extra = {}) => ({
+    message: { role: 'assistant', content: JSON.stringify(answer) }, done: true, done_reason: 'stop', ...extra
+});
+const jsonResponse = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+
+test('native local Ollama uses its same-origin chat endpoint with an explicit per-request context window', async () => {
+    let observed;
+    const metrics = [];
+    const expected = { classification: 'insufficient', proposal: null };
+    const provider = createAgentProvider({ env, fetchImpl: async (url, options) => {
+        observed = { url, options, body: JSON.parse(options.body) };
+        return jsonResponse(nativeEnvelope(expected, { prompt_eval_count: 310, eval_count: 62, total_duration: 2500000000, load_duration: 500000000, prompt_eval_duration: 1000000000, eval_duration: 800000000 }));
+    } });
+    assert.equal(provider.enabled, true);
+    assert.equal(provider.limits.executionMode, 'serial');
+    assert.deepEqual(await provider.json('Return JSON.', payload(), { onMetrics: value => metrics.push(value) }), expected);
+    assert.equal(observed.url, 'http://127.0.0.1:11434/api/chat');
+    assert.equal(observed.options.redirect, 'error');
+    assert.deepEqual(observed.body.options, { temperature: 0.2, num_ctx: 8192, num_predict: 1600 });
+    assert.equal(observed.body.model, env.AGENT_MODEL);
+    assert.equal(observed.body.format, 'json');
+    assert.equal(observed.body.stream, false);
+    assert.equal(Object.hasOwn(observed.body, 'max_tokens'), false);
+    assert.equal(Object.hasOwn(observed.body, 'response_format'), false);
+    assert.deepEqual(JSON.parse(observed.body.messages[1].content), payload());
+    assert.deepEqual(metrics, [{ provider: 'ollama', contextWindow: 8192, outputTokenLimit: 1600, promptTokens: 310, completionTokens: 62, totalMs: 2500, loadMs: 500, promptEvalMs: 1000, evalMs: 800 }]);
+    assert.ok(!JSON.stringify(metrics).includes(env.AGENT_API_KEY));
+    assert.ok(!JSON.stringify(metrics).includes('工具'));
+});
+
+test('local generation budgets use the compact target memory and keep reflections shorter than final proposals', async () => {
+    const seen = [];
+    const provider = createAgentProvider({ env, fetchImpl: async (_url, options) => {
+        seen.push(JSON.parse(options.body).options.num_predict);
+        return jsonResponse(nativeEnvelope());
+    } });
+    await provider.json('JSON', payload('長'.repeat(5000), 'ga-reflect'));
+    await provider.json('JSON', payload('短'.repeat(1000)));
+    await provider.json('JSON', payload('長'.repeat(1001)));
+    const mixed = payload('短い本文', 'memgpt');
+    mixed.memories[1].text = '関連資料'.repeat(2000);
+    await provider.json('JSON', mixed);
+    await provider.json('JSON', { stage: 'ga-final', target: { text: '互換形式の短い本文' }, memories: [] });
+    await provider.json('JSON', { stage: 'direct', target: { memoryId: 'unknown' }, memories: [] });
+    assert.deepEqual(seen, [640, 1600, 3500, 1600, 1600, 3500]);
+});
+
+test('native endpoint conversion accepts known loopback bases and fails closed for remote or ambiguous configurations', async () => {
+    for (const base of ['http://localhost:11434/v1/', 'http://[::1]:11434/v1/chat/completions', 'http://127.0.0.1:11434/api/chat', 'http://127.0.0.1:11434']) {
+        let endpoint;
+        const provider = createAgentProvider({ env: { ...env, AGENT_MODEL_URL: base }, fetchImpl: async url => { endpoint = url; return jsonResponse(nativeEnvelope()); } });
+        assert.equal(provider.enabled, true, base);
+        await provider.json('JSON', payload());
+        assert.equal(endpoint, `${new URL(base).origin}/api/chat`);
+    }
+    let calls = 0;
+    for (const settings of [
+        { ...env, AGENT_MODEL_URL: 'https://model.example.test/private/v1' },
+        { ...env, AGENT_MODEL_URL: 'http://localhost.example.test/v1' },
+        { ...env, DEPLOYMENT_PROVIDER: 'ecs' },
+        { ...env, DEPLOYMENT_PROVIDER: '' },
+        { ...env, AGENT_MODEL_URL: 'http://127.0.0.1:11434/arbitrary-proxy/v1' },
+        { ...env, AGENT_MODEL_URL: 'http://private-user:private-password@localhost:11434/v1' }
+    ]) {
+        const provider = createAgentProvider({ env: settings, fetchImpl: async () => { calls++; assert.fail('invalid native configuration must not make a request'); } });
+        assert.equal(provider.enabled, false);
+        await assert.rejects(provider.json('JSON', payload()), error => error.status === 503 && !error.message.includes('private-password') && !error.message.includes(env.AGENT_API_KEY));
+    }
+    assert.equal(calls, 0);
+});
+
+test('OpenAI-compatible remote defaults and loopback mocks retain their original protocol without a native flag', async () => {
+    for (const [settings, endpoint, outputLimit] of [
+        [{ ...env, AGENT_PROVIDER: '', AGENT_MODEL_URL: 'https://model.example.test/gateway/v1' }, 'https://model.example.test/gateway/v1/chat/completions', 3500],
+        [{ ...env, AGENT_PROVIDER: '' }, 'http://127.0.0.1:11434/v1/chat/completions', 1600]
+    ]) {
+        let observed;
+        const provider = createAgentProvider({ env: settings, fetchImpl: async (url, options) => {
+            observed = { url, body: JSON.parse(options.body) };
+            return jsonResponse({ choices: [{ finish_reason: 'stop', message: { content: '{"ok":true}' } }] });
+        } });
+        assert.deepEqual(await provider.json('JSON', payload()), { ok: true });
+        assert.equal(observed.url, endpoint);
+        assert.equal(observed.body.max_tokens, outputLimit);
+        assert.equal(observed.body.temperature, 0.2);
+        assert.deepEqual(observed.body.response_format, { type: 'json_object' });
+        assert.equal(Object.hasOwn(observed.body, 'options'), false);
+        assert.equal(Object.hasOwn(observed.body, 'format'), false);
+    }
+});
+
+test('native truncated, incomplete, malformed and provider-error responses never become usable proposals or leak raw details', async () => {
+    const bad = [
+        [nativeEnvelope({ proposal: 'partial' }, { done_reason: 'length' }), 200],
+        [nativeEnvelope({ proposal: 'partial' }, { done: false }), 200],
+        [nativeEnvelope(null, { message: { content: `private invalid JSON: ${env.AGENT_API_KEY}` } }), 200],
+        [{ error: `private upstream diagnostic: ${env.AGENT_API_KEY}` }, 400]
+    ];
+    for (const [envelope, status] of bad) {
+        const provider = createAgentProvider({ env, fetchImpl: async () => jsonResponse(envelope, status) });
+        await assert.rejects(provider.json('JSON', payload()), error => error.status === 502 && !error.message.includes(env.AGENT_API_KEY) && !error.message.includes('private'));
+    }
+});
+
+test('native metrics include only valid numeric counters and cancellation discards a late native response', async () => {
+    const metrics = [];
+    const provider = createAgentProvider({ env, fetchImpl: async () => jsonResponse(nativeEnvelope({ ok: true }, { prompt_eval_count: 'fake', eval_count: -1, total_duration: -100, load_duration: { secret: env.AGENT_API_KEY }, prompt_eval_duration: 0, eval_duration: 1500000, unrelated: env.AGENT_API_KEY })) });
+    await provider.json('JSON', payload(), { onMetrics: value => metrics.push(value) });
+    assert.deepEqual(metrics, [{ provider: 'ollama', contextWindow: 8192, outputTokenLimit: 1600, promptEvalMs: 0, evalMs: 1.5 }]);
+    const controller = new AbortController();
+    const cancelled = createAgentProvider({ env, fetchImpl: async () => {
+        controller.abort(new Error(`private cancellation: ${env.AGENT_API_KEY}`));
+        return jsonResponse(nativeEnvelope());
+    } });
+    await assert.rejects(cancelled.json('JSON', payload(), { signal: controller.signal, onMetrics: () => assert.fail('cancelled responses must not emit completed metrics') }), error => error.status === 504 && !error.message.includes(env.AGENT_API_KEY));
+});

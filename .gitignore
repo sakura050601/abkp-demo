@@ -5,3 +5,8 @@ dist/
 !.env.example
 .data/
 *.log
+resources/ledgers/index.json
+resources/ledgers/snapshots/
+resources/ledgers/.staging-*/
+resources/ledgers/.sync-*/
+resources/.ledgers-sync.lock/

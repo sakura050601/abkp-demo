@@ -8,8 +8,10 @@ import { randomBytes } from 'node:crypto';
 import { resolve, join } from 'node:path';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { z } from 'zod';
-import { apply, demoUsers, seed, emptyState } from '../shared/domain.js';
+import { apply, demoUsers, seed, emptyState, finalizeLedgerVersion } from '../shared/domain.js';
 import { authDatabaseError, installAuth } from './auth.js';
+import { assertLedgerProject, createLedgerCatalog } from './ledger-catalog.js';
+import { installAgentAdvice } from './agent-advice.js';
 const demo = process.env.DEMO_MODE === 'true';
 const demoAuthBypass = process.env.DEMO_AUTH_BYPASS === 'true';
 if (demoAuthBypass && (!demo || process.env.NODE_ENV === 'production')) throw new Error('DEMO_AUTH_BYPASS requires DEMO_MODE=true and is not available in production');
@@ -19,6 +21,7 @@ const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KE
 if (!demo && (!url || !key)) throw new Error('Configure Supabase or explicitly set DEMO_MODE=true in .env');
 const db = demo ? null : createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
 const app = express(), sessions = new Map();
+const ledgerCatalog = createLedgerCatalog();
 app.set('trust proxy', 1);
 app.use(helmet({ referrerPolicy: { policy: 'no-referrer' } })); app.use(cors({ origin: demo ? (process.env.CLIENT_ORIGIN || 'http://127.0.0.1:5173').split(',').map(s => s.trim()) : process.env.AUTH_ORIGIN, credentials: true }));
 app.use('/api/auth', express.json({ limit: '32kb' })); app.use(express.json({ limit: '8mb' })); app.use('/api', rateLimit({ windowMs: 60000, limit: 180, standardHeaders: 'draft-8', legacyHeaders: false }));
@@ -71,6 +74,19 @@ async function save(project, record) {
 }
 app.post('/api/logout', (req, res) => { sessions.delete((req.headers.authorization || '').replace('Bearer ', '')); res.json({ ok: true }); });
 app.get('/api/state', async (req, res, next) => { try { const record = await read(req.project); res.json({ ...record, user: req.actor, users: req.users, mode: demo ? 'demo' : 'supabase' }); } catch (e) { next(e); } });
+installAgentAdvice(app, { read });
+app.get('/api/ledger-versions', async (req, res, next) => {
+    try {
+        assertLedgerProject(req.project, { demo });
+        res.set('Cache-Control', 'private, no-store').json(await ledgerCatalog.list());
+    } catch (error) { next(error); }
+});
+app.get('/api/ledger-versions/:id', async (req, res, next) => {
+    try {
+        assertLedgerProject(req.project, { demo });
+        res.set('Cache-Control', 'private, no-store').json(await ledgerCatalog.get(req.params.id));
+    } catch (error) { next(error); }
+});
 app.post('/api/profile/role', async (req, res, next) => {
     try {
         if (demo) return res.status(404).json({ error: 'パスキー接続時のみ変更できます。' });
@@ -99,10 +115,16 @@ const directiveImportSchema = z.object({
     revision: z.number().int().nonnegative(),
     payload: z.object({ ledger: z.string(), filename: z.string().max(255).optional(), consent: z.boolean() }).strict()
 });
+const finalizeLedgerSchema = z.object({
+    command: z.literal('finalize_ledger_version'),
+    revision: z.number().int().nonnegative(),
+    payload: z.object({ versionId: z.string().min(1).max(200).regex(/^[A-Za-z0-9._-]+$/), consent: z.boolean() }).strict()
+}).strict();
 app.post('/api/commands', async (req, res, next) => {
     try {
         const importing = req.body?.command === 'import_directives';
-        const input = (importing ? directiveImportSchema : schema).parse(req.body); const work = queue.then(async () => {
+        const finalizing = req.body?.command === 'finalize_ledger_version';
+        const input = (finalizing ? finalizeLedgerSchema : importing ? directiveImportSchema : schema).parse(req.body); const work = queue.then(async () => {
             if (!demo) {
                 const { data: team, error } = await db.from('memberships').select('user_id,display_name,role').eq('project_id', req.project);
                 if (error) throw error;
@@ -113,9 +135,14 @@ app.post('/api/commands', async (req, res, next) => {
             }
             const record = await read(req.project);
             if (record.revision !== input.revision) throw Object.assign(new Error('更新があります。再読み込みして操作し直してください。'), { status: 409 });
-            const result = apply(record.payload, req.actor, req.users, input.command, input.payload);
-            if (!importing || result.imported > 0) { record.revision++; await save(req.project, record); }
-            return importing ? result : { id: result };
+            let result;
+            if (finalizing) {
+                assertLedgerProject(req.project, { demo });
+                const source = await ledgerCatalog.get(input.payload.versionId);
+                result = finalizeLedgerVersion(record.payload, req.actor, req.users, { ...source, consent: input.payload.consent });
+            } else result = apply(record.payload, req.actor, req.users, input.command, input.payload);
+            if ((!importing && !finalizing) || result.imported > 0) { record.revision++; await save(req.project, record); }
+            return importing || finalizing ? result : { id: result };
         }); queue = work.catch(() => { }); res.json(await work);
     } catch (e) { next(e); }
 });
@@ -130,4 +157,4 @@ const clientDir = resolve('dist');
 app.use(express.static(clientDir));
 app.get(/^(?!\/api(?:\/|$)).*/, (_, res) => res.sendFile(join(clientDir, 'index.html')));
 app.use((e, req, res, next) => { if (e instanceof z.ZodError) return res.status(400).json({ error: '入力形式またはファイルサイズが正しくありません。' }); const status = e.status || 500; if (status === 500) console.error('Request failed:', e.message); const code = ['SESSION_EXPIRED', 'CSRF_MISMATCH'].includes(e.code) ? e.code : undefined; res.status(status).json({ error: status === 500 ? '保存処理に失敗しました。設定を確認してください。' : e.message, ...(code ? { code } : {}) }); });
-app.listen(Number(process.env.PORT) || 3001, '0.0.0.0', () => console.log('API ready: http://127.0.0.1:' + (process.env.PORT || 3001)));
+app.listen(Number(process.env.PORT) || 3001, process.env.ABKP_BIND_HOST || '0.0.0.0', () => console.log('API ready: http://127.0.0.1:' + (process.env.PORT || 3001)));
