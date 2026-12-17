@@ -146,6 +146,7 @@ export default function LedgerVersions({
     const workspaceCards = useMemo(() => (workspace?.entries || []).map(entry => ({
         id: `workspace:${workspace.id}:${entry.directiveId}`, directive: entry.directive, title: entry.directive.text,
         ledgerVersionId: workspace.sourceVersionId, version: 1, versions: [], status: 'draft', owner: user.id,
+        sourceProjectId: workspace.sourceProjectId || entry.directive.sourceProjectId,
         sourceCommit: snapshot?.version.sourceCommit, sourceRecordSha256: entry.sourceRecordSha256,
         workspaceId: workspace.id, pendingCorrection: entry.pendingCorrection
     })), [workspace, snapshot?.version?.sourceCommit, user.id]);

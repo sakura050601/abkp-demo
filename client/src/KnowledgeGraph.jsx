@@ -359,11 +359,14 @@ export default function KnowledgeGraph({
     if (!workspaceConfirmChecked || !workspaceConfirmCard || !onWorkspaceConfirm) return;
     setWorkspaceConfirmError("");
     try {
-      await onWorkspaceConfirm(workspaceConfirmCard);
+      const workspace = await onWorkspaceConfirm(workspaceConfirmCard);
       const target = workspaceConfirmCard;
-      const confirmedAdvice = target.confirmedAdvice ? { cardId: target.id, version: target.version, ...target.confirmedAdvice } : null;
+      const entry = workspace?.entries?.find(item => item.directiveId === target.directive.id);
+      if (!workspace?.id || !entry) throw new Error("修正作業コピーを確認できませんでした。もう一度お試しください。");
+      const workspaceCardId = `workspace:${workspace.id}:${entry.directiveId}`;
+      const confirmedAdvice = target.confirmedAdvice ? { cardId: workspaceCardId, version: target.version, ...target.confirmedAdvice } : null;
       setWorkspaceConfirmCard(null);
-      choose(target.id);
+      choose(workspaceCardId);
       setCorrectionDraft(confirmedAdvice);
       setEditing(true);
     } catch (error) {

@@ -257,6 +257,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     t.after(() => browser.close());
     const page = await browser.newPage();
     const workspaces = [];
+    const workspaceReads = [];
     await page.route('**/api/local-preview/ledger-versions**', async route => {
         const url = new URL(route.request().url());
         const versionId = url.pathname.split('/').at(-1);
@@ -290,6 +291,8 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
             return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId: workspace.sourceVersionId, directiveId, state: 'draft', pendingCorrection: entry.pendingCorrection }) });
         }
         const sourceVersionId = url.searchParams.get('sourceVersionId'), sourceProjectId = url.searchParams.get('sourceProjectId'), directiveId = url.searchParams.get('directiveId');
+        workspaceReads.push({ sourceVersionId, sourceProjectId, directiveId });
+        if (sourceProjectId || directiveId) assert.ok(sourceVersionId && sourceProjectId && directiveId, 'scoped workspace reload requires version, project, and directive IDs');
         const workspace = workspaces.find(item => item.sourceVersionId === sourceVersionId && (!sourceProjectId || item.sourceProjectId === sourceProjectId) && (!directiveId || item.directiveId === directiveId));
         return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspace: workspace || null }) });
     });
@@ -303,6 +306,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
     await expect(page.getByText('作業コピーを編集中', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: '作業コピーに修正を保存', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '作業コピーに修正を保存', exact: true })).toBeVisible();
     await page.getByLabel('修正後の指示').fill('Synthetic correction saved only to the selected latest workspace.');
     await page.getByLabel('適用範囲').fill('Synthetic correction scope');
     await page.getByLabel('修正理由').fill('Synthetic version isolation browser test.');
@@ -314,6 +318,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     assert.equal(latestWorkspace.entries[0].directive.text, latestDirectives[0].text, 'saving a correction leaves the source record unchanged');
     assert.equal(latestWorkspace.entries[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');
     assert.equal(latestDirectives[1].text, 'Synthetic latest source B record.', 'a correction for one record does not affect other records');
+    assert.deepEqual(workspaceReads.at(-1), { sourceVersionId: latestId, sourceProjectId: 'fictional-source-a', directiveId: 'fixture-local-latest-a' }, 'saving refreshes only the scoped latest-version correction workspace');
     const sourceFilter = page.getByLabel('来源项目分类', { exact: true });
     await sourceFilter.selectOption('source:fictional-source-a');
     await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
