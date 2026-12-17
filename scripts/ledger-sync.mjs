@@ -7,7 +7,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { MAX_LEDGER_BYTES, parseLedger, parseLedgerV2 } from '../shared/directives.js';
-import { LEDGER_V2_SOURCE, catalogHashForV2, contentSha256, projectDirectivesFromSource, sha256, validateManifestV2, versionIdFor } from '../shared/ledger-version-contract.js';
+import { LEDGER_V2_SOURCE, catalogHashForV2, contentSha256, projectDirectivesFromSource, sha256, validateFixedSourceEnvelope, validateManifestV2, versionIdFor } from '../shared/ledger-version-contract.js';
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -446,6 +446,12 @@ export function createLocalLedgerVersionStore(root) {
     if (!target.startsWith(`${base}/`)) throw new Error('Snapshot key escapes storage root.');
     return target;
   };
+  const sourcePathFor = blobSha => {
+    if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(blobSha || '')) throw new Error('Unsafe source blob SHA.');
+    return join(base, 'source-snapshots', `${blobSha}.json`);
+  };
+  const verifyGitBlob = (blobSha, bytes) => createHash(blobSha.length === 40 ? 'sha1' : 'sha256')
+    .update(`blob ${bytes.length}\0`).update(bytes).digest('hex') === blobSha;
   async function compareAndSwapManifestUnlocked(expectedHash, nextManifest) {
     const path = join(base, 'index.json');
     let existing;
@@ -524,6 +530,25 @@ export function createLocalLedgerVersionStore(root) {
         throw error;
       } finally { await rm(staging, { force: true }); }
     },
+    async putSourceSnapshotImmutable(blobSha, bytes) {
+      if (!verifyGitBlob(blobSha, bytes)) throw new Error('Raw source archive does not match its Git blob SHA.');
+      const target = sourcePathFor(blobSha);
+      await mkdir(dirname(target), { recursive: true });
+      const staging = join(dirname(target), `.source-${randomUUID()}.tmp`);
+      let handle;
+      try {
+        handle = await open(staging, 'wx', 0o600);
+        await handle.writeFile(bytes); await handle.sync(); await handle.close(); handle = null;
+        try { await link(staging, target); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+        const published = await readFile(target);
+        if (!verifyGitBlob(blobSha, published)) throw new Error('Existing raw source archive does not match its Git blob SHA.');
+        const directory = await open(dirname(target), 'r');
+        try { await directory.sync(); } finally { await directory.close(); }
+      } catch (error) {
+        if (handle) await handle.close().catch(() => {});
+        throw error;
+      } finally { await rm(staging, { force: true }); }
+    },
     readSnapshot(key) { return readFile(pathFor(key)); },
     async compareAndSwapManifest(expectedHash, nextManifest) {
       return withManifestLock(locked => locked.compareAndSwapManifest(expectedHash, nextManifest));
@@ -547,7 +572,7 @@ function normalizeApprovedMappings(raw) {
   const sourceProjectIdField = raw?.sourceProjectIdField;
   const pairs = raw?.mappings;
   if (!raw || Object.keys(raw).some(key => !['sourceProjectIdField', 'mappings'].includes(key))) throw new Error('Unsupported project mapping configuration; refusing v2 publication.');
-  if (typeof sourceProjectIdField !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(sourceProjectIdField)) throw new Error('Approved source project ID field is required; refusing v2 publication.');
+  if (sourceProjectIdField !== 'project_id') throw new Error('Fixed source project ID field must be project_id; refusing v2 publication.');
   if (!Array.isArray(pairs) || pairs.length === 0) throw new Error('Approved project mapping is required; refusing v2 publication.');
   const sourceIds = new Set(), internalIds = new Set(), map = new Map();
   for (const pair of pairs) {
@@ -590,14 +615,19 @@ export async function syncLedgerV2(input = {}) {
   const parseStarted = performance.now();
   let rawLedger;
   try { rawLedger = JSON.parse(rawText.replace(/^\uFEFF/, '')); } catch { throw new Error('Fixed source is invalid JSON.'); }
-  if (!rawLedger || typeof rawLedger !== 'object' || Array.isArray(rawLedger) || Object.keys(rawLedger).some(key => ![sourceProjectIdField, 'directives'].includes(key))) throw new Error('Unclassified global source fields; refusing to partition or publish.');
-  const { projectId, ledger } = projectDirectivesFromSource(rawLedger, map, sourceProjectIdField);
-  const data = Buffer.from(JSON.stringify(ledger));
-  const parsed = parseLedgerV2(data.toString('utf8'));
+  validateFixedSourceEnvelope(rawLedger);
+  // Top-level metadata is deliberately not copied: ownership is not established by this contract.
+  const partitions = projectDirectivesFromSource(rawLedger, map, sourceProjectIdField).map(({ projectId, ledger }) => {
+    const data = Buffer.from(JSON.stringify(ledger));
+    const parsed = ledger;
+    return { projectId, data, parsed, contentHash: contentSha256(parsed), snapshotHash: sha256(data), projectKey: sha256(projectId).slice(0, 12) };
+  });
   const parseMs = +(performance.now() - parseStarted).toFixed(3);
-  const contentHash = contentSha256(parsed), snapshotHash = sha256(data), projectKey = sha256(projectId).slice(0, 12);
   const fetchedAt = new Date().toISOString();
-  return store.withProjectLock(projectId, async () => {
+  const withProjectLocks = (ids, fn, index = 0) => index >= ids.length
+    ? fn()
+    : store.withProjectLock(ids[index], () => withProjectLocks(ids, fn, index + 1));
+  return withProjectLocks(partitions.map(partition => partition.projectId).sort(), async () => {
     const publish = store.withManifestLock || (fn => fn(store));
     return publish(async manifestStore => {
     const previous = await manifestStore.readManifest();
@@ -608,36 +638,50 @@ export async function syncLedgerV2(input = {}) {
     }
     await validateStoredManifest(manifestStore, previous);
     if (previous && (previous.source.repository !== LEDGER_V2_SOURCE.repository || previous.source.path !== LEDGER_V2_SOURCE.path || previous.source.ref !== ref)) throw new Error('Existing v2 history belongs to a different fixed source.');
-    const priorProject = previous?.projects.find(project => project.projectId === projectId);
-    const latest = priorProject?.versions[0];
-    if (latest?.contentSha256 === contentHash) {
+    if (typeof store.putSourceSnapshotImmutable !== 'function') throw new Error('Storage adapter does not support immutable raw source archives.');
+    await store.putSourceSnapshotImmutable(entry.blobSha, rawBytes);
+    const nextProjects = previous ? [...previous.projects] : [];
+    const pendingVersions = [];
+    let changed = false;
+    for (const partition of partitions) {
+      const { projectId, data, parsed, contentHash, snapshotHash, projectKey } = partition;
+      const projectIndex = nextProjects.findIndex(project => project.projectId === projectId);
+      const priorProject = projectIndex >= 0 ? nextProjects[projectIndex] : null;
+      const latest = priorProject?.versions[0];
+      if (latest?.contentSha256 === contentHash) continue;
+      changed = true;
+      const sequence = (latest?.sequence || 0) + 1;
+      if (sequence > 99999999 || (priorProject?.versions.length || 0) >= 10000) throw new Error('Ledger project version capacity exceeded.');
+      const id = versionIdFor(projectId, sequence, contentHash), snapshotKey = `snapshots/${projectKey}/${id}.json`;
+      const version = { id, sequence, capturedAt: new Date(input.now ? input.now() : Date.now()).toISOString(), sourceCommit: commitSha, sourceBlobSha: entry.blobSha, contentSha256: contentHash, sha256: snapshotHash, directiveCount: parsed.directives.length, bytes: data.length, snapshotKey };
+      pendingVersions.push({ snapshotKey, data, snapshotHash });
+      const nextProject = priorProject
+        ? { ...priorProject, mappingRevision: revision, latestVersionId: id, versions: [version, ...priorProject.versions] }
+        : { projectId, mappingRevision: revision, latestVersionId: id, versions: [version] };
+      if (projectIndex >= 0) nextProjects[projectIndex] = nextProject;
+      else nextProjects.push(nextProject);
+    }
+    if (!changed) {
       const next = { ...previous, source: { ...previous.source, commitSha, blobSha: entry.blobSha, fetchedAt }, catalogHash: '' };
       next.catalogHash = catalogHashForV2(next);
       validateManifestV2(next);
       const manifestStarted = performance.now();
       if (!await manifestStore.compareAndSwapManifest(await manifestStore.manifestHash(), next)) throw new Error('Manifest compare-and-swap failed; latest was not changed.');
       const manifestMs = +(performance.now() - manifestStarted).toFixed(3);
-      return { changed: false, manifest: next, version: latest, sourceCheck: { commitSha, blobSha: entry.blobSha, fetchedAt }, metrics: { sourceBytes: rawBytes.length, snapshotBytes: latest.bytes, parseMs, persistSnapshotMs: 0, manifestMs } };
+      const versions = partitions.map(partition => next.projects.find(project => project.projectId === partition.projectId).versions[0]);
+      return { changed: false, manifest: next, version: versions[0], versions, sourceCheck: { commitSha, blobSha: entry.blobSha, fetchedAt }, metrics: { sourceBytes: rawBytes.length, snapshotBytes: partitions.reduce((total, partition) => total + partition.data.length, 0), parseMs, persistSnapshotMs: 0, manifestMs } };
     }
-    const capturedAt = new Date(input.now ? input.now() : Date.now()).toISOString();
-    const sequence = (latest?.sequence || 0) + 1;
-    if (sequence > 99999999 || (priorProject?.versions.length || 0) >= 10000) throw new Error('Ledger project version capacity exceeded.');
-    const id = versionIdFor(projectId, sequence, contentHash), snapshotKey = `snapshots/${projectKey}/${id}.json`;
-    const version = { id, sequence, capturedAt, sourceCommit: commitSha, sourceBlobSha: entry.blobSha, contentSha256: contentHash, sha256: snapshotHash, directiveCount: parsed.directives.length, bytes: data.length, snapshotKey };
-    const projects = previous ? previous.projects.map(project => project.projectId === projectId
-      ? { ...project, mappingRevision: revision, latestVersionId: id, versions: [version, ...project.versions] }
-      : project) : [];
-    if (!priorProject) projects.push({ projectId, mappingRevision: revision, latestVersionId: id, versions: [version] });
-    const next = { schemaVersion: 2, catalogHash: '', source: { repository: LEDGER_V2_SOURCE.repository, path: LEDGER_V2_SOURCE.path, ref, commitSha, blobSha: entry.blobSha, fetchedAt }, projects };
+    const next = { schemaVersion: 2, catalogHash: '', source: { repository: LEDGER_V2_SOURCE.repository, path: LEDGER_V2_SOURCE.path, ref, commitSha, blobSha: entry.blobSha, fetchedAt }, projects: nextProjects };
     next.catalogHash = catalogHashForV2(next);
     validateManifestV2(next);
     const persistStarted = performance.now();
-    await store.putSnapshotImmutable(snapshotKey, data, snapshotHash);
+    for (const pending of pendingVersions) await store.putSnapshotImmutable(pending.snapshotKey, pending.data, pending.snapshotHash);
     const persistSnapshotMs = +(performance.now() - persistStarted).toFixed(3);
     const manifestStarted = performance.now();
     if (!await manifestStore.compareAndSwapManifest(await manifestStore.manifestHash(), next)) throw new Error('Manifest compare-and-swap failed; latest was not changed.');
     const manifestMs = +(performance.now() - manifestStarted).toFixed(3);
-    return { changed: true, manifest: next, version, sourceCheck: { commitSha, blobSha: entry.blobSha, fetchedAt }, metrics: { sourceBytes: rawBytes.length, snapshotBytes: data.length, contentBytes: Buffer.byteLength(canonicalJson(parsed)), parseMs, persistSnapshotMs, manifestMs } };
+    const versions = partitions.map(partition => next.projects.find(project => project.projectId === partition.projectId).versions[0]);
+    return { changed: true, manifest: next, version: versions[0], versions, sourceCheck: { commitSha, blobSha: entry.blobSha, fetchedAt }, metrics: { sourceBytes: rawBytes.length, snapshotBytes: pendingVersions.reduce((total, pending) => total + pending.data.length, 0), contentBytes: partitions.reduce((total, partition) => total + Buffer.byteLength(canonicalJson(partition.parsed)), 0), parseMs, persistSnapshotMs, manifestMs } };
     });
   });
 }

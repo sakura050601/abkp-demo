@@ -27,6 +27,44 @@ const isoDate = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\
 const idPattern = /^lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}$/;
 const safeKey = /^snapshots\/[A-Za-z0-9._-]+\/lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}\.json$/;
 
+const sourceEnvelopeKeys = new Set(['directives', 'incomplete', 'incomplete_reason', 'kinds', 'match_note', 'note', 'sources']);
+const directiveSourceKeys = new Set(['project_id', 'status', 'superseded_by', 'superseded_note']);
+
+export function validateFixedSourceEnvelope(source) {
+  if (!source || typeof source !== 'object' || Array.isArray(source) || Object.keys(source).some(key => !sourceEnvelopeKeys.has(key)) || !Array.isArray(source.directives)) {
+    throw new Error('Unsupported fixed source envelope; refusing to publish.');
+  }
+  for (const field of ['incomplete']) if (field in source && typeof source[field] !== 'boolean') throw new Error(`Invalid fixed source envelope field: ${field}.`);
+  for (const field of ['incomplete_reason', 'match_note', 'note']) {
+    if (field in source && (typeof source[field] !== 'string' || source[field].length > 12000)) throw new Error(`Invalid fixed source envelope field: ${field}.`);
+  }
+  for (const field of ['kinds', 'sources']) {
+    if (!(field in source)) continue;
+    const value = source[field];
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.entries(value).some(([key, item]) => key.length > 100 || typeof item !== 'string' || item.length > 6000)) throw new Error(`Invalid fixed source envelope field: ${field}.`);
+  }
+  return source;
+}
+
+function parseProjectLedger(directives) {
+  const stripped = directives.map(record => {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) throw new Error('Invalid source directive; refusing v2 publication.');
+    for (const [field, maxLength] of [['status', 32], ['superseded_by', 120], ['superseded_note', 2000]]) {
+      if (field in record && (typeof record[field] !== 'string' || record[field].length > maxLength)) throw new Error(`Invalid source directive field: ${field}.`);
+    }
+    const { status, superseded_by: supersededBy, superseded_note: supersededNote, ...base } = record;
+    return base;
+  });
+  const parsed = parseLedgerV2(JSON.stringify({ directives: stripped }));
+  return {
+    directives: parsed.directives.map((record, index) => {
+      const sourceRecord = directives[index], projected = { ...record };
+      for (const field of ['status', 'superseded_by', 'superseded_note']) if (field in sourceRecord) projected[field] = sourceRecord[field];
+      return projected;
+    }),
+  };
+}
+
 export function catalogHashForV2(manifest) {
   const { catalogHash: ignored, ...withoutHash } = manifest;
   return sha256(canonicalJson(withoutHash));
@@ -53,7 +91,11 @@ export function validateManifestV2(manifest, { readSnapshot } = {}) {
         const bytes = readSnapshot(version.snapshotKey);
         if (!(bytes instanceof Uint8Array) || bytes.byteLength !== version.bytes || sha256(bytes) !== version.sha256) fail(`snapshot integrity ${version.id}`);
         let ledger;
-        try { ledger = parseLedgerV2(new TextDecoder('utf-8', { fatal: true }).decode(bytes)); } catch { fail(`snapshot JSON/schema ${version.id}`); }
+        try {
+          const snapshot = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+          if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot) || Object.keys(snapshot).some(key => key !== 'directives')) fail(`snapshot JSON/schema ${version.id}`);
+          ledger = parseProjectLedger(snapshot.directives);
+        } catch { fail(`snapshot JSON/schema ${version.id}`); }
         if (ledger.directives.length !== version.directiveCount || contentSha256(ledger) !== version.contentSha256) fail(`snapshot content ${version.id}`);
       }
     }
@@ -66,11 +108,24 @@ export function validateManifestV2(manifest, { readSnapshot } = {}) {
 
 export function projectDirectivesFromSource(ledger, mapping, sourceProjectIdField) {
   if (!(mapping instanceof Map) || mapping.size === 0) throw new Error('Approved project mapping is required; refusing v2 publication.');
-  if (typeof sourceProjectIdField !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(sourceProjectIdField)) throw new Error('Approved source project ID field is required; refusing v2 publication.');
-  const sourceProjectId = ledger?.[sourceProjectIdField];
-  if (typeof sourceProjectId !== 'string' || !sourceProjectId.trim()) throw new Error('Missing source project_id; refusing v2 publication.');
-  const internalProjectId = mapping.get(sourceProjectId);
-  if (!internalProjectId || [...mapping.values()].filter(value => value === internalProjectId).length !== 1) throw new Error('Unknown or ambiguous project mapping; refusing v2 publication.');
-  const projectLedger = parseLedgerV2(JSON.stringify({ directives: ledger.directives }));
-  return { projectId: internalProjectId, ledger: projectLedger };
+  if (sourceProjectIdField !== 'project_id') throw new Error('Fixed source project ID field must be project_id; refusing v2 publication.');
+  validateFixedSourceEnvelope(ledger);
+  if (ledger.directives.length < 1) throw new Error('Fixed source must contain a non-empty directives array.');
+  const partitions = new Map();
+  for (const sourceRecord of ledger.directives) {
+    if (!sourceRecord || typeof sourceRecord !== 'object' || Array.isArray(sourceRecord)) throw new Error('Invalid source directive; refusing v2 publication.');
+    const sourceProjectId = sourceRecord[sourceProjectIdField];
+    if (typeof sourceProjectId !== 'string' || !sourceProjectId.trim()) throw new Error('Missing source project_id on directive; refusing v2 publication.');
+    const internalProjectId = mapping.get(sourceProjectId);
+    if (!internalProjectId || [...mapping.values()].filter(value => value === internalProjectId).length !== 1) throw new Error('Unknown or ambiguous project mapping; refusing v2 publication.');
+    if (Object.keys(sourceRecord).some(key => key !== sourceProjectIdField && !directiveSourceKeys.has(key) && !['id', 'kind', 'text', 'scope', 'source', 'topics', 'match', 'reconfirmed', 'violated_by', 'note'].includes(key))) throw new Error('Unsupported source directive field; refusing v2 publication.');
+    const { [sourceProjectIdField]: ignoredProjectId, ...record } = sourceRecord;
+    const records = partitions.get(internalProjectId) || [];
+    records.push(record);
+    partitions.set(internalProjectId, records);
+  }
+  return [...partitions.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([projectId, directives]) => ({
+    projectId,
+    ledger: parseProjectLedger(directives),
+  }));
 }
