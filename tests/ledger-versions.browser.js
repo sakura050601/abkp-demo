@@ -330,7 +330,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await expect(page.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toBeEnabled();
     await page.getByRole('button', { name: '保存して承認タスクを開く', exact: true }).click();
     await expect(page.getByRole('heading', { name: '承認経路を設定して申請', exact: true })).toBeVisible();
-    await expect(page.locator('.correction-preview')).toContainText('Synthetic correction saved only in the selected latest workspace.');
+    await expect(page.locator('.correction-preview')).toContainText('Synthetic correction saved only to the selected latest workspace.');
     await expect(page.getByRole('button', { name: '申請', exact: true })).toBeEnabled();
     assert.equal(state.cards[0].status, 'draft', 'opening the approval task does not submit or approve the correction');
     const latestWorkspace = workspaces.find(item => item.sourceVersionId === latestId);
