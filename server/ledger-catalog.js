@@ -3,6 +3,7 @@ import { readFile, realpath, stat } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { MAX_LEDGER_BYTES, parseLedger } from '../shared/directives.js';
+import { saveLedgerWorkspaceCorrection } from '../shared/domain.js';
 
 const safeId = z.string().min(1).max(200).regex(/^[A-Za-z0-9._-]+$/);
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
@@ -187,6 +188,14 @@ export function createLedgerV2Api({ provider, now = () => new Date().toISOString
             };
             workspaces.push(workspace);
             return { workspaceId: workspace.id, sourceVersionId, state: workspace.state, createdAt, created: true };
+        },
+        async getWorkspace({ projectId, state, sourceVersionId }) {
+            if (!v2VersionId.test(sourceVersionId || '')) fail('台帳の版が見つかりません。', 404);
+            const workspace = (state.ledgerWorkspaces || []).find(item => item.projectId === projectId && item.sourceVersionId === sourceVersionId);
+            return workspace ? structuredClone(workspace) : null;
+        },
+        async saveWorkspaceCorrection({ projectId, actor, state, workspaceId, directiveId, correction }) {
+            return saveLedgerWorkspaceCorrection({ state, projectId, actor, workspaceId, directiveId, ...correction, now });
         }
     };
 }

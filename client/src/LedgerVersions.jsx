@@ -23,6 +23,7 @@ export default function LedgerVersions({
     const [catalogLoading, setCatalogLoading] = useState(true), [snapshotLoading, setSnapshotLoading] = useState(false), [reload, setReload] = useState(0);
     const [confirming, setConfirming] = useState(false), [confirmed, setConfirmed] = useState(false);
     const [workspaceCreated, setWorkspaceCreated] = useState(null), [diff, setDiff] = useState(null), [diffLoading, setDiffLoading] = useState(false), [diffError, setDiffError] = useState('');
+    const [workspace, setWorkspace] = useState(null), [workspaceActive, setWorkspaceActive] = useState(false), [workspaceError, setWorkspaceError] = useState('');
     const [compareVersionId, setCompareVersionId] = useState('');
     const versionInfo = useRef(null);
     const current = useRef({ baseline, directiveIds });
@@ -64,11 +65,9 @@ export default function LedgerVersions({
                 }
                 if (versions.length) data = { ...page, versions, isV2: true };
             } catch (error) { if (error.name === 'AbortError') throw error; }
-            const latest = data.versions.find(version => version.id === data.latestVersionId);
-            const pinnedLatest = pinned && latest && pinned.versionId === latest.id && pinned.sha256 === latest.sha256;
             setCatalog(data);
             setCompareVersionId(data.isV2 ? data.versions.find(version => version.id !== data.latestVersionId)?.id || '' : '');
-            setVersionId(filter ? REGISTERED : pinnedLatest ? WORKING : data.latestVersionId || (pinned ? WORKING : REGISTERED));
+            setVersionId(filter ? REGISTERED : data.latestVersionId || (pinned ? WORKING : REGISTERED));
             setCatalogLoading(false);
         }).catch(e => {
             if (!active) return;
@@ -109,6 +108,16 @@ export default function LedgerVersions({
         return () => { active = false; controller.abort(); };
     }, [versionId, request, catalog?.isV2]);
 
+    useEffect(() => {
+        let active = true;
+        setWorkspace(null); setWorkspaceActive(false); setWorkspaceError('');
+        if (!snapshot?.v2) return () => { active = false; };
+        request(`/v2/ledger-workspaces?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`).then(result => {
+            if (active) setWorkspace(result.workspace);
+        }).catch(error => { if (active) setWorkspaceError(error.message); });
+        return () => { active = false; };
+    }, [snapshot?.version?.id, snapshot?.v2, request]);
+
     const baselineIds = useMemo(() => new Set(baseline?.cardIds || []), [baseline?.cardIds]);
     const approvalCards = useMemo(() => cards.filter(card => baselineIds.has(card.id)), [cards, baselineIds]);
     const sourceCards = useMemo(() => (snapshot?.directives || snapshot?.ledger.directives || []).map(directive => ({
@@ -116,9 +125,16 @@ export default function LedgerVersions({
         ledgerVersionId: snapshot.version.id, version: 1, versions: [], status: 'source', owner: null,
         sourceCommit: snapshot.version.sourceCommit
     })), [snapshot]);
+    const workspaceCards = useMemo(() => (workspace?.entries || []).map(entry => ({
+        id: `workspace:${workspace.id}:${entry.directiveId}`, directive: entry.directive, title: entry.directive.text,
+        ledgerVersionId: workspace.sourceVersionId, version: 1, versions: [], status: 'draft', owner: user.id,
+        sourceCommit: snapshot?.version.sourceCommit, sourceRecordSha256: entry.sourceRecordSha256,
+        workspaceId: workspace.id, pendingCorrection: entry.pendingCorrection
+    })), [workspace, snapshot?.version?.sourceCommit, user.id]);
     const working = versionId === WORKING;
     const registered = versionId === REGISTERED;
     const source = Boolean(versionId && !working && !registered);
+    const workspaceMode = Boolean(source && snapshot?.v2 && workspaceActive && workspace?.sourceVersionId === snapshot.version.id);
     const latest = source && versionId === catalog?.latestVersionId;
     const loading = catalogLoading || (source && snapshotLoading);
     const error = catalogError || snapshotError;
@@ -126,7 +142,7 @@ export default function LedgerVersions({
     const hasOtherCards = cards.some(card => card.directive && !baselineIds.has(card.id));
     const showRegistered = !baseline || hasOtherCards || registered || directiveIds;
     const metadata = source ? snapshot?.version : working ? catalog?.versions.find(version => version.id === baseline?.versionId) : null;
-    const displayedCards = working ? approvalCards : registered ? cards : sourceCards;
+    const displayedCards = workspaceMode ? workspaceCards : working ? approvalCards : registered ? cards : sourceCards;
     const versionLabel = working ? `承認・修正用コピー：${baseline?.label || ''}` : registered ? '登録済みの知識' : snapshot?.version.label || compactVersionLabel(snapshot?.version);
 
     function selectVersion(value) {
@@ -139,11 +155,19 @@ export default function LedgerVersions({
         if (snapshot.v2) {
             const result = await request('/v2/ledger-workspaces', { method: 'POST', body: JSON.stringify({ sourceVersionId: snapshot.version.id, confirm: true, idempotencyKey: `confirm-${snapshot.version.id}` }) });
             setWorkspaceCreated(result);
+            const loaded = await request(`/v2/ledger-workspaces?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`);
+            setWorkspace(loaded.workspace); setWorkspaceActive(true);
             setConfirming(false);
             return;
         }
         const result = await command('finalize_ledger_version', { versionId: snapshot.version.id, consent: true });
         if (result) selectVersion(WORKING);
+    }
+    async function saveWorkspaceCorrection(card, correction) {
+        const saved = await request(`/v2/ledger-workspaces/${encodeURIComponent(workspace.id)}/entries/${encodeURIComponent(card.directive.id)}`, { method: 'PUT', body: JSON.stringify(correction) });
+        const loaded = await request(`/v2/ledger-workspaces?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`);
+        setWorkspace(loaded.workspace);
+        return saved;
     }
     async function loadDiff() {
         if (!catalog?.isV2 || !compareVersionId || compareVersionId === versionId) return;
@@ -163,7 +187,9 @@ export default function LedgerVersions({
         </select>
     </label>;
     const toolbarEnd = <div className="ledger-toolbar-actions">
-        {source && !loading && <span className="ledger-mode-chip" title="取得元の台帳は閲覧のみです。">{latest ? '最新版を表示' : '過去の版を表示'}</span>}
+        {source && !loading && <span className="ledger-mode-chip" title={workspaceMode ? '修正は確認済み作業コピー内に保存されます。' : '取得元の台帳は閲覧のみです。'}>{workspaceMode ? '作業コピーを編集中' : latest ? '最新版を表示' : '過去の版を表示'}</span>}
+        {source && workspace && !workspaceMode && <button className="secondary" onClick={() => setWorkspaceActive(true)}>この版の作業コピーを開く</button>}
+        {workspaceMode && <button className="secondary" onClick={() => setWorkspaceActive(false)}>原本に戻る</button>}
         {source && snapshot && (!baseline || snapshot.v2) && canFinalize && <button className="secondary ledger-finalize-button" disabled={busy} onClick={() => { setConfirming(value => !value); setConfirmed(false); setWorkspaceCreated(null); }}>{snapshot.v2 ? 'この版の作業コピーを作成' : 'この版を承認用に確定'}</button>}
         {catalog?.isV2 && source && <label className="ledger-diff-select">比較する版<select aria-label="差分の比較元" value={compareVersionId} onChange={event => { setCompareVersionId(event.target.value); setDiff(null); }}><option value="">比較する版を選択</option>{catalog.versions.filter(version => version.id !== versionId).map(version => <option key={version.id} value={version.id}>{compactVersionLabel(version)}</option>)}</select><button className="text-button" disabled={!compareVersionId || diffLoading} onClick={loadDiff}>差分を表示</button></label>}
         <button className="ledger-tool-button" aria-label="最新版を確認" title="最新版を確認" disabled={busy || catalogLoading} onClick={() => setReload(value => value + 1)}><RefreshCw size={17} /></button>
@@ -192,6 +218,7 @@ export default function LedgerVersions({
             <div className="form-bottom"><button className="secondary" disabled={busy} onClick={() => setConfirming(false)}>キャンセル</button><button className="primary" disabled={busy || !confirmed} onClick={finalize}>{snapshot.v2 ? '作業コピーを作成する' : '承認用に確定する'}</button></div>
         </section>}
         {workspaceCreated && <p className="ledger-workspace-created" role="status">作業コピーを作成しました（{workspaceCreated.workspaceId}、状態：{workspaceCreated.state}）。</p>}
+        {workspaceError && <p className="ledger-workspace-error" role="alert">作業コピーを読み込めませんでした：{workspaceError}</p>}
         {catalog?.isV2 && (diffLoading || diffError || diff) && <section className="ledger-diff-panel" aria-label="版の差分">
             {diffLoading && <p role="status">差分を読み込んでいます…</p>}
             {diffError && <p role="alert">{diffError}</p>}
@@ -207,7 +234,7 @@ export default function LedgerVersions({
             {...(!source ? {
                 agentRequest: request, command, busy, open, commandError, onCorrectionSaved,
                 imports, raw, directiveIds: registered ? directiveIds : null, clearFilter
-            } : {})}
+            } : workspaceMode ? { workspaceCorrection: true, onWorkspaceCorrectionSave: saveWorkspaceCorrection, busy, commandError: workspaceError } : {})}
         />}
     </section>;
 }

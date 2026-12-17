@@ -173,3 +173,27 @@ export function finalizeLedgerVersion(s, actor, users, { version, ledger, consen
     event(s, actor, '承認用の台帳を確定', version.id, version.filename);
     return { imported: staged.cards.length, baseline, cardIds: baseline.cardIds };
 }
+
+// V2 corrections are drafts owned by their confirmed source-version workspace.
+// They never flow through legacy card/core approval state or mutate the source.
+export function saveLedgerWorkspaceCorrection({ state, projectId, workspaceId, directiveId, actor, text, scope, keywords, reason, now = () => new Date().toISOString() }) {
+    if (!canApprove(actor?.role)) fail('この操作は許可されていません。', 403);
+    const workspace = state.ledgerWorkspaces?.find(item => item.id === workspaceId && item.projectId === projectId);
+    if (!workspace) fail('作業コピーが見つかりません。', 404);
+    if (workspace.state !== 'draft') fail('草案の作業コピーのみ修正できます。', 409);
+    const entry = workspace.entries.find(item => item.directiveId === directiveId);
+    if (!entry) fail('作業コピーが見つかりません。', 404);
+    const current = entry.pendingCorrection?.directive || entry.directive;
+    const nextText = typeof text === 'string' ? text.trim() : '';
+    const nextScope = typeof scope === 'string' ? scope.trim() : '';
+    const nextReason = typeof reason === 'string' ? reason.trim() : '';
+    const nextKeywords = Array.isArray(keywords) ? [...new Set(keywords.map(value => typeof value === 'string' ? value.trim() : '').filter(Boolean))] : current.topics;
+    if (!nextText || nextText.length > 12000 || !nextScope || nextScope.length > 500 || !nextReason || nextReason.length > 2000) fail('修正内容・適用範囲・理由を確認してください。');
+    if (nextKeywords.length > 80 || nextKeywords.some(value => value.length > 160)) fail('キーワードは80件まで、各160文字以内にしてください。');
+    const directive = { ...entry.directive, text: nextText, scope: nextScope, ...(nextKeywords.length ? { topics: nextKeywords } : { topics: [] }) };
+    if (isDeepStrictEqual(directive, entry.directive)) fail('現在の内容と同じため、修正案を作成できません。');
+    const createdAt = now();
+    entry.pendingCorrection = { directive, reason: nextReason, createdAt, actorId: actor.id };
+    workspace.events.push({ type: 'correction-drafted', at: createdAt, actorId: actor.id, directiveId });
+    return { workspaceId, sourceVersionId: workspace.sourceVersionId, directiveId, state: workspace.state, pendingCorrection: structuredClone(entry.pendingCorrection) };
+}

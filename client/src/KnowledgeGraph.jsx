@@ -62,6 +62,8 @@ export default function KnowledgeGraph({
   hideBatchFilter = false,
   toolbarStart = null,
   toolbarEnd = null,
+  workspaceCorrection = false,
+  onWorkspaceCorrectionSave,
 }) {
   const [query, setQuery] = useState(""),
     [batch, setBatch] = useState(""),
@@ -164,7 +166,9 @@ export default function KnowledgeGraph({
   const comparisonCohorts = new Set(compared.map(c => c.ledgerVersionId ? `ledger:${c.ledgerVersionId}` : batchByRaw.get(c.rawId) ? `batch:${batchByRaw.get(c.rawId)}` : `card:${c.id}`));
   const comparisonAdviceError = comparisonCohorts.size > 1 ? "AI参考案の比較対象は、同じ台帳版・同じ取込に含まれる知識から選んでください。" : "";
   const canEdit = (c) =>
-    !readOnly && c?.owner === user?.id && ["draft", "returned", "core"].includes(c.status);
+    workspaceCorrection
+      ? Boolean(c?.workspaceId) && ["designer", "senior", "supervisor"].includes(user?.role)
+      : !readOnly && c?.owner === user?.id && ["draft", "returned", "core"].includes(c.status);
   useEffect(() => {
     setSelected(null);
     setFocus(null);
@@ -772,7 +776,7 @@ export default function KnowledgeGraph({
                     className="secondary"
                     onClick={() => correction(card)}
                   >
-                    修正案を作成
+                    {workspaceCorrection ? "作業コピーに修正を保存" : "修正案を作成"}
                   </button>
                 )}
                 <button
@@ -794,9 +798,11 @@ export default function KnowledgeGraph({
                   card={card}
                   initialAdvice={correctionDraft?.cardId === card.id && correctionDraft?.version === card.version ? correctionDraft : null}
                   command={command}
+                  workspaceMode={workspaceCorrection}
+                  onSave={workspaceCorrection ? payload => onWorkspaceCorrectionSave(card, payload) : null}
                   busy={busy}
                   cancel={() => setEditing(false)}
-                  complete={() => (onCorrectionSaved || open)(card.id)}
+                  complete={() => workspaceCorrection ? setEditing(false) : (onCorrectionSaved || open)(card.id)}
                   commandError={commandError}
                   agentRequest={agentRequest}
                   relatedCardIds={compared.filter((other) => other.id !== card.id).map((other) => other.id)}
@@ -960,6 +966,8 @@ function CorrectionForm({
   agentRequest,
   relatedCardIds = [],
   adviceDisabledReason = "",
+  workspaceMode = false,
+  onSave,
 }) {
   const fieldId = useId();
   const directive = initialAdvice ? { text: initialAdvice.proposal.text, scope: initialAdvice.proposal.scope, topics: initialAdvice.proposal.keywords } : card.pendingCorrection?.directive || card.directive;
@@ -973,9 +981,7 @@ function CorrectionForm({
   async function submit(event) {
     event.preventDefault();
     setSaveError("");
-    const result = await command("correct", {
-      id: card.id,
-      version: card.version,
+    const payload = {
       text,
       scope,
       keywords: keywords
@@ -983,6 +989,11 @@ function CorrectionForm({
         .map((value) => value.trim())
         .filter(Boolean),
       reason,
+    };
+    const result = onSave ? await onSave(payload) : await command("correct", {
+      id: card.id,
+      version: card.version,
+      ...payload,
     });
     if (result) complete();
     else
@@ -992,12 +1003,12 @@ function CorrectionForm({
   }
   return (
     <form className="correction-form" onSubmit={submit}>
-      <h3>修正案を作成</h3>
+      <h3>{workspaceMode ? "作業コピーに修正を保存" : "修正案を作成"}</h3>
       {initialAdvice && <p className="hint" role="status">選択したAI参考案を入力欄へ反映しました。まだ保存されていません。内容を確認してから承認経路へ進んでください。</p>}
-      <p className="muted">
-        保存後、承認経路の設定へ進みます。最終承認が完了すると台帳原文へ反映されます。修正理由だけでなく、本文・適用範囲・キーワードのいずれかを変更してください。
-      </p>
-      <AgentAdvice
+      <p className="muted">{workspaceMode
+        ? "修正はこの版の作業コピーだけに保存されます。原本と承認済み記録は変更されず、この操作で承認されることもありません。"
+        : "保存後、承認経路の設定へ進みます。最終承認が完了すると台帳原文へ反映されます。修正理由だけでなく、本文・適用範囲・キーワードのいずれかを変更してください。"}</p>
+      {!workspaceMode && <AgentAdvice
         card={card}
         relatedCardIds={relatedCardIds}
         request={agentRequest}
@@ -1012,7 +1023,7 @@ function CorrectionForm({
           setReason(agentProposalReason(proposal, result));
           setSaveError("");
         }}
-      />
+      />}
       <label>
         <span id={`${fieldId}-text-label`}>修正後の指示</span>
         <textarea
@@ -1068,7 +1079,7 @@ function CorrectionForm({
           disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}
         >
           <Check size={16} />
-          保存して承認経路を設定
+          {workspaceMode ? "作業コピーに保存" : "保存して承認経路を設定"}
         </button>
       </div>
     </form>

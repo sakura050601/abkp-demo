@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chromium, expect } from '@playwright/test';
-import { mkdtemp, rm, mkdir } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { writeCatalogFixture } from './ledger-fixtures.js';
+import { seed } from '../shared/domain.js';
 
 test('one compact graph prioritizes ledger content, switches history and keeps approval separate', { timeout: 60000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'ledger-browser-'));
     const catalogDir = join(dir, 'catalog');
     const manifest = await writeCatalogFixture(catalogDir);
     const origin = 'http://127.0.0.1:4418';
-    const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', PORT: '4418', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: join(dir, 'state'), LEDGER_PROJECT_ID: 'demo', LEDGER_CATALOG_DIR: catalogDir }, stdio: 'pipe' });
+    const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', ABKP_BIND_HOST: '127.0.0.1', PORT: '4418', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: join(dir, 'state'), LEDGER_PROJECT_ID: 'demo', LEDGER_CATALOG_DIR: catalogDir }, stdio: 'pipe' });
     let logs = '';
     proc.stderr.on('data', bytes => { logs += bytes; });
     t.after(async () => { proc.kill(); if (proc.exitCode === null) await new Promise(resolve => proc.once('exit', resolve)); await rm(dir, { recursive: true, force: true }); });
@@ -90,7 +91,7 @@ test('v2 mock browser switches versions, displays diff, and creates an isolated 
     const catalogDir = join(dir, 'catalog');
     await writeCatalogFixture(catalogDir);
     const origin = 'http://127.0.0.1:4419';
-    const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', LEDGER_V2_MOCK_PROVIDER: 'true', LEDGER_V2_MOCK_PROJECT_ID: 'demo', LEDGER_V2_MOCK_DIRECTIVE_COUNT: '1000', PORT: '4419', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: join(dir, 'state'), LEDGER_PROJECT_ID: 'demo', LEDGER_CATALOG_DIR: catalogDir }, stdio: 'pipe' });
+    const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', ABKP_BIND_HOST: '127.0.0.1', LEDGER_V2_MOCK_PROVIDER: 'true', LEDGER_V2_MOCK_PROJECT_ID: 'demo', LEDGER_V2_MOCK_DIRECTIVE_COUNT: '1000', PORT: '4419', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: join(dir, 'state'), LEDGER_PROJECT_ID: 'demo', LEDGER_CATALOG_DIR: catalogDir }, stdio: 'pipe' });
     let logs = '';
     proc.stderr.on('data', bytes => { logs += bytes; });
     t.after(async () => { proc.kill(); if (proc.exitCode === null) await new Promise(resolve => proc.once('exit', resolve)); await rm(dir, { recursive: true, force: true }); });
@@ -117,10 +118,53 @@ test('v2 mock browser switches versions, displays diff, and creates an isolated 
     await page.getByLabel('この版から新しい作業コピーを作成することを確認しました。').check();
     await page.getByRole('button', { name: '作業コピーを作成する', exact: true }).click();
     await expect(page.getByRole('status').filter({ hasText: '作業コピーを作成しました' })).toBeVisible();
+    await expect(page.getByText('作業コピーを編集中', { exact: true })).toBeVisible();
+    await page.locator('.network-result > button').first().click();
+    await page.getByRole('button', { name: '作業コピーに修正を保存', exact: true }).click();
+    await page.getByLabel('修正後の指示').fill('架空のブラウザー作業コピー修正文。');
+    await page.getByLabel('適用範囲').fill('架空の限定範囲');
+    await page.getByRole('textbox', { name: 'キーワード', exact: true }).fill('fixture, browser');
+    await page.getByLabel('修正理由').fill('ブラウザー合成テストの修正理由');
+    await Promise.all([
+        page.waitForResponse(response => response.url().includes('/api/v2/ledger-workspaces/') && response.request().method() === 'PUT' && response.ok()),
+        page.getByRole('button', { name: '作業コピーに保存', exact: true }).click()
+    ]);
     const after = await (await fetch(`${origin}/api/state`)).json();
     assert.equal(after.payload.ledgerWorkspaces.length, 1);
     assert.equal(after.payload.ledgerWorkspaces[0].entries.length, 1000);
+    const correctedEntry = after.payload.ledgerWorkspaces[0].entries.find(entry => entry.pendingCorrection);
+    assert.ok(correctedEntry, 'the form saved a correction to a workspace entry');
+    assert.equal(correctedEntry.pendingCorrection.directive.text, '架空のブラウザー作業コピー修正文。');
+    assert.notEqual(correctedEntry.directive.text, '架空のブラウザー作業コピー修正文。');
     assert.deepEqual({ raw: after.payload.raw, cards: after.payload.cards, cores: after.payload.cores, events: after.payload.events, ledgerBaseline: after.payload.ledgerBaseline }, { raw: before.payload.raw, cards: before.payload.cards, cores: before.payload.cores, events: before.payload.events, ledgerBaseline: before.payload.ledgerBaseline });
     assert.deepEqual(errors, []);
+    assert.equal(logs, '');
+});
+
+test('v2 selects the latest immutable original when the pinned baseline already matches it', { timeout: 60000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ledger-v2-pinned-browser-'));
+    const catalogDir = join(dir, 'catalog'), dataDir = join(dir, 'state');
+    await writeCatalogFixture(catalogDir);
+    await mkdir(dataDir, { recursive: true });
+    const payload = seed();
+    payload.ledgerBaseline = { versionId: 'lv2_aaaaaaaaaaaa_00000002_2222222222222222', sha256: 'f'.repeat(64), label: '架空の最新固定版', cardIds: [] };
+    await writeFile(join(dataDir, 'state.json'), JSON.stringify({ revision: 7, payload }));
+    const origin = 'http://127.0.0.1:4420';
+    const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', ABKP_BIND_HOST: '127.0.0.1', LEDGER_V2_MOCK_PROVIDER: 'true', LEDGER_V2_MOCK_PROJECT_ID: 'demo', PORT: '4420', DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: dataDir, LEDGER_PROJECT_ID: 'demo', LEDGER_CATALOG_DIR: catalogDir }, stdio: 'pipe' });
+    let logs = '';
+    proc.stderr.on('data', bytes => { logs += bytes; });
+    t.after(async () => { proc.kill(); if (proc.exitCode === null) await new Promise(resolve => proc.once('exit', resolve)); await rm(dir, { recursive: true, force: true }); });
+    for (let i = 0; i < 80; i++) {
+        try { if ((await fetch(`${origin}/api/health`)).ok) break; } catch {}
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(origin);
+    await expect(page.getByLabel('台帳の日付', { exact: true })).toHaveValue('lv2_aaaaaaaaaaaa_00000002_2222222222222222');
+    await expect(page.getByText('最新版を表示', { exact: true })).toBeVisible();
+    await expect(page.getByText('架空の最新固定版', { exact: true })).toHaveCount(0);
+    assert.equal((await (await fetch(`${origin}/api/state`)).json()).revision, 7, 'defaulting to the original does not mutate the pinned baseline');
     assert.equal(logs, '');
 });

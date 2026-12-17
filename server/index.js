@@ -127,6 +127,28 @@ app.post('/api/v2/ledger-workspaces', async (req, res, next) => {
         res.set('Cache-Control', 'private, no-store').json(await work);
     } catch (error) { next(error); }
 });
+app.get('/api/v2/ledger-workspaces', async (req, res, next) => {
+    try {
+        if (!ledgerV2Api) throw Object.assign(new Error('台帳の版が見つかりません。'), { status: 404 });
+        const work = await queue.then(async () => ledgerV2Api.getWorkspace({ projectId: req.project, state: (await read(req.project)).payload, sourceVersionId: req.query.sourceVersionId }));
+        res.set('Cache-Control', 'private, no-store').json({ workspace: work });
+    } catch (error) { next(error); }
+});
+const workspaceCorrectionRequest = z.object({ text: z.string(), scope: z.string(), keywords: z.array(z.string()).optional(), reason: z.string() }).strict();
+app.put('/api/v2/ledger-workspaces/:workspaceId/entries/:directiveId', async (req, res, next) => {
+    try {
+        if (!ledgerV2Api) throw Object.assign(new Error('作業コピーが見つかりません。'), { status: 404 });
+        const correction = workspaceCorrectionRequest.parse(req.body);
+        const work = queue.then(async () => {
+            const record = await read(req.project);
+            const result = await ledgerV2Api.saveWorkspaceCorrection({ projectId: req.project, actor: req.actor, state: record.payload, workspaceId: req.params.workspaceId, directiveId: req.params.directiveId, correction });
+            record.revision++; await save(req.project, record);
+            return result;
+        });
+        queue = work.catch(() => { });
+        res.set('Cache-Control', 'private, no-store').json(await work);
+    } catch (error) { next(error); }
+});
 app.post('/api/profile/role', async (req, res, next) => {
     try {
         if (demo) return res.status(404).json({ error: 'パスキー接続時のみ変更できます。' });
