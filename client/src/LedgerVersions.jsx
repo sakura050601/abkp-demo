@@ -25,6 +25,7 @@ export default function LedgerVersions({
     const [workspaceCreated, setWorkspaceCreated] = useState(null), [diff, setDiff] = useState(null), [diffLoading, setDiffLoading] = useState(false), [diffError, setDiffError] = useState('');
     const [workspace, setWorkspace] = useState(null), [workspaceActive, setWorkspaceActive] = useState(false), [workspaceError, setWorkspaceError] = useState('');
     const [compareVersionId, setCompareVersionId] = useState('');
+    const [sourceFilter, setSourceFilter] = useState('all');
     const versionInfo = useRef(null);
     const current = useRef({ baseline, directiveIds });
     current.current = { baseline, directiveIds };
@@ -94,10 +95,12 @@ export default function LedgerVersions({
         setSnapshotLoading(true);
         const loadSnapshot = async () => {
             if (!catalog?.isV2) return request(`/ledger-versions/${encodeURIComponent(versionId)}`, { signal: controller.signal });
-            let page = await request(`/v2/ledger-versions/${encodeURIComponent(versionId)}?limit=1000`, { signal: controller.signal });
+            const filterQuery = sourceFilter === 'unclassified' ? '&classification=unclassified'
+                : sourceFilter.startsWith('source:') ? `&sourceProjectId=${encodeURIComponent(sourceFilter.slice(7))}` : '';
+            let page = await request(`/v2/ledger-versions/${encodeURIComponent(versionId)}?limit=1000${filterQuery}`, { signal: controller.signal });
             const directives = [...page.directives];
             while (page.nextCursor) {
-                page = await request(`/v2/ledger-versions/${encodeURIComponent(versionId)}?limit=1000&cursor=${encodeURIComponent(page.nextCursor)}`, { signal: controller.signal });
+                page = await request(`/v2/ledger-versions/${encodeURIComponent(versionId)}?limit=1000&cursor=${encodeURIComponent(page.nextCursor)}${filterQuery}`, { signal: controller.signal });
                 directives.push(...page.directives);
             }
             return { version: page.version, directives, v2: true };
@@ -106,7 +109,7 @@ export default function LedgerVersions({
             if (active) { setSnapshot(data); setSnapshotLoading(false); }
         }).catch(e => { if (active) { setSnapshotError(e.message); setSnapshotLoading(false); } });
         return () => { active = false; controller.abort(); };
-    }, [versionId, request, catalog?.isV2]);
+    }, [versionId, request, catalog?.isV2, sourceFilter]);
 
     useEffect(() => {
         let active = true;
@@ -123,7 +126,8 @@ export default function LedgerVersions({
     const sourceCards = useMemo(() => (snapshot?.directives || snapshot?.ledger.directives || []).map(directive => ({
         id: `source:${snapshot.version.id}:${directive.id}`, directive, title: directive.text,
         ledgerVersionId: snapshot.version.id, version: 1, versions: [], status: 'source', owner: null,
-        sourceCommit: snapshot.version.sourceCommit
+        sourceCommit: snapshot.version.sourceCommit,
+        sourceProjectId: directive.sourceProjectId, sourceProjectAttribution: directive.sourceProjectAttribution
     })), [snapshot]);
     const workspaceCards = useMemo(() => (workspace?.entries || []).map(entry => ({
         id: `workspace:${workspace.id}:${entry.directiveId}`, directive: entry.directive, title: entry.directive.text,
@@ -147,7 +151,7 @@ export default function LedgerVersions({
 
     function selectVersion(value) {
         if (versionInfo.current) versionInfo.current.open = false;
-        setSnapshot(null); setSnapshotError(''); setVersionId(value); setConfirming(false); setConfirmed(false);
+        setSnapshot(null); setSnapshotError(''); setVersionId(value); setConfirming(false); setConfirmed(false); setSourceFilter('all');
         if (value !== REGISTERED && directiveIds) clearFilter?.();
     }
     async function finalize() {
@@ -186,7 +190,9 @@ export default function LedgerVersions({
             {showRegistered && <option value={REGISTERED}>{baseline ? '登録済み知識（手動取込を含む）' : '登録済みの知識'}</option>}
         </select>
     </label>;
+    const sourceFilterControl = catalog?.isV2 && source && snapshot ? <label className="ledger-source-filter">来源项目<select aria-label="来源项目分类" value={sourceFilter} onChange={event => setSourceFilter(event.target.value)}><option value="all">全部来源</option>{(catalog.versions.find(version => version.id === versionId)?.sourceProjectIds || []).map(sourceProjectId => <option key={sourceProjectId} value={`source:${sourceProjectId}`}>{sourceProjectId}</option>)}<option value="unclassified">未分类</option></select></label> : null;
     const toolbarEnd = <div className="ledger-toolbar-actions">
+        {sourceFilterControl}
         {source && !loading && <span className="ledger-mode-chip" title={workspaceMode ? '修正は確認済み作業コピー内に保存されます。' : '取得元の台帳は閲覧のみです。'}>{workspaceMode ? '作業コピーを編集中' : latest ? '最新版を表示' : '過去の版を表示'}</span>}
         {source && workspace && !workspaceMode && <button className="secondary" onClick={() => setWorkspaceActive(true)}>この版の作業コピーを開く</button>}
         {workspaceMode && <button className="secondary" onClick={() => setWorkspaceActive(false)}>原本に戻る</button>}

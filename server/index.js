@@ -116,7 +116,7 @@ app.get('/api/v2/ledger-versions', async (req, res, next) => {
 app.get('/api/v2/ledger-versions/:versionId', async (req, res, next) => {
     try {
         if (!ledgerV2Api) throw Object.assign(new Error('台帳の版が見つかりません。'), { status: 404 });
-        const result = await ledgerV2Api.get(req.project, req.params.versionId, { cursor: req.query.cursor, limit: req.query.limit });
+        const result = await ledgerV2Api.get(req.project, req.params.versionId, { cursor: req.query.cursor, limit: req.query.limit, sourceProjectId: req.query.sourceProjectId, classification: req.query.classification });
         res.set('Cache-Control', 'private, no-store').json(result);
     } catch (error) { next(error); }
 });

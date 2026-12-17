@@ -142,8 +142,7 @@ function normalizeLedgerProjectMap(sourceToInternalProject) {
     if (new Set(entries.map(([source]) => source)).size !== entries.length) throw new Error('The local v2 project mapping has duplicate source IDs');
     const targets = new Map();
     for (const [source, target] of entries) targets.set(target, [...(targets.get(target) || []), source]);
-    if ([...targets.values()].some(sources => sources.length !== 1)) throw new Error('The local v2 project mapping is ambiguous');
-    return new Map(entries.map(([source, target]) => [target, source]));
+    return new Map([...targets].map(([target, sources]) => [target, new Set(sources)]));
 }
 
 /** Read-only filesystem provider for an explicitly mapped local v2 catalog. */
@@ -211,7 +210,7 @@ export function createLocalLedgerV2Provider({ directory, sourceToInternalProject
         async getProject(projectId) {
             if (!internalToSource.has(projectId)) return null;
             const project = (await readManifest())?.projects.find(item => item.projectId === projectId);
-            return project ? { ...project, versions: structuredClone(project.versions) } : null;
+            return project ? { ...project, authorizedSourceProjectIds: [...internalToSource.get(projectId)], versions: structuredClone(project.versions) } : null;
         },
         async getVersion(projectId, versionId) {
             const loaded = await loadVersion(projectId, versionId);
@@ -244,12 +243,13 @@ export function createLocalLedgerV2Provider({ directory, sourceToInternalProject
 }
 
 const cursorEncode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-function cursorDecode(value, versionId) {
+function cursorDecode(value, versionId, filter = {}) {
     if (!value) return 0;
     try {
         if (!/^[A-Za-z0-9_-]{1,256}$/.test(value)) throw new Error();
         const decoded = JSON.parse(Buffer.from(value, 'base64url').toString('utf8'));
-        if (!Number.isSafeInteger(decoded.offset) || decoded.offset < 0 || (versionId ? decoded.versionId !== versionId : decoded.versionId !== undefined)) throw new Error();
+        if (!Number.isSafeInteger(decoded.offset) || decoded.offset < 0 || (versionId ? decoded.versionId !== versionId : decoded.versionId !== undefined)
+            || versionId && (decoded.sourceProjectId !== filter.sourceProjectId || decoded.classification !== filter.classification)) throw new Error();
         return decoded.offset;
     } catch { fail('カーソルが正しくありません。', 400); }
 }
@@ -257,6 +257,18 @@ function cursorDecode(value, versionId) {
 // API seam over a validated v2 provider. The provider owns manifest, snapshot,
 // and diff validation; this layer scopes every operation to authenticated project.
 export function createLedgerV2Api({ provider, now = () => new Date().toISOString(), id = () => `workspace-${randomUUID()}` }) {
+    const projectDirectives = async (projectId, versionId, project = null) => {
+        const loaded = await provider.getVersion(projectId, versionId);
+        if (!loaded) return null;
+        const allowed = new Set(project?.authorizedSourceProjectIds || []);
+        const directives = loaded.directives.map(directive => {
+            const sourceProjectId = typeof directive.sourceProjectId === 'string' && allowed.has(directive.sourceProjectId) ? directive.sourceProjectId : null;
+            const sourceProjectAttribution = sourceProjectId && ['source', 'inferred'].includes(directive.sourceProjectAttribution)
+                ? directive.sourceProjectAttribution : 'unclassified';
+            return { ...directive, sourceProjectId, sourceProjectAttribution };
+        });
+        return { ...loaded, directives };
+    };
     return {
         async list(projectId, { limit = 50, cursor } = {}) {
             const parsedLimit = Number(limit);
@@ -265,28 +277,45 @@ export function createLedgerV2Api({ provider, now = () => new Date().toISOString
             const project = await provider.getProject(projectId);
             if (!project) return { schemaVersion: 2, latestVersionId: null, versions: [], nextCursor: null };
             const selected = project.versions.slice(offset, offset + parsedLimit);
+            const versions = await Promise.all(selected.map(async version => {
+                const loaded = await projectDirectives(projectId, version.id, project);
+                const sourceProjectIds = [...new Set((loaded?.directives || []).filter(item => item.sourceProjectId).map(item => item.sourceProjectId))].sort();
+                const unclassifiedCount = (loaded?.directives || []).filter(item => item.sourceProjectAttribution === 'unclassified').length;
+                const { id, sequence, capturedAt, sourceCommit, directiveCount, bytes, contentSha256 } = version;
+                return { id, sequence, capturedAt, sourceCommit, directiveCount, bytes, contentSha256, sourceProjectIds, unclassifiedCount };
+            }));
             const nextOffset = offset + selected.length;
             return {
                 schemaVersion: 2,
                 latestVersionId: project.latestVersionId,
-                versions: selected.map(({ id, sequence, capturedAt, sourceCommit, directiveCount, bytes, contentSha256 }) => ({ id, sequence, capturedAt, sourceCommit, directiveCount, bytes, contentSha256 })),
+                authorizedSourceProjectIds: [...(project.authorizedSourceProjectIds || [])].sort(),
+                versions,
                 nextCursor: nextOffset < project.versions.length ? cursorEncode({ offset: nextOffset }) : null
             };
         },
-        async get(projectId, versionId, { cursor, limit = 200 } = {}) {
+        async get(projectId, versionId, { cursor, limit = 200, sourceProjectId, classification } = {}) {
             if (!v2VersionId.test(versionId || '')) fail('台帳の版が見つかりません。', 404);
             const parsedLimit = Number(limit);
             if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 1000) fail('limit は1から1000で指定してください。', 400);
-            const version = await provider.getVersion(projectId, versionId);
+            const project = await provider.getProject(projectId);
+            const version = await projectDirectives(projectId, versionId, project);
             if (!version) fail('台帳の版が見つかりません。', 404);
-            const offset = cursorDecode(cursor, versionId);
-            const directives = version.directives.slice(offset, offset + parsedLimit);
+            const allowed = new Set(project?.authorizedSourceProjectIds || []);
+            if (sourceProjectId !== undefined && (typeof sourceProjectId !== 'string' || !allowed.has(sourceProjectId))) fail('台帳の版が見つかりません。', 404);
+            if (classification !== undefined && classification !== 'unclassified') fail('分類フィルターが正しくありません。', 400);
+            if (sourceProjectId !== undefined && classification !== undefined) fail('分類フィルターが正しくありません。', 400);
+            const filter = sourceProjectId ? { sourceProjectId } : classification ? { classification } : {};
+            const offset = cursorDecode(cursor, versionId, filter);
+            const filtered = version.directives.filter(directive => sourceProjectId !== undefined
+                ? directive.sourceProjectId === sourceProjectId
+                : classification === 'unclassified' ? directive.sourceProjectAttribution === 'unclassified' : true);
+            const directives = filtered.slice(offset, offset + parsedLimit);
             const nextOffset = offset + directives.length;
             const { id, sequence, capturedAt, sourceCommit, sourceBlobSha, contentSha256, sha256, directiveCount, bytes } = version.version;
             return {
                 version: { id, sequence, capturedAt, sourceCommit, ...(sourceBlobSha ? { sourceBlobSha } : {}), contentSha256, sha256, directiveCount, bytes },
                 directives,
-                nextCursor: nextOffset < version.directives.length ? cursorEncode({ versionId, offset: nextOffset }) : null
+                nextCursor: nextOffset < filtered.length ? cursorEncode({ versionId, offset: nextOffset, ...filter }) : null
             };
         },
         async diff(projectId, fromVersionId, toVersionId) {
@@ -338,7 +367,7 @@ export function createLedgerV2Api({ provider, now = () => new Date().toISOString
 
 // Fictional integration provider for local tests only; production has no mapping
 // or v2 provider until the approved mapping and Worker A implementation land.
-export function createMockLedgerV2Provider({ projectId = 'fictional-project-a', directiveCount = 2 } = {}) {
+export function createMockLedgerV2Provider({ projectId = 'fictional-project-a', directiveCount = 2, sourceProjectIds = ['fictional-source-a', 'fictional-source-b'] } = {}) {
     const versions = [1, 2].map(sequence => {
         const hash = sequence === 1 ? '1'.repeat(16) : '2'.repeat(16);
         return {
@@ -357,13 +386,17 @@ export function createMockLedgerV2Provider({ projectId = 'fictional-project-a', 
             : { id: 'fixture-new', kind: 'require', text: '架空の新指示。', scope: '試験範囲', source: 'fixture', topics: ['sample'] },
         ...Array.from({ length: Math.max(0, directiveCount - 2) }, (_, index) => ({ id: `fixture-capacity-${String(index + 1).padStart(4, '0')}`, kind: 'fact', text: `架空の容量試験指示 ${index + 1}。`, scope: '架空の試験範囲', source: 'fixture', topics: ['sample'] }))
     ];
-    const project = { projectId, mappingRevision: '9'.repeat(64), latestVersionId: versions[1].id, versions: [...versions].reverse() };
+    const project = { projectId, mappingRevision: '9'.repeat(64), latestVersionId: versions[1].id, authorizedSourceProjectIds: sourceProjectIds, versions: [...versions].reverse() };
     return {
         async getProject(id) { return id === projectId ? project : null; },
         async getVersion(id, versionId) {
             const version = project.versions.find(item => item.id === versionId);
             if (!version || id !== projectId) return null;
-            const directives = records(version.sequence);
+            const directives = records(version.sequence).map((record, index) => ({
+                ...record,
+                sourceProjectId: index % 3 === 2 ? null : sourceProjectIds[index % sourceProjectIds.length],
+                sourceProjectAttribution: index % 3 === 2 ? 'unclassified' : version.sequence === 1 ? 'inferred' : 'source'
+            }));
             return { version: { ...version, snapshotKey: undefined }, directives, recordHashes: Object.fromEntries(directives.map(record => [record.id, '8'.repeat(64)])) };
         },
         async getDiff(id, fromVersionId, toVersionId) {

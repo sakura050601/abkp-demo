@@ -68,12 +68,15 @@ test('captured versions expose their capture time and sequence without relabelin
 });
 
 test('v2 API seam paginates validated provider data and scopes every lookup to the authorized project', async () => {
-    const provider = createMockLedgerV2Provider();
+    const provider = createMockLedgerV2Provider({ directiveCount: 3 });
     let nextWorkspaceId = 0;
     const api = createLedgerV2Api({ provider, now: () => '2026-01-03T00:00:00.000Z', id: () => `workspace-fictional-00${++nextWorkspaceId}` });
     const list = await api.list('fictional-project-a', { limit: 1 });
     assert.equal(list.schemaVersion, 2);
     assert.equal(list.versions.length, 1);
+    assert.deepEqual(list.authorizedSourceProjectIds, ['fictional-source-a', 'fictional-source-b']);
+    assert.deepEqual(list.versions[0].sourceProjectIds, ['fictional-source-a', 'fictional-source-b']);
+    assert.equal(list.versions[0].unclassifiedCount, 1);
     assert.ok(list.nextCursor);
     const next = await api.list('fictional-project-a', { limit: 1, cursor: list.nextCursor });
     assert.equal(next.versions[0].sequence, 1);
@@ -86,11 +89,25 @@ test('v2 API seam paginates validated provider data and scopes every lookup to t
     await assert.rejects(api.list('fictional-project-a', { cursor: 'not a cursor' }), { status: 400 });
     const detail = await api.get('fictional-project-a', list.versions[0].id, { limit: 1 });
     assert.equal(detail.directives.length, 1);
+    assert.equal(detail.directives[0].sourceProjectId, 'fictional-source-a');
+    assert.equal(detail.directives[0].sourceProjectAttribution, 'source');
     assert.ok(detail.nextCursor);
     assert.equal(Object.hasOwn(detail.version, 'snapshotKey'), false);
     const page2 = await api.get('fictional-project-a', list.versions[0].id, { limit: 1, cursor: detail.nextCursor });
     assert.equal(page2.directives.length, 1);
-    assert.equal(page2.nextCursor, null);
+    assert.ok(page2.nextCursor);
+    const page3 = await api.get('fictional-project-a', list.versions[0].id, { limit: 1, cursor: page2.nextCursor });
+    assert.equal(page3.directives.length, 1);
+    assert.equal(page3.nextCursor, null);
+    const inferred = await api.get('fictional-project-a', next.versions[0].id, { limit: 10, sourceProjectId: 'fictional-source-a' });
+    assert.equal(inferred.directives[0].sourceProjectAttribution, 'inferred');
+    assert.equal(inferred.directives.every(record => record.sourceProjectId === 'fictional-source-a'), true);
+    const unclassified = await api.get('fictional-project-a', list.versions[0].id, { limit: 10, classification: 'unclassified' });
+    assert.equal(unclassified.directives.length, 1);
+    assert.equal(unclassified.directives[0].sourceProjectId, null);
+    assert.equal(unclassified.directives[0].sourceProjectAttribution, 'unclassified');
+    await assert.rejects(api.get('fictional-project-a', list.versions[0].id, { sourceProjectId: 'not-approved' }), { status: 404 });
+    await assert.rejects(api.get('fictional-project-a', list.versions[0].id, { classification: 'unclassified', cursor: detail.nextCursor }), { status: 400 });
     assert.ok((await api.diff('fictional-project-a', next.versions[0].id, list.versions[0].id)).counts.added === 1);
     await assert.rejects(api.get('fictional-project-b', list.versions[0].id), { status: 404 });
 
@@ -170,6 +187,11 @@ test('HTTP dated browsing is automatic; final approval copy stays pinned while s
     assert.equal((await request('/v2/ledger-versions?limit=101', tokens.author)).status, 400);
     const v2VersionId = v2Listing.data.versions[0].id;
     assert.equal((await request(`/v2/ledger-versions/${v2VersionId}?limit=1`, tokens.author)).data.directives.length, 1);
+    const sourceFiltered = await request(`/v2/ledger-versions/${v2VersionId}?sourceProjectId=fictional-source-a`, tokens.author);
+    assert.equal(sourceFiltered.status, 200);
+    assert.equal(sourceFiltered.data.directives.length, 1);
+    assert.equal(sourceFiltered.data.directives[0].sourceProjectAttribution, 'source');
+    assert.equal((await request(`/v2/ledger-versions/${v2VersionId}?sourceProjectId=not-approved`, tokens.author)).status, 404);
     assert.equal((await request('/v2/ledger-diffs?fromVersionId=bad&toVersionId=bad', tokens.author)).status, 400);
     assert.equal((await request('/v2/ledger-diffs?fromVersionId=lv2_aaaaaaaaaaaa_00000009_9999999999999999&toVersionId=lv2_aaaaaaaaaaaa_00000010_9999999999999999', tokens.author)).status, 404);
     assert.deepEqual(await state(), initial, 'browsing must not import or change approval state');

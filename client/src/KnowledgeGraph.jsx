@@ -763,6 +763,7 @@ export default function KnowledgeGraph({
                 <dd>{card.directive.scope}</dd>
                 <dt>出典</dt>
                 <dd>{card.directive.source}</dd>
+                {card.sourceProjectAttribution && <><dt>来源项目</dt><dd>{card.sourceProjectAttribution === 'unclassified' || !card.sourceProjectId ? '未分类' : `${card.sourceProjectId}（${card.sourceProjectAttribution === 'inferred' ? '推断' : '来源'}）`}</dd></>}
                 {card.ledgerVersionId && <><dt>台帳版</dt><dd>{card.ledgerVersionId}</dd>{card.sourceCommit && <><dt>取得元 commit</dt><dd>{card.sourceCommit}</dd></>}{card.sourceRecordSha256 && <><dt>原本 record hash</dt><dd>{card.sourceRecordSha256}</dd></>}{card.workspaceId && <><dt>作業コピー</dt><dd>{card.workspaceId}</dd></>}</>}
               </dl>
               {card.pendingCorrection && (

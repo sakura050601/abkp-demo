@@ -108,7 +108,30 @@ test('v2 mock browser switches versions, displays diff, and creates an isolated 
     await page.goto(origin);
     await expect(page.getByLabel('台帳の日付', { exact: true })).toHaveValue('lv2_aaaaaaaaaaaa_00000002_2222222222222222');
     await expect(page.locator('.network-result')).toHaveCount(20);
+    const sourceFilter = page.getByLabel('来源项目分类', { exact: true });
+    await expect(sourceFilter.locator('option')).toHaveCount(4);
+    await Promise.all([
+        page.waitForResponse(response => response.url().includes('sourceProjectId=fictional-source-a') && response.ok()),
+        sourceFilter.selectOption('source:fictional-source-a')
+    ]);
+    await page.locator('.network-result > button').first().click();
+    await expect(page.getByText('fictional-source-a（来源）', { exact: true })).toBeVisible();
+    await Promise.all([
+        page.waitForResponse(response => response.url().includes('classification=unclassified') && response.ok()),
+        sourceFilter.selectOption('unclassified')
+    ]);
+    await expect(page.getByText('架空の容量試験指示 1。', { exact: true })).toBeVisible();
+    assert.ok(await page.locator('.network-result > button').count() > 0, 'unclassified filter leaves matching synthetic entries visible');
+    await sourceFilter.selectOption('all');
     await expect(page.getByRole('region', { name: '知識ネットワーク図', exact: true })).toBeVisible();
+    await Promise.all([
+        page.waitForResponse(response => response.url().includes('/lv2_aaaaaaaaaaaa_00000001_1111111111111111?') && response.ok()),
+        page.getByLabel('台帳の日付', { exact: true }).selectOption('lv2_aaaaaaaaaaaa_00000001_1111111111111111')
+    ]);
+    await page.locator('.network-result > button').first().click();
+    await expect(page.getByText('fictional-source-a（推断）', { exact: true })).toBeVisible();
+    await page.getByLabel('台帳の日付', { exact: true }).selectOption('lv2_aaaaaaaaaaaa_00000002_2222222222222222');
+    await expect(page.getByText('最新版を表示', { exact: true })).toBeVisible();
     await page.getByLabel('差分の比較元', { exact: true }).selectOption('lv2_aaaaaaaaaaaa_00000001_1111111111111111');
     await page.getByRole('button', { name: '差分を表示', exact: true }).click();
     await expect(page.getByText('追加 1 · 削除 1 · 変更 0 · 変更なし 1', { exact: true })).toBeVisible();

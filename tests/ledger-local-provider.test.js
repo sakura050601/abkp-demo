@@ -50,17 +50,17 @@ async function writeV2Fixture(root, { projectId, sourceProjectId, directiveCount
     return { projectId, mappingRevision: 'd'.repeat(64), latestVersionId: versions[0].id, versions };
 }
 
-test('local v2 provider requires explicit unambiguous mapping and isolates mapped project reads', async t => {
+test('local v2 provider requires explicit source mapping, permits approved sources to share an internal project, and isolates reads', async t => {
     assert.throws(() => createLocalLedgerV2Provider({ directory: '/synthetic/only', sourceToInternalProject: [] }), /mapping/i);
     assert.throws(() => createLocalLedgerV2Provider({ directory: '/synthetic/only', sourceToInternalProject: [
         { sourceProjectId: 'source-a', internalProjectId: 'internal-a' },
-        { sourceProjectId: 'source-b', internalProjectId: 'internal-a' }
-    ] }), /ambiguous/i);
+        { sourceProjectId: 'source-a', internalProjectId: 'internal-b' }
+    ] }), /duplicate source/i);
 
     const directory = await mkdtemp(join(tmpdir(), 'ledger-v2-local-provider-'));
     t.after(() => rm(directory, { recursive: true, force: true }));
     const projectA = await writeV2Fixture(directory, { projectId: 'internal-a', sourceProjectId: 'source-a' });
-    const projectB = await writeV2Fixture(directory, { projectId: 'internal-b', sourceProjectId: 'source-b', directiveCount: 2 });
+    const projectB = await writeV2Fixture(directory, { projectId: 'internal-b', sourceProjectId: 'source-c', directiveCount: 2 });
     const manifest = {
         schemaVersion: 2, catalogHash: '0'.repeat(64),
         source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'synthetic-fixture', commitSha: 'b'.repeat(40), blobSha: 'c'.repeat(40), fetchedAt: '2026-02-03T00:00:00.000Z' },
@@ -73,7 +73,8 @@ test('local v2 provider requires explicit unambiguous mapping and isolates mappe
     await writeFile(join(directory, 'index.json'), indexBytes);
     const mappings = [
         { sourceProjectId: 'source-a', internalProjectId: 'internal-a' },
-        { sourceProjectId: 'source-b', internalProjectId: 'internal-b' }
+        { sourceProjectId: 'source-b', internalProjectId: 'internal-a' },
+        { sourceProjectId: 'source-c', internalProjectId: 'internal-b' }
     ];
     const provider = createLocalLedgerV2Provider({ directory, sourceToInternalProject: mappings });
     const api = createLedgerV2Api({ provider, now: () => '2026-02-04T00:00:00.000Z', id: (() => { let id = 0; return () => `workspace-local-${++id}`; })() });
@@ -81,6 +82,10 @@ test('local v2 provider requires explicit unambiguous mapping and isolates mappe
     const listingA = await api.list('internal-a', { limit: 100 });
     assert.equal(listingA.latestVersionId, projectA.latestVersionId, 'latest original is from the explicitly mapped project');
     assert.equal(listingA.versions.length, 2);
+    assert.deepEqual(listingA.authorizedSourceProjectIds, ['source-a', 'source-b']);
+    const unclassifiedHistory = await api.get('internal-a', projectA.latestVersionId, { limit: 1 });
+    assert.equal(unclassifiedHistory.directives[0].sourceProjectId, null, 'missing sidecar/source projection remains unclassified instead of guessing');
+    assert.equal(unclassifiedHistory.directives[0].sourceProjectAttribution, 'unclassified');
     assert.deepEqual(await api.list('unmapped-project'), { schemaVersion: 2, latestVersionId: null, versions: [], nextCursor: null });
     assert.notEqual((await api.list('internal-b')).versions[0].id, listingA.versions[0].id, 'a request for another internal project gets only its own history');
     await assert.rejects(api.get('internal-b', projectA.latestVersionId), { status: 404 });
