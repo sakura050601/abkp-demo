@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { writeCatalogFixture } from './ledger-fixtures.js';
-import { seed } from '../shared/domain.js';
+import { emptyState, apply, demoUsers, seed } from '../shared/domain.js';
 
 test('one compact graph prioritizes ledger content, switches history and keeps approval separate', { timeout: 60000 }, async t => {
     const dir = await mkdtemp(join(tmpdir(), 'ledger-browser-'));
@@ -258,6 +258,18 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     const page = await browser.newPage();
     const workspaces = [];
     const workspaceReads = [];
+    const state = emptyState();
+    const user = demoUsers[0];
+    let revision = 0;
+    apply(state, user, demoUsers, 'import_directives', { ledger: JSON.stringify({ directives: [latestDirectives[0]] }), consent: true });
+    await page.route('**/api/state', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ revision, payload: state, user, users: demoUsers, mode: 'demo' }) }));
+    await page.route('**/api/commands', async route => {
+        const body = route.request().postDataJSON();
+        if (body.revision !== revision) return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'stale revision' }) });
+        const id = apply(state, user, demoUsers, body.command, body.payload);
+        revision++;
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ id }) });
+    });
     await page.route('**/api/local-preview/ledger-versions**', async route => {
         const url = new URL(route.request().url());
         const versionId = url.pathname.split('/').at(-1);
@@ -288,7 +300,12 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
             const correction = request.postDataJSON(), workspaceId = url.pathname.split('/')[4], directiveId = url.pathname.split('/').at(-1), workspace = workspaces.find(item => item.id === workspaceId), entry = workspace?.entries.find(item => item.directiveId === directiveId);
             assert.ok(entry, 'the correction path is scoped to the selected workspace record');
             entry.pendingCorrection = { directive: { ...entry.directive, text: correction.text, scope: correction.scope, topics: correction.keywords }, reason: correction.reason, actorId: 'fictional-designer' };
-            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId: workspace.sourceVersionId, directiveId, state: 'draft', pendingCorrection: entry.pendingCorrection }) });
+            const card = state.cards.find(item => item.directive.id === directiveId);
+            assert.ok(card, 'the synthetic approval task is linked to the selected workspace record');
+            apply(state, user, demoUsers, 'correct', { id: card.id, version: card.version, text: correction.text, scope: correction.scope, keywords: correction.keywords, reason: correction.reason });
+            entry.approvalCardId = card.id;
+            revision++;
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId: workspace.sourceVersionId, directiveId, state: 'draft', pendingCorrection: entry.pendingCorrection, cardId: card.id }) });
         }
         const sourceVersionId = url.searchParams.get('sourceVersionId'), sourceProjectId = url.searchParams.get('sourceProjectId'), directiveId = url.searchParams.get('directiveId');
         workspaceReads.push({ sourceVersionId, sourceProjectId, directiveId });
@@ -310,8 +327,12 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await page.getByLabel('修正後の指示').fill('Synthetic correction saved only to the selected latest workspace.');
     await page.getByLabel('適用範囲').fill('Synthetic correction scope');
     await page.getByLabel('修正理由').fill('Synthetic version isolation browser test.');
-    await page.getByRole('button', { name: '作業コピーに保存', exact: true }).click();
-    await expect(page.getByText('修正案があります。上の本文は反映前の内容です。最終承認後に更新されます。', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toBeEnabled();
+    await page.getByRole('button', { name: '保存して承認タスクを開く', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '承認経路を設定して申請', exact: true })).toBeVisible();
+    await expect(page.locator('.correction-preview')).toContainText('Synthetic correction saved only in the selected latest workspace.');
+    await expect(page.getByRole('button', { name: '申請', exact: true })).toBeEnabled();
+    assert.equal(state.cards[0].status, 'draft', 'opening the approval task does not submit or approve the correction');
     const latestWorkspace = workspaces.find(item => item.sourceVersionId === latestId);
     assert.equal(latestWorkspace.entries.length, 1, 'a correction workspace contains only its selected record');
     assert.equal(latestWorkspace.directiveId, 'fixture-local-latest-a');
@@ -319,6 +340,8 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     assert.equal(latestWorkspace.entries[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');
     assert.equal(latestDirectives[1].text, 'Synthetic latest source B record.', 'a correction for one record does not affect other records');
     assert.deepEqual(workspaceReads.at(-1), { sourceVersionId: latestId, sourceProjectId: 'fictional-source-a', directiveId: 'fixture-local-latest-a' }, 'saving refreshes only the scoped latest-version correction workspace');
+    await page.getByRole('navigation').getByRole('button', { name: '知識ネットワーク', exact: true }).click();
+    await expect(versionSelect).toHaveValue(latestId);
     const sourceFilter = page.getByLabel('来源项目分类', { exact: true });
     await sourceFilter.selectOption('source:fictional-source-a');
     await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
