@@ -252,10 +252,14 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch } = {})
             return { memoryId: id, cardId: memory.cardId, directiveId: memory.directiveId, label: memory.label, excerpt: evidenceText(memory.text, 700), source: memory.source, status: memory.status, version: memory.version, truncated: memory.truncated, excerptTruncated: memory.truncated || memory.text.length > 700 };
         });
         const { evidenceIds, ...opinion } = answer;
-        return { runId: randomUUID(), method: input.method, model: provider.model, generatedAt: new Date().toISOString(), baseVersion: input.version, contextHash: context.fingerprint, cacheHit: false, advisory: true, implementation: 'lightweight', ...opinion, evidence, trace, usage: { calls, elapsedMs: Date.now() - started, ...(modelSteps.length ? { modelSteps } : {}) } };
+        return { runId: randomUUID(), method: input.method, model: provider.model, generatedAt: new Date().toISOString(), baseVersion: input.version, contextHash: context.fingerprint, cacheHit: false, advisory: true, implementation: 'lightweight', ...(context.localScope || {}), ...opinion, evidence, trace, usage: { calls, elapsedMs: Date.now() - started, ...(modelSteps.length ? { modelSteps } : {}) } };
     }
     return {
         config,
+        executeContext({ context, signal }) {
+            const boundedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(provider.limits.runTimeoutMs)]) : AbortSignal.timeout(provider.limits.runTimeoutMs);
+            return execute(context, boundedSignal);
+        },
         async run({ project, actor, record, input, signal }) {
             const context = prepareAdviceContext(record, input, actor);
             if (!provider.enabled) fail(provider.reason, 503);
@@ -302,15 +306,12 @@ export function installAgentAdvice(app, { read, service = createAgentAdvice() })
 // Its complete scope is supplied explicitly and revalidated against the
 // authenticated project's immutable source snapshot on every request.
 export function createLocalLedgerAgentAdvice({ ledgerApi, env = process.env, fetchImpl = fetch } = {}) {
-    const provider = createAgentProvider({ env, fetchImpl });
-    const config = () => ({ enabled: provider.enabled, reason: provider.reason, model: provider.model,
-        methods: ADVICE_METHODS, implementation: 'lightweight', executionMode: provider.limits.executionMode,
-        requestTimeoutMs: provider.limits.requestTimeoutMs });
+    const engine = createAgentAdvice({ env, fetchImpl });
     return {
-        config,
+        config: engine.config,
         async run({ project, actor, input: rawInput, signal }) {
             const input = localLedgerAdviceInputSchema.parse(rawInput);
-            if (!provider.enabled) fail(provider.reason, 503);
+            if (!engine.config().enabled) fail(engine.config().reason, 503);
             const page = await ledgerApi.get(project, input.ledgerVersionId, { limit: 1000, sourceProjectId: input.sourceProjectId });
             const directives = [...page.directives];
             let cursor = page.nextCursor;
@@ -322,27 +323,22 @@ export function createLocalLedgerAgentAdvice({ ledgerApi, env = process.env, fet
             const target = byId.get(input.directiveId);
             if (!target || target.sourceProjectId !== input.sourceProjectId || target.sourceProjectAttribution !== 'source') fail('台帳の版が見つかりません。', 404);
             if (input.relatedDirectiveIds.some(id => !byId.has(id)) || input.relatedDirectiveIds.includes(input.directiveId)) fail('比較対象は同じ台帳版と来源プロジェクトから選択してください。', 400);
-            const evidenceItems = [target, ...input.relatedDirectiveIds.map(id => byId.get(id))];
-            const evidenceIds = new Set(evidenceItems.map(item => item.id));
-            const memories = evidenceItems.map((item, index) => ({ memoryId: `source:${item.id}`, directiveId: item.id, text: evidenceText(item.text, 12000), scope: short(item.scope, 500), keywords: Array.isArray(item.topics) ? item.topics.slice(0, 30) : [], source: short(item.source, 1500), truncated: item.text.length > 12000, version: 1, kind: 'source' }));
-            const context = { stage: input.method, target: { memoryId: memories[0].memoryId, directiveId: target.id }, draft: input.draft, question: input.question,
-                ledgerScope: { ledgerVersionId: input.ledgerVersionId, sourceProjectId: input.sourceProjectId }, memories };
-            const started = Date.now();
-            const answer = parseModel(answerSchema, await provider.json(commonPrompt + finalFormat, context, { signal }));
-            if (answer.evidenceIds.some(id => !evidenceIds.has(id.replace(/^source:/, '')) || !memories.some(memory => memory.memoryId === id))) fail('模型が参照できない根拠を指定したため、参考案を表示できませんでした。', 502);
-            if (['insufficient', 'consistent'].includes(answer.classification) && answer.proposal) fail('確定できない参考案に修正文が含まれたため、表示を保留しました。', 502);
-            if (answer.proposal && !answer.proposal.reason.trim()) fail('修正理由がないため、参考案を表示できませんでした。', 502);
-            const evidence = [...new Set(answer.evidenceIds)].map(id => {
-                const memory = memories.find(item => item.memoryId === id);
-                return { memoryId: id, directiveId: memory.directiveId, label: memory.directiveId, excerpt: evidenceText(memory.text, 700), source: memory.source, status: 'source', version: 1, truncated: memory.truncated, excerptTruncated: memory.truncated || memory.text.length > 700 };
-            });
-            const { evidenceIds: ignored, ...opinion } = answer;
-            return { runId: randomUUID(), method: input.method, model: provider.model, generatedAt: new Date().toISOString(), baseVersion: input.version,
-                ledgerVersionId: input.ledgerVersionId, sourceProjectId: input.sourceProjectId, directiveId: input.directiveId,
-                contextHash: digest(context), cacheHit: false, advisory: true, implementation: 'lightweight', ...opinion, evidence,
-                trace: [{ step: 'context', label: '対象と根拠の範囲', detail: `選択した台帳版・来源プロジェクト内の ${memories.length} 件のみ参照しました。`, ids: memories.map(item => item.memoryId) },
-                    { step: 'proposal', label: '参考案を作成', detail: '表示だけでは台帳・草稿・承認状態は変わりません。', ids: evidence.map(item => item.memoryId) }],
-                usage: { calls: 1, elapsedMs: Date.now() - started } };
+            const query = tokens([input.draft.text, input.draft.scope, ...input.draft.keywords, input.question].join(' '));
+            const memories = directives.map(item => ({ memoryId: `source:${item.id}`, cardId: `source:${input.ledgerVersionId}:${input.sourceProjectId}:${item.id}`,
+                directiveId: item.id, version: 1, kind: 'current', label: `${item.id} · 原本`, text: evidenceText(item.text, item.id === input.directiveId ? 12000 : 5000),
+                truncated: item.text.length > (item.id === input.directiveId ? 12000 : 5000), scope: short(item.scope, 500), keywords: Array.isArray(item.topics) ? item.topics.slice(0, 30) : [],
+                note: '', source: short(item.source, 1500), status: 'source', timestamp: '', reason: '', importance: 0.6 }));
+            const targetMemory = memories.find(memory => memory.directiveId === input.directiveId);
+            const pinned = [targetMemory, ...input.relatedDirectiveIds.map(id => memories.find(memory => memory.directiveId === id))];
+            const scored = memories.map(memory => {
+                const rel = relevance(query, [memory.text, memory.scope, ...memory.keywords].join(' '));
+                const score = 0.65 * rel + 0.2 * memory.importance;
+                return { ...memory, score: { relevance: +rel.toFixed(3), recency: 0, importance: memory.importance, total: +score.toFixed(3) } };
+            }).sort((a, b) => b.score.total - a.score.total || a.directiveId.localeCompare(b.directiveId));
+            const context = { input: { ...input, relatedCardIds: input.relatedDirectiveIds }, card: targetMemory, target: targetMemory,
+                scope: `ledger:${input.ledgerVersionId}:source:${input.sourceProjectId}`, memories, pinned, scored,
+                fingerprint: digest({ input, memories }), localScope: { ledgerVersionId: input.ledgerVersionId, sourceProjectId: input.sourceProjectId, directiveId: input.directiveId } };
+            return engine.executeContext({ context, signal });
         }
     };
 }

@@ -14,13 +14,14 @@ const versionId = `localpv_${'a'.repeat(64)}`;
 const rows = [
     { id: 'dir-0001', kind: 'require', text: 'Synthetic target instruction.', scope: 'Synthetic assembly', topics: ['synthetic'], source: 'Fixture A', project_id: 'source-a' },
     { id: 'dir-0002', kind: 'require', text: 'Synthetic comparison instruction.', scope: 'Synthetic assembly', topics: ['synthetic'], source: 'Fixture B', project_id: 'source-a' },
+    { id: 'dir-0004', kind: 'require', text: 'Synthetic archive instruction for retrieval.', scope: 'Synthetic archive', topics: ['archive'], source: 'Fixture D', project_id: 'source-a' },
     { id: 'dir-0003', kind: 'require', text: 'Other authorized source instruction.', scope: 'Other', topics: [], source: 'Fixture C', project_id: 'source-b' }
 ];
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]` : value && typeof value === 'object'
     ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
 const sha = value => createHash('sha256').update(value).digest('hex');
 
-async function start(t) {
+async function start(t, responder = null) {
     const dataDir = await mkdtemp(join(tmpdir(), 'agent-advice-local-preview-'));
     const snapshotsDir = join(dataDir, 'snapshots');
     await mkdir(snapshotsDir);
@@ -45,7 +46,7 @@ async function start(t) {
         calls++;
         const payload = JSON.parse(options.body);
         const context = JSON.parse(payload.messages[1].content);
-        const answer = { classification: 'insufficient', summary: 'Synthetic evidence is insufficient.', proposal: null,
+        const answer = responder ? await responder(payload, context, calls) : { classification: 'insufficient', summary: 'Synthetic evidence is insufficient.', proposal: null,
             evidenceIds: [context.memories[0].memoryId], uncertainties: ['Synthetic uncertainty.'], checks: ['Synthetic check.'] };
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     } });
@@ -63,7 +64,10 @@ async function start(t) {
 }
 
 const input = (selectedVersionId = versionId, extra = {}) => ({ ledgerVersionId: selectedVersionId, sourceProjectId: 'source-a', directiveId: 'dir-0001', version: 1, method: 'direct',
-    relatedDirectiveIds: ['dir-0002'], draft: { text: rows[0].text, scope: rows[0].scope, keywords: ['synthetic'], reason: '' }, question: '', ...extra });
+    relatedDirectiveIds: [], draft: { text: rows[0].text, scope: rows[0].scope, keywords: ['synthetic'], reason: '' }, question: '', ...extra });
+
+const finalAnswer = evidenceIds => ({ classification: 'insufficient', summary: 'Synthetic evidence is insufficient.', proposal: null,
+    evidenceIds, uncertainties: ['Synthetic uncertainty.'], checks: ['Synthetic check.'] });
 
 test('local preview installs authenticated advice routes and cites only the selected immutable source context', async t => {
     const api = await start(t);
@@ -91,4 +95,54 @@ test('local preview advice fails closed on internal project, source project, ver
     assert.equal((await api.request('/agent-advice', input(api.selectedVersionId, { relatedDirectiveIds: ['dir-0003'] }))).status, 400);
     assert.equal(api.calls, 0, 'invalid context must be rejected before provider invocation');
     assert.deepEqual(rows, api.sourceBefore);
+});
+
+test('local direct advice sends the selected original and comparison records together in one call', async t => {
+    const api = await start(t, (_payload, context) => {
+        assert.equal(context.stage, 'direct');
+        assert.deepEqual(context.memories.map(memory => memory.directiveId), ['dir-0001', 'dir-0002', 'dir-0004']);
+        return finalAnswer([context.memories[0].memoryId, context.memories[1].memoryId]);
+    });
+    const result = await api.request('/agent-advice', input(api.selectedVersionId, { relatedDirectiveIds: ['dir-0002'] }));
+    assert.equal(result.status, 200);
+    assert.equal(api.calls, 1);
+    assert.ok(result.data.trace.some(step => step.step === 'direct'));
+    assert.deepEqual(result.data.evidence.map(item => item.directiveId), ['dir-0001', 'dir-0002']);
+});
+
+test('local MemGPT reads a cited same-scope source memory before answering', async t => {
+    const api = await start(t, (_payload, context, call) => {
+        assert.equal(context.stage, 'memgpt');
+        if (call === 1) {
+            assert.ok(!context.memories.some(memory => memory.directiveId === 'dir-0004'));
+            assert.ok(context.catalog.some(memory => memory.directiveId === 'dir-0004'));
+            return { action: 'read_memory', memoryIds: ['M3'] };
+        }
+        assert.ok(context.memories.some(memory => memory.directiveId === 'dir-0004'));
+        return { action: 'answer', answer: finalAnswer(['M1', 'M3']) };
+    });
+    const result = await api.request('/agent-advice', input(api.selectedVersionId, { method: 'memgpt' }));
+    assert.equal(result.status, 200);
+    assert.equal(api.calls, 2);
+    assert.ok(result.data.trace.some(step => step.step === 'read_memory' && step.ids.includes('source:dir-0004')));
+    assert.deepEqual(result.data.evidence.map(item => item.directiveId), ['dir-0001', 'dir-0004']);
+});
+
+test('local GA ranks same-scope evidence, reflects with citations, then generates a final answer', async t => {
+    const api = await start(t, (_payload, context, call) => {
+        if (call === 1) {
+            assert.equal(context.stage, 'ga-reflect');
+            assert.ok(context.memories.some(memory => memory.directiveId === 'dir-0004'));
+            return { observations: [{ text: 'Synthetic archived context should be checked.', evidenceIds: ['M3'] }], questions: ['Synthetic question.'] };
+        }
+        assert.equal(context.stage, 'ga-final');
+        assert.ok(context.reflection.observations.length);
+        return finalAnswer(['M1', 'M3']);
+    });
+    const result = await api.request('/agent-advice', input(api.selectedVersionId, { method: 'ga' }));
+    assert.equal(result.status, 200);
+    assert.equal(api.calls, 2);
+    assert.ok(result.data.trace.some(step => step.step === 'retrieval' && step.scores.length >= 3));
+    assert.ok(result.data.trace.some(step => step.step === 'reflection' && step.ids.includes('source:dir-0004')));
+    assert.deepEqual(result.data.evidence.map(item => item.directiveId), ['dir-0001', 'dir-0004']);
 });

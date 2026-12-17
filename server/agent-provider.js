@@ -90,6 +90,7 @@ export function createAgentProvider({ env = process.env, fetchImpl = fetch } = {
             if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) throw new Error();
             url.pathname = url.pathname.replace(/\/+$/, '');
             const local = env.DEPLOYMENT_PROVIDER === 'local-preview' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+            if (env.DEPLOYMENT_PROVIDER === 'local-preview' && !local) throw new Error();
             if (nativeRequested) {
                 if (!local || !['/', '/v1', '/v1/chat/completions', '/api/chat'].includes(url.pathname)) throw new Error();
                 url.pathname = '/api/chat';

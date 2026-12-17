@@ -85,7 +85,7 @@ test('native endpoint conversion accepts known loopback bases and fails closed f
 
 test('OpenAI-compatible remote defaults and loopback mocks retain their original protocol without a native flag', async () => {
     for (const [settings, endpoint, outputLimit] of [
-        [{ ...env, AGENT_PROVIDER: '', AGENT_MODEL_URL: 'https://model.example.test/gateway/v1' }, 'https://model.example.test/gateway/v1/chat/completions', 3500],
+        [{ ...env, DEPLOYMENT_PROVIDER: 'ecs', AGENT_PROVIDER: '', AGENT_MODEL_URL: 'https://model.example.test/gateway/v1' }, 'https://model.example.test/gateway/v1/chat/completions', 3500],
         [{ ...env, AGENT_PROVIDER: '' }, 'http://127.0.0.1:11434/v1/chat/completions', 1600]
     ]) {
         let observed;
@@ -102,6 +102,15 @@ test('OpenAI-compatible remote defaults and loopback mocks retain their original
         assert.equal(Object.hasOwn(observed.body, 'options'), false);
         assert.equal(Object.hasOwn(observed.body, 'format'), false);
     }
+});
+
+test('local preview rejects a remote OpenAI-compatible endpoint without requesting or falling back', async () => {
+    let calls = 0;
+    const provider = createAgentProvider({ env: { ...env, AGENT_PROVIDER: '', AGENT_MODEL_URL: 'https://external.example/v1' }, fetchImpl: async () => { calls++; assert.fail('local preview must never call a remote provider'); } });
+    assert.equal(provider.protocol, 'disabled');
+    assert.equal(provider.enabled, false);
+    await assert.rejects(provider.json('JSON', payload()), error => error.status === 503);
+    assert.equal(calls, 0);
 });
 
 test('provider interface names the disabled adapter and local startup discovery preserves explicit settings', async () => {
