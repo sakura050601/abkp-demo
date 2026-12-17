@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ArrowRight, CheckCircle2, Upload } from 'lucide-react';
-import { MAX_LEDGER_BYTES, directiveKinds, parseLedger } from '../../shared/directives.js';
+import { MAX_LEDGER_BYTES, directiveKindLabel, parseLedger } from '../../shared/directives.js';
 
 export default function DirectiveImport({ command, busy, showCards, showGraph, back }) {
     const [json, setJson] = useState(''), [filename, setFilename] = useState('');
@@ -80,7 +80,7 @@ export default function DirectiveImport({ command, busy, showCards, showGraph, b
 
 export function DirectiveFields({ directive: d, batch }) {
     const fields = [
-        ['指示 ID', d.id], ['種類', `${directiveKinds[d.kind]} (${d.kind})`], ['適用範囲', d.scope], ['指示内容', d.text],
+        ['指示 ID', d.id], ['種類', directiveKindLabel(d.kind)], ['適用範囲', d.scope], ['指示内容', d.text],
         ['出典', d.source], ['トピック', d.topics.join(' / ')], ['照合語', d.match?.join(' / ')],
         ['再確認', d.reconfirmed], ['逸脱記録', d.violated_by], ['備考', d.note]
     ];
@@ -99,6 +99,6 @@ export function DirectiveFields({ directive: d, batch }) {
 
 export function matchesCard(card, query) {
     const d = card.directive;
-    return [card.id, card.title, card.problem, card.conditions, card.action, ...(d ? [d.id, d.kind, directiveKinds[d.kind], d.source, ...d.topics, ...(d.match || [])] : [])]
+    return [card.id, card.title, card.problem, card.conditions, card.action, ...(d ? [d.id, d.kind, directiveKindLabel(d.kind), d.source, ...d.topics, ...(d.match || [])] : [])]
         .join(' ').toLowerCase().includes(query.trim().toLowerCase());
 }

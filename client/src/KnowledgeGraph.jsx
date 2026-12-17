@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import { directiveKindLabel } from "../../shared/directives.js";
 import AgentAdvice, { agentProposalReason } from "./AgentAdvice.jsx";
 import {
   Check,
@@ -756,6 +757,8 @@ export default function KnowledgeGraph({
                   ))}
               </div>
               <dl className="graph-meta">
+                <dt>種類</dt>
+                <dd>{directiveKindLabel(card.directive.kind)}</dd>
                 <dt>適用範囲</dt>
                 <dd>{card.directive.scope}</dd>
                 <dt>出典</dt>

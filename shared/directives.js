@@ -3,9 +3,10 @@ import { z } from 'zod';
 export const MAX_LEDGER_BYTES = 1024 * 1024;
 const required = max => z.string().max(max).refine(value => value.trim().length > 0);
 const tags = z.array(required(160)).max(80);
+const directiveKind = z.enum(['forbid', 'require', 'rule', 'exercise', 'fact', 'reference']);
 const record = (idLimit, v2 = false) => z.object({
     id: required(idLimit).refine(value => /^[A-Za-z0-9._-]+$/.test(value)),
-    kind: z.enum(['forbid', 'require', 'rule', 'exercise', 'fact', 'reference']),
+    kind: v2 ? z.string().min(1).max(120) : directiveKind,
     text: required(12000),
     scope: required(500),
     source: required(6000),
@@ -72,3 +73,6 @@ export function parseLedgerV2(text) {
 }
 
 export const directiveKinds = { forbid: '禁止', require: '必須', rule: 'ルール', exercise: '演習', fact: '事実', reference: '参考' };
+export function directiveKindLabel(kind) {
+    return Object.hasOwn(directiveKinds, kind) ? `${directiveKinds[kind]} (${kind})` : `未分類 (${String(kind)})`;
+}

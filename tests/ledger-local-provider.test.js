@@ -7,19 +7,31 @@ import { join } from 'node:path';
 import { createServer } from 'node:net';
 import { spawn } from 'node:child_process';
 import { createLedgerV2Api, createLocalLedgerV2Provider } from '../server/ledger-catalog.js';
-import { parseLedger, parseLedgerV2 } from '../shared/directives.js';
+import { directiveKindLabel, parseLedger, parseLedgerV2 } from '../shared/directives.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(',')}]`
     : value && typeof value === 'object' ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`
         : JSON.stringify(value);
 
+test('v2 parser preserves a bounded unknown kind verbatim while v1 keeps its enum', () => {
+    const record = { id: 'fixture-unknown', kind: 'fictional-unmapped-kind', text: '架空の未知 kind レコード。', scope: '架空の範囲', source: 'synthetic fixture', topics: [] };
+    const parsed = parseLedgerV2(JSON.stringify({ directives: [record] }));
+    assert.equal(parsed.directives[0].kind, record.kind);
+    assert.equal(directiveKindLabel(record.kind), '未分類 (fictional-unmapped-kind)');
+    assert.equal(directiveKindLabel('__proto__'), '未分類 (__proto__)', 'prototype property names remain raw unknown kinds');
+    assert.throws(() => parseLedger(JSON.stringify({ directives: [record] })), /項目が無効/);
+    const maximumKind = 'x'.repeat(120);
+    assert.equal(parseLedgerV2(JSON.stringify({ directives: [{ ...record, kind: maximumKind }] })).directives[0].kind, maximumKind, 'the maximum kind length is preserved verbatim');
+    assert.throws(() => parseLedgerV2(JSON.stringify({ directives: [{ ...record, kind: 'x'.repeat(121) }] })), /項目が無効/, 'unknown kinds have a bounded maximum without truncation');
+});
+
 async function writeV2Fixture(root, { projectId, sourceProjectId, directiveCount = 517 }) {
     const projectKey = hash(projectId).slice(0, 12);
     const versions = [];
     for (const sequence of [2, 1]) {
         const ledger = { directives: Array.from({ length: directiveCount }, (_, index) => ({
-            id: `fixture-${String(index + 1).padStart(4, '0')}`, kind: 'fact',
+            id: `fixture-${String(index + 1).padStart(4, '0')}`, kind: index === 0 ? 'fictional-unmapped-kind' : 'fact',
             text: `架空の${sourceProjectId}・version-${sequence}・directive-${index + 1}`,
             scope: '架空の局所プレビュー範囲', source: 'synthetic fixture', topics: ['local-v2'],
             ...(index === 0 ? sequence === 1
@@ -85,6 +97,7 @@ test('local v2 provider requires explicit unambiguous mapping and isolates mappe
     assert.equal(received.length, 517, 'v2 pagination returns every synthetic historical record');
     assert.equal(new Set(received.map(record => record.id)).size, 517);
     assert.match(received[0].text, /version-1/);
+    assert.equal(received[0].kind, 'fictional-unmapped-kind', 'detail API preserves the raw unknown kind');
     assert.deepEqual({ status: received[0].status, superseded_by: received[0].superseded_by, superseded_note: received[0].superseded_note }, { status: 'superseded', superseded_by: 'fixture-0002', superseded_note: '架空の後継指示に置き換わった説明。' });
     assert.throws(() => parseLedger(JSON.stringify({ directives: received })), /500/ , 'the v1 500-record limit remains in place');
     assert.throws(() => parseLedger(JSON.stringify({ directives: [received[0]] })), /項目が無効/, 'v1 record parsing stays strict and unchanged');

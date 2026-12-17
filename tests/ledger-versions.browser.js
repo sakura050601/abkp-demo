@@ -168,3 +168,39 @@ test('v2 selects the latest immutable original when the pinned baseline already 
     assert.equal((await (await fetch(`${origin}/api/state`)).json()).revision, 7, 'defaulting to the original does not mutate the pinned baseline');
     assert.equal(logs, '');
 });
+
+test('v2 graph details render an unknown synthetic kind as a neutral label with its raw value', { timeout: 60000 }, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'ledger-v2-unknown-kind-browser-'));
+    const port = 4421, origin = `http://127.0.0.1:${port}`;
+    const proc = spawn(process.execPath, ['server/index.js'], { env: { ...process.env, NODE_ENV: 'test', ABKP_BIND_HOST: '127.0.0.1', PORT: String(port), DEMO_MODE: 'true', DEMO_AUTH_BYPASS: 'true', DATA_DIR: join(dir, 'state') }, stdio: 'pipe' });
+    let logs = '';
+    proc.stderr.on('data', bytes => { logs += bytes; });
+    t.after(async () => { proc.kill(); if (proc.exitCode === null) await new Promise(resolve => proc.once('exit', resolve)); await rm(dir, { recursive: true, force: true }); });
+    for (let i = 0; i < 80; i++) {
+        try { if ((await fetch(`${origin}/api/health`)).ok) break; } catch {}
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+    const versionId = 'lv2_aaaaaaaaaaaa_00000001_1111111111111111';
+    const directive = { id: 'fixture-unknown', kind: 'fictional-unmapped-kind', text: '架空の未知 kind 表示テスト。', scope: '架空の範囲', source: 'synthetic fixture', topics: [] };
+    const version = { id: versionId, sequence: 1, capturedAt: '2026-02-01T00:00:00.000Z', sourceCommit: 'b'.repeat(40), sourceBlobSha: 'c'.repeat(40), contentSha256: 'd'.repeat(64), sha256: 'e'.repeat(64), directiveCount: 1, bytes: 256 };
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.route('**/api/v2/ledger-versions**', async route => {
+        const url = new URL(route.request().url());
+        const body = url.pathname.endsWith(`/${versionId}`)
+            ? { version, directives: [directive], nextCursor: null }
+            : { schemaVersion: 2, latestVersionId: versionId, versions: [{ id: versionId, sequence: 1, capturedAt: version.capturedAt, sourceCommit: version.sourceCommit, directiveCount: 1, bytes: 256, contentSha256: version.contentSha256 }], nextCursor: null };
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+    });
+    await page.route('**/api/v2/ledger-workspaces**', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspace: null }) }));
+    const errors = [];
+    page.on('pageerror', error => errors.push(String(error)));
+    await page.goto(origin);
+    await expect(page.getByLabel('台帳の日付', { exact: true })).toHaveValue(versionId);
+    await expect(page.getByText('架空の未知 kind 表示テスト。', { exact: true })).toBeVisible();
+    await page.locator('.network-result > button').click();
+    await expect(page.getByText('未分類 (fictional-unmapped-kind)', { exact: true })).toBeVisible();
+    assert.deepEqual(errors, []);
+    assert.equal(logs, '');
+});
