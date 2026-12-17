@@ -7,7 +7,7 @@ import { mkdtemp, mkdir, writeFile, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createLocalLedgerPreviewApi, createLocalLedgerPreviewProvider } from '../server/ledger-catalog.js';
-import { installLocalLedgerAgentAdvice } from '../server/agent-advice.js';
+import { createLocalLedgerAgentAdvice, installLocalLedgerAgentAdvice } from '../server/agent-advice.js';
 
 const env = { DEPLOYMENT_PROVIDER: 'local-preview', AGENT_MODEL_URL: 'http://127.0.0.1:11434/v1', AGENT_MODEL: 'fixture-model', AGENT_API_KEY: '' };
 const versionId = `localpv_${'a'.repeat(64)}`;
@@ -32,7 +32,14 @@ async function start(t, responder = null) {
     const snapshotValue = JSON.parse(snapshot), contentSha256 = sha(canonical(snapshotValue)), rawSha256 = sha(snapshot);
     const version = { versionId: `localpv_${contentSha256}`, filename, captureKind: 'dated', capturedAt: null, capturedDate: '2026-12-18', rawSha256, contentSha256,
         recordCount: rows.length, sourceProjectCount: 2, unclassifiedRecordCount: 0, sourceFiles: [{ filename, rawSha256, sourceBlobSha: 'a'.repeat(40) }], source: { sourceCommit: 'b'.repeat(40), sourceBlobSha: 'a'.repeat(40) } };
-    const identity = { schemaVersion: 1, format: 'abkp-local-preview-catalog', source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'main' }, latestVersionId: version.versionId, versions: [version] };
+    const historicalFilename = 'expert_directives_historical.json';
+    const historicalSnapshot = JSON.stringify({ directives: rows.filter(row => row.id !== 'dir-0004') });
+    await writeFile(join(snapshotsDir, historicalFilename), historicalSnapshot);
+    const historicalValue = JSON.parse(historicalSnapshot), historicalContentSha256 = sha(canonical(historicalValue)), historicalRawSha256 = sha(historicalSnapshot);
+    const historicalVersion = { versionId: `localpv_${historicalContentSha256}`, filename: historicalFilename, captureKind: 'historical', capturedAt: null, capturedDate: null,
+        rawSha256: historicalRawSha256, contentSha256: historicalContentSha256, recordCount: historicalValue.directives.length, sourceProjectCount: 2, unclassifiedRecordCount: 0,
+        sourceFiles: [{ filename: historicalFilename, rawSha256: historicalRawSha256, sourceBlobSha: 'c'.repeat(40) }], source: { sourceCommit: 'd'.repeat(40), sourceBlobSha: 'c'.repeat(40) } };
+    const identity = { schemaVersion: 1, format: 'abkp-local-preview-catalog', source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'main' }, latestVersionId: version.versionId, versions: [historicalVersion, version] };
     await writeFile(join(dataDir, 'catalog.json'), JSON.stringify({ ...identity, catalogHash: sha(canonical(identity)) }));
     const sourceBefore = structuredClone(rows);
     let calls = 0;
@@ -42,7 +49,7 @@ async function start(t, responder = null) {
     const app = express();
     app.use(express.json());
     app.use('/api', (req, _res, next) => { req.project = req.get('x-project') || 'internal-one'; req.actor = { id: 'author', role: 'author' }; next(); });
-    installLocalLedgerAgentAdvice(app, { ledgerApi, env, fetchImpl: async (_url, options) => {
+    const service = createLocalLedgerAgentAdvice({ ledgerApi, env, fetchImpl: async (_url, options) => {
         calls++;
         const payload = JSON.parse(options.body);
         const context = JSON.parse(payload.messages[1].content);
@@ -50,6 +57,7 @@ async function start(t, responder = null) {
             evidenceIds: [context.memories[0].memoryId], uncertainties: ['Synthetic uncertainty.'], checks: ['Synthetic check.'] };
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     } });
+    installLocalLedgerAgentAdvice(app, { ledgerApi, service });
     app.use((error, _req, res, _next) => res.status(error.status || 500).json({ error: error.message }));
     const server = createServer(app);
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
