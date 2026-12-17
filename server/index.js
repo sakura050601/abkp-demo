@@ -149,11 +149,12 @@ app.get('/api/local-preview/ledger-versions/:versionId', async (req, res, next) 
     } catch (error) { next(error); }
 });
 const ledgerWorkspaceRequest = z.object({ sourceVersionId: z.string().min(1).max(120), confirm: z.boolean(), idempotencyKey: z.string().min(8).max(128) }).strict();
+const localLedgerWorkspaceRequest = ledgerWorkspaceRequest.extend({ sourceProjectId: z.string().min(1).max(120), directiveId: z.string().min(1).max(120) }).strict();
 const workspaceCorrectionRequest = z.object({ text: z.string(), scope: z.string(), keywords: z.array(z.string()).optional(), reason: z.string() }).strict();
 app.post('/api/local-preview/ledger-workspaces', async (req, res, next) => {
     try {
         if (!localLedgerPreviewApi) throw Object.assign(new Error('ローカル台帳プレビューは有効ではありません。'), { status: 404 });
-        const input = ledgerWorkspaceRequest.parse(req.body);
+        const input = localLedgerWorkspaceRequest.parse(req.body);
         const work = queue.then(async () => {
             const record = await read(req.project);
             const result = await localLedgerPreviewApi.createWorkspace({ projectId: req.project, actor: req.actor, state: record.payload, ...input });
@@ -168,7 +169,8 @@ app.post('/api/local-preview/ledger-workspaces', async (req, res, next) => {
 app.get('/api/local-preview/ledger-workspaces', async (req, res, next) => {
     try {
         if (!localLedgerPreviewApi) throw Object.assign(new Error('ローカル台帳プレビューは有効ではありません。'), { status: 404 });
-        const work = await queue.then(async () => localLedgerPreviewApi.getWorkspace({ projectId: req.project, state: (await read(req.project)).payload, sourceVersionId: req.query.sourceVersionId }));
+        const work = await queue.then(async () => localLedgerPreviewApi.getWorkspace({ projectId: req.project, state: (await read(req.project)).payload,
+            sourceVersionId: req.query.sourceVersionId, sourceProjectId: req.query.sourceProjectId, directiveId: req.query.directiveId }));
         res.set('Cache-Control', 'private, no-store').json({ workspace: work });
     } catch (error) { next(error); }
 });
@@ -178,7 +180,7 @@ app.put('/api/local-preview/ledger-workspaces/:workspaceId/entries/:directiveId'
         const correction = workspaceCorrectionRequest.parse(req.body);
         const work = queue.then(async () => {
             const record = await read(req.project);
-            const result = await localLedgerPreviewApi.saveWorkspaceCorrection({ projectId: req.project, actor: req.actor, state: record.payload, workspaceId: req.params.workspaceId, directiveId: req.params.directiveId, correction });
+            const result = await localLedgerPreviewApi.saveWorkspaceCorrection({ projectId: req.project, actor: req.actor, users: req.users, state: record.payload, workspaceId: req.params.workspaceId, directiveId: req.params.directiveId, correction });
             record.revision++; await save(req.project, record);
             return result;
         });

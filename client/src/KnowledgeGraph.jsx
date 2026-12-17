@@ -35,6 +35,17 @@ const W = 960,
 const short = (s, n = 48) =>
   [...String(s || "")].slice(0, n).join("") +
   ([...String(s || "")].length > n ? "…" : "");
+function renderComparisonText(text, cards) {
+  const ids = [...new Set(cards.map(card => card.directive.id).filter(Boolean))].sort((a, b) => b.length - a.length);
+  const tokens = [...ids.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "\\*\\*[^*]+\\*\\*"].join("|");
+  if (!tokens) return text;
+  const expression = new RegExp(`(${tokens})`, "g");
+  return String(text).split(expression).filter(Boolean).map((part, index) => {
+    if (part.startsWith("**") && part.endsWith("**")) return <strong key={index}>{part.slice(2, -2)}</strong>;
+    if (ids.includes(part)) return <mark className="network-conflict-reference" key={index}>{part}</mark>;
+    return part;
+  });
+}
 const status = (c) =>
   c.pendingCorrection
     ? "修正案あり"
@@ -65,6 +76,8 @@ export default function KnowledgeGraph({
   toolbarEnd = null,
   workspaceCorrection = false,
   onWorkspaceCorrectionSave,
+  localPreviewCorrection = false,
+  onWorkspaceConfirm,
 }) {
   const [query, setQuery] = useState(""),
     [batch, setBatch] = useState(""),
@@ -77,6 +90,9 @@ export default function KnowledgeGraph({
     [listPage, setListPage] = useState(0),
     [evidenceLimit, setEvidenceLimit] = useState(8);
   const [correctionDraft, setCorrectionDraft] = useState(null);
+  const [workspaceConfirmCard, setWorkspaceConfirmCard] = useState(null);
+  const [workspaceConfirmChecked, setWorkspaceConfirmChecked] = useState(false);
+  const [workspaceConfirmError, setWorkspaceConfirmError] = useState("");
   const [view, setView] = useState({ x: 0, y: 0, scale: 1 }),
     [overrides, setOverrides] = useState({});
   const [rotation, setRotation] = useState({ yaw: 0, pitch: 0 }),
@@ -169,6 +185,8 @@ export default function KnowledgeGraph({
   const canEdit = (c) =>
     workspaceCorrection
       ? Boolean(c?.workspaceId) && ["designer", "senior", "supervisor"].includes(user?.role)
+      : localPreviewCorrection
+        ? Boolean(c?.ledgerVersionId && c?.sourceProjectId) && ["designer", "senior", "supervisor"].includes(user?.role)
       : !readOnly && c?.owner === user?.id && ["draft", "returned", "core"].includes(c.status);
   useEffect(() => {
     setSelected(null);
@@ -320,12 +338,37 @@ export default function KnowledgeGraph({
   }
   function correction(c, proposal = null, result = null) {
     if (!canEdit(c) || (result && result.baseVersion !== c.version)) return;
+    if (localPreviewCorrection) {
+      setWorkspaceConfirmCard({ ...c, confirmedAdvice: proposal && result ? { proposal, result } : null });
+      setWorkspaceConfirmChecked(false);
+      setWorkspaceConfirmError("");
+      setCorrectionDraft(proposal && result ? { cardId: c.id, version: c.version, proposal, result } : null);
+      setShowCompare(false);
+      return;
+    }
     choose(c.id);
     if (proposal && result) {
       setCorrectionDraft({ cardId: c.id, version: c.version, proposal, result });
+    } else {
+      setCorrectionDraft(null);
     }
     setEditing(true);
     setShowCompare(false);
+  }
+  async function confirmCorrectionEntry() {
+    if (!workspaceConfirmChecked || !workspaceConfirmCard || !onWorkspaceConfirm) return;
+    setWorkspaceConfirmError("");
+    try {
+      await onWorkspaceConfirm(workspaceConfirmCard);
+      const target = workspaceConfirmCard;
+      const confirmedAdvice = target.confirmedAdvice ? { cardId: target.id, version: target.version, ...target.confirmedAdvice } : null;
+      setWorkspaceConfirmCard(null);
+      choose(target.id);
+      setCorrectionDraft(confirmedAdvice);
+      setEditing(true);
+    } catch (error) {
+      setWorkspaceConfirmError(error.message || "作業コピーを準備できませんでした。");
+    }
   }
   function item(c) {
     return (
@@ -800,13 +843,18 @@ export default function KnowledgeGraph({
                 <CorrectionForm
                   key={`${card.id}:${card.version}:${correctionDraft?.result.runId || "manual"}`}
                   card={card}
-                  initialAdvice={correctionDraft?.cardId === card.id && correctionDraft?.version === card.version ? correctionDraft : null}
+                  initialAdvice={localPreviewCorrection ? correctionDraft : correctionDraft?.cardId === card.id && correctionDraft?.version === card.version ? correctionDraft : null}
                   command={command}
-                  workspaceMode={workspaceCorrection}
-                  onSave={workspaceCorrection ? payload => onWorkspaceCorrectionSave(card, payload) : null}
+                  workspaceMode={workspaceCorrection || localPreviewCorrection}
+                  localPreviewMode={localPreviewCorrection}
+                  onSave={workspaceCorrection || localPreviewCorrection ? payload => onWorkspaceCorrectionSave(card, payload) : null}
                   busy={busy}
                   cancel={() => setEditing(false)}
-                  complete={() => workspaceCorrection ? setEditing(false) : (onCorrectionSaved || open)(card.id)}
+                  complete={result => {
+                    if (workspaceCorrection) setEditing(false);
+                    else if (localPreviewCorrection) { setEditing(false); (onCorrectionSaved || open)(result?.cardId); }
+                    else (onCorrectionSaved || open)(card.id);
+                  }}
                   commandError={commandError}
                   agentRequest={agentRequest}
                   relatedCardIds={compared.filter((other) => other.id !== card.id).map((other) => other.id)}
@@ -900,15 +948,15 @@ export default function KnowledgeGraph({
         <section ref={comparisonPanel} className="panel network-comparison" aria-label="知識の比較">
           <div className="network-comparison-heading"><h2>知識を比較する</h2><button type="button" className="text-button" onClick={() => setShowCompare(false)}>閉じる</button></div>
           <div className="network-comparison-originals">
-            {compared.map((c) => (
+          {compared.map((c) => (
               <article key={c.id}>
                 <span className="eyebrow">
                   {c.directive.id} · v{c.version}
                 </span>
                 <h3>{c.directive.scope}</h3>
-                <p className="network-original-text" tabIndex={0}>{c.directive.text}</p>
+                <p className="network-original-text" tabIndex={0}>{renderComparisonText(c.directive.text, compared)}</p>
                 <details className="network-original-source"><summary>出典</summary><small>{c.directive.source}</small></details>
-                {!readOnly && <button
+                {(!readOnly || localPreviewCorrection) && <button
                   className="secondary"
                   disabled={!canEdit(c)}
                   onClick={() => correction(c)}
@@ -918,7 +966,7 @@ export default function KnowledgeGraph({
               </article>
             ))}
           </div>
-          {readOnly ? <p className="network-advice-readonly">取得元の原本を表示中です。AI参考案と修正は、承認用コピーで利用できます。</p> : <ComparisonAdvice
+          {(!readOnly || localPreviewCorrection) ? <ComparisonAdvice
             key={compared.map(c => `${c.id}:${c.version}`).join("|")}
             cards={compared}
             canEdit={canEdit}
@@ -926,9 +974,17 @@ export default function KnowledgeGraph({
             busy={busy}
             comparisonError={comparisonAdviceError}
             onAdopt={correction}
-          />}
+          /> : <p className="network-advice-readonly">取得元の原本を表示中です。AI参考案と修正は、承認用コピーで利用できます。</p>}
         </section>
       )}
+      {workspaceConfirmCard && <section className="panel ledger-entry-confirm" aria-label="修正作業コピーの確認">
+        <h3>{workspaceConfirmCard.directive.id} の修正作業コピー</h3>
+        <p>この操作で、{workspaceConfirmCard.sourceProjectId}・{workspaceConfirmCard.ledgerVersionId}・{workspaceConfirmCard.directive.id} に限定した草案を準備します。台帳原本は変更されません。作業コピーは既存の承認タスクに送るまで承認されません。</p>
+        {workspaceConfirmCard.confirmedAdvice && <p className="hint">選択中のAI参考案：{workspaceConfirmCard.confirmedAdvice.proposal.text}</p>}
+        <label className="checkbox"><input type="checkbox" checked={workspaceConfirmChecked} onChange={event => setWorkspaceConfirmChecked(event.target.checked)} />この指示の修正作業コピーを作成または再利用することを確認しました。</label>
+        {workspaceConfirmError && <p role="alert">{workspaceConfirmError}</p>}
+        <div className="form-bottom"><button type="button" className="secondary" onClick={() => setWorkspaceConfirmCard(null)}>キャンセル</button><button type="button" className="primary" disabled={!workspaceConfirmChecked || busy} onClick={confirmCorrectionEntry}>確認して修正フォームを開く</button></div>
+      </section>}
     </>
   );
 }
@@ -971,6 +1027,7 @@ function CorrectionForm({
   relatedCardIds = [],
   adviceDisabledReason = "",
   workspaceMode = false,
+  localPreviewMode = false,
   onSave,
 }) {
   const fieldId = useId();
@@ -999,7 +1056,7 @@ function CorrectionForm({
       version: card.version,
       ...payload,
     });
-    if (result) complete();
+    if (result) complete(result);
     else
       setSaveError(
         "保存できませんでした。入力内容と下記のエラーを確認してください。",
@@ -1010,7 +1067,8 @@ function CorrectionForm({
       <h3>{workspaceMode ? "作業コピーに修正を保存" : "修正案を作成"}</h3>
       {initialAdvice && <p className="hint" role="status">選択したAI参考案を入力欄へ反映しました。まだ保存されていません。内容を確認してから承認経路へ進んでください。</p>}
       <p className="muted">{workspaceMode
-        ? "修正はこの版の作業コピーだけに保存されます。原本と承認済み記録は変更されず、この操作で承認されることもありません。"
+        ? localPreviewMode ? "原本の指示と修正案を選択版の作業コピーへ保存します。原本と既存の承認履歴は変更されず、保存後に既存の承認タスクを開きます。"
+          : "修正はこの版の作業コピーだけに保存されます。原本と承認済み記録は変更されず、この操作で承認されることもありません。"
         : "保存後、承認経路の設定へ進みます。最終承認が完了すると台帳原文へ反映されます。修正理由だけでなく、本文・適用範囲・キーワードのいずれかを変更してください。"}</p>
       {!workspaceMode && <AgentAdvice
         card={card}
@@ -1083,7 +1141,7 @@ function CorrectionForm({
           disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}
         >
           <Check size={16} />
-          {workspaceMode ? "作業コピーに保存" : "保存して承認経路を設定"}
+          {localPreviewMode ? "保存して承認タスクを開く" : workspaceMode ? "作業コピーに保存" : "保存して承認経路を設定"}
         </button>
       </div>
     </form>

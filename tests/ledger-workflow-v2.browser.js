@@ -1,0 +1,136 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { chromium, expect } from '@playwright/test';
+import { createServer } from 'node:net';
+import { spawn } from 'node:child_process';
+import { emptyState, apply, demoUsers } from '../shared/domain.js';
+
+async function freePort() {
+    const server = createServer();
+    await new Promise((resolve, reject) => server.listen(0, '127.0.0.1', error => error ? reject(error) : resolve()));
+    const port = server.address().port;
+    await new Promise(resolve => server.close(resolve));
+    return port;
+}
+
+test('local snapshot comparison opens a scoped correction and existing approval task', { timeout: 60000 }, async t => {
+    const port = await freePort(), origin = `http://127.0.0.1:${port}`;
+    const proc = spawn(process.execPath, ['node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', String(port), '--strictPort'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let logs = '';
+    proc.stdout.on('data', bytes => { logs += bytes; });
+    proc.stderr.on('data', bytes => { logs += bytes; });
+    t.after(async () => { proc.kill(); if (proc.exitCode === null) await new Promise(resolve => proc.once('exit', resolve)); });
+    for (let attempt = 0; attempt < 100; attempt++) {
+        try { if ((await fetch(origin)).ok) break; } catch {}
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+
+    const state = emptyState();
+    let revision = 0;
+    const user = demoUsers[0];
+    const versionId = `localpv_${'a'.repeat(64)}`;
+    const version = { id: versionId, label: '合成の最新版（2件）', sourceCommit: 'b'.repeat(40), sourceProjectIds: ['source-a'] };
+    const originals = [
+        { id: 'fixture-compare-left', kind: 'require', text: '**対象条件** を確認し、fixture-compare-right の適用場面と比較する。', scope: '架空の左側範囲', source: 'synthetic fixture left', topics: ['fixture'], sourceProjectId: 'source-a', sourceProjectAttribution: 'source' },
+        { id: 'fixture-compare-right', kind: 'require', text: '別の架空条件を確認する。', scope: '架空の右側範囲', source: 'synthetic fixture right', topics: ['fixture'], sourceProjectId: 'source-a', sourceProjectAttribution: 'source' }
+    ];
+    const workspaces = [];
+    const adviceCalls = [];
+    const pageState = () => ({ revision, payload: state, user, users: demoUsers, mode: 'demo' });
+    const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
+    t.after(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const errors = [];
+    page.on('pageerror', error => errors.push(String(error)));
+    await page.route('**/api/**', async route => {
+        const url = new URL(route.request().url()), path = url.pathname.replace(/^\/api/, '');
+        const json = value => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(value) });
+        if (path === '/config') return json({ demo: true, localAuthBypass: true, authMode: 'local-bypass', hostingProvider: 'other' });
+        if (path === '/state') return json(pageState());
+        if (path === '/ledger-versions') return json({ ready: false, latestVersionId: null, versions: [] });
+        if (path === '/local-preview/ledger-versions') return json({ ready: true, latestVersionId: versionId, versions: [version], nextCursor: null });
+        if (path === `/local-preview/ledger-versions/${versionId}`) return json({ version, directives: originals, nextCursor: null });
+        if (path === '/agent-advice/config') return json({ enabled: true, reason: '', model: 'synthetic-mock', implementation: 'lightweight', executionMode: 'serial', requestTimeoutMs: 1000, methods: [
+            { id: 'direct', label: '直接比較', description: 'mock' }, { id: 'memgpt', label: 'MemGPT型', description: 'mock' }, { id: 'ga', label: 'GA型', description: 'mock' }
+        ] });
+        if (path === '/agent-advice' && route.request().method() === 'POST') {
+            const body = route.request().postDataJSON();
+            adviceCalls.push(body);
+            return json({ runId: `mock-${body.method}-${adviceCalls.length}`, method: body.method, model: 'synthetic-mock', generatedAt: '2026-02-05T00:00:00.000Z', baseVersion: body.version, contextHash: 'fixture', cacheHit: false, advisory: true, implementation: 'lightweight', classification: 'scope_difference', summary: `合成モック結果 ${body.method}`, proposal: { text: `架空の修正案 ${body.method}。`, scope: '架空の修正範囲', keywords: ['fixture'], reason: '合成テストの提案理由' }, evidence: [], uncertainties: [], checks: [], trace: [], usage: { calls: 1, elapsedMs: 1 } });
+        }
+        if (path === '/local-preview/ledger-workspaces' && route.request().method() === 'POST') {
+            const body = route.request().postDataJSON();
+            let workspace = workspaces.find(item => item.projectId === 'demo' && item.sourceProjectId === body.sourceProjectId && item.sourceVersionId === body.sourceVersionId && item.directiveId === body.directiveId);
+            if (!workspace) {
+                workspace = { id: `workspace-fixture-${workspaces.length + 1}`, projectId: 'demo', sourceProjectId: body.sourceProjectId, sourceVersionId: body.sourceVersionId, ledgerVersionId: body.sourceVersionId, directiveId: body.directiveId, createdBy: user.id, state: 'draft', createdAt: '2026-02-05T00:00:00.000Z', entries: [{ directiveId: body.directiveId, directive: structuredClone(originals.find(item => item.id === body.directiveId)), state: 'draft' }], events: [] };
+                workspaces.push(workspace); state.ledgerWorkspaces = workspaces; revision++;
+            }
+            return json({ workspaceId: workspace.id, sourceVersionId: workspace.sourceVersionId, state: workspace.state, createdAt: workspace.createdAt });
+        }
+        if (path === '/local-preview/ledger-workspaces' && route.request().method() === 'GET') {
+            const workspace = workspaces.find(item => item.projectId === 'demo' && item.sourceVersionId === url.searchParams.get('sourceVersionId') && item.sourceProjectId === url.searchParams.get('sourceProjectId') && item.directiveId === url.searchParams.get('directiveId')) || null;
+            return json({ workspace });
+        }
+        if (path.startsWith('/local-preview/ledger-workspaces/') && route.request().method() === 'PUT') {
+            const workspaceId = decodeURIComponent(path.split('/')[3]), directiveId = decodeURIComponent(path.split('/')[5]);
+            const workspace = workspaces.find(item => item.id === workspaceId);
+            const correction = route.request().postDataJSON();
+            const entry = workspace.entries.find(item => item.directiveId === directiveId);
+            entry.pendingCorrection = { directive: { ...entry.directive, text: correction.text, scope: correction.scope, topics: correction.keywords }, reason: correction.reason, createdAt: '2026-02-05T00:01:00.000Z', actorId: user.id, operatorId: user.id };
+            const importedDirective = { ...entry.directive };
+            delete importedDirective.sourceProjectId; delete importedDirective.sourceProjectAttribution;
+            apply(state, user, demoUsers, 'import_directives', { ledger: JSON.stringify({ directives: [importedDirective] }), consent: true, filename: 'synthetic-fixture.json' });
+            const card = state.cards[0];
+            card.ledgerVersionId = workspace.sourceVersionId; card.sourceProjectId = workspace.sourceProjectId; card.workspaceId = workspace.id;
+            const raw = state.raw.find(item => item.id === card.rawId);
+            raw.source = { provider: 'ledger-correction-workspace', internalProjectId: 'demo', sourceProjectId: workspace.sourceProjectId, ledgerVersionId: workspace.sourceVersionId, directiveId, workspaceId: workspace.id };
+            apply(state, user, demoUsers, 'correct', { id: card.id, version: card.version, ...correction });
+            entry.approvalCardId = card.id;
+            revision++;
+            return json({ workspaceId, sourceVersionId: workspace.sourceVersionId, directiveId, pendingCorrection: entry.pendingCorrection, cardId: card.id });
+        }
+        if (path === '/commands' && route.request().method() === 'POST') {
+            const body = route.request().postDataJSON();
+            if (body.revision !== revision) return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'stale revision' }) });
+            const result = apply(state, user, demoUsers, body.command, body.payload);
+            revision++;
+            return json({ id: result });
+        }
+        return route.fulfill({ status: 404, contentType: 'application/json', body: JSON.stringify({ error: `unmocked synthetic route ${path}` }) });
+    });
+
+    await page.goto(origin);
+    await expect(page.getByLabel('台帳の日付', { exact: true })).toHaveValue(versionId);
+    await page.getByLabel('fixture-compare-left を比較に追加', { exact: true }).check();
+    await page.getByLabel('fixture-compare-right を比較に追加', { exact: true }).check();
+    await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
+    const comparison = page.getByRole('region', { name: '知識の比較', exact: true });
+    await expect(comparison.locator('strong')).toContainText('対象条件');
+    await expect(comparison.locator('mark.network-conflict-reference')).toHaveText('fixture-compare-right');
+    await page.getByLabel('参考案を作る対象', { exact: true }).selectOption('source:' + versionId + ':fixture-compare-right');
+    await page.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
+    await expect(page.getByRole('article', { name: 'GA型の結果' })).toContainText('合成モック結果 ga');
+    assert.deepEqual(adviceCalls.map(call => call.method), ['direct', 'memgpt', 'ga']);
+    assert.ok(adviceCalls.every(call => call.relatedCardIds.length === 1), 'all three methods compare the selected target with the other record');
+    await page.getByRole('button', { name: 'GA型の詳細・変更案を見る', exact: true }).click();
+    await page.getByRole('button', { name: 'この案で修正フォームを開く', exact: true }).click();
+    await expect(page.getByRole('region', { name: '修正作業コピーの確認' })).toContainText('架空の修正案 ga。');
+    assert.equal(workspaces.length, 0, 'workspace initialization waits for explicit confirmation');
+    await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
+    await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
+    await expect(page.getByLabel('修正後の指示', { exact: true })).toHaveValue('架空の修正案 ga。');
+    await expect(page.getByLabel('修正理由', { exact: true })).toHaveValue(/合成テストの提案理由/);
+    await page.getByRole('button', { name: '保存して承認タスクを開く', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '承認経路を設定して申請', exact: true })).toBeVisible();
+    await expect(page.locator('.correction-preview')).toContainText('架空の修正案 ga。');
+    await page.getByRole('button', { name: '申請', exact: true }).click();
+    await expect(page.getByText('承認申請', { exact: true })).toHaveCount(0);
+    await page.getByRole('navigation').getByRole('button', { name: '操作履歴', exact: true }).click();
+    await expect(page.getByRole('heading', { name: '操作履歴', exact: true })).toBeVisible();
+    await expect(page.locator('.event').first()).toContainText('承認申請');
+    assert.equal(workspaces[0].sourceProjectId, 'source-a');
+    assert.equal(workspaces[0].sourceVersionId, versionId);
+    assert.equal(workspaces[0].directiveId, 'fixture-compare-right');
+    assert.deepEqual(errors, []);
+    assert.ok(!logs.includes('Error'), logs);
+});

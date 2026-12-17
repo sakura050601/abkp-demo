@@ -4,7 +4,7 @@ import { resolve, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { MAX_LEDGER_BYTES, MAX_LEDGER_V2_BYTES, parseLedger, parseLedgerV2 } from '../shared/directives.js';
-import { saveLedgerWorkspaceCorrection } from '../shared/domain.js';
+import { apply, canApprove, demoUsers, saveLedgerWorkspaceCorrection } from '../shared/domain.js';
 
 const safeId = z.string().min(1).max(200).regex(/^[A-Za-z0-9._-]+$/);
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
@@ -438,43 +438,77 @@ export function createLocalLedgerPreviewApi({ provider, now = () => new Date().t
             if (!detail) fail('台帳の版が見つかりません。', 404);
             return detail;
         },
-        async createWorkspace({ projectId, actor, state, sourceVersionId, confirm, idempotencyKey }) {
+        async createWorkspace({ projectId, actor, state, sourceVersionId, sourceProjectId, directiveId, confirm, idempotencyKey }) {
             if (!localPreviewVersionId.test(sourceVersionId || '') || !/^[A-Za-z0-9._:-]{8,128}$/.test(idempotencyKey || '')) fail('入力形式が正しくありません。', 400);
             if (confirm !== true) fail('明示的な確認が必要です。', 400);
-            if (!['designer', 'senior', 'supervisor'].includes(actor?.role)) fail('この操作は許可されていません。', 403);
+            if (!canApprove(actor?.role)) fail('この操作は許可されていません。', 403);
+            if (!safeSourceProjectId(sourceProjectId) || !/^[A-Za-z0-9._-]{1,120}$/.test(directiveId || '')) fail('修正対象が正しくありません。', 400);
             const source = await provider.getVersion(projectId, sourceVersionId);
             if (!source) fail('台帳の版が見つかりません。', 404);
             if (source.directives.some(directive => !/^[A-Za-z0-9._-]{1,120}$/.test(directive.id || '') || !/^[a-f0-9]{64}$/.test(source.recordHashes?.[directive.id] || ''))) fail('台帳版の検証が完了していません。', 503);
+            const directive = source.directives.find(item => item.id === directiveId && item.sourceProjectId === sourceProjectId);
+            if (!directive) fail('台帳の版が見つかりません。', 404);
             const workspaces = state.ledgerWorkspaces ??= [];
-            const keyMatch = workspaces.find(item => item.projectId === projectId && item.idempotencyKey === idempotencyKey);
+            const matchesScope = item => item.projectId === projectId && item.sourceProjectId === sourceProjectId
+                && item.sourceVersionId === sourceVersionId && item.directiveId === directiveId;
+            const keyMatch = workspaces.find(item => matchesScope(item) && item.idempotencyKey === idempotencyKey);
             if (keyMatch) {
-                if (keyMatch.sourceVersionId !== sourceVersionId) fail('この確認キーは別の版で使用済みです。', 409);
                 return { workspaceId: keyMatch.id, sourceVersionId, state: keyMatch.state, createdAt: keyMatch.createdAt, created: false };
             }
-            const existing = workspaces.find(item => item.projectId === projectId && item.sourceVersionId === sourceVersionId);
+            const existing = workspaces.find(matchesScope);
             if (existing) return { workspaceId: existing.id, sourceVersionId, state: existing.state, createdAt: existing.createdAt, created: false };
             const createdAt = now();
             const workspace = {
-                id: id(), projectId, sourceVersionId,
+                id: id(), projectId, sourceProjectId, sourceVersionId, ledgerVersionId: sourceVersionId, directiveId,
                 sourceContentSha256: source.version.contentSha256,
                 state: 'draft', createdAt, createdBy: actor.id, idempotencyKey,
-                entries: source.directives.map(directive => ({
-                    directiveId: directive.id,
-                    sourceRecordSha256: source.recordHashes[directive.id],
-                    directive: structuredClone(directive), state: 'draft'
-                })),
-                events: [{ type: 'created-from-ledger-version', at: createdAt, actorId: actor.id }]
+                entries: [{ directiveId, sourceRecordSha256: source.recordHashes[directiveId], directive: structuredClone(directive), state: 'draft' }],
+                events: [{ type: 'created-from-ledger-version', at: createdAt, actorId: actor.id, sourceProjectId, ledgerVersionId: sourceVersionId, directiveId }]
             };
             workspaces.push(workspace);
             return { workspaceId: workspace.id, sourceVersionId, state: workspace.state, createdAt, created: true };
         },
-        async getWorkspace({ projectId, state, sourceVersionId }) {
+        async getWorkspace({ projectId, state, sourceVersionId, sourceProjectId, directiveId }) {
             if (!localPreviewVersionId.test(sourceVersionId || '') || !await provider.getVersion(projectId, sourceVersionId)) fail('台帳の版が見つかりません。', 404);
-            const workspace = (state.ledgerWorkspaces || []).find(item => item.projectId === projectId && item.sourceVersionId === sourceVersionId);
+            const workspace = (state.ledgerWorkspaces || []).find(item => item.projectId === projectId && item.sourceVersionId === sourceVersionId
+                && (sourceProjectId === undefined || item.sourceProjectId === sourceProjectId)
+                && (directiveId === undefined || item.directiveId === directiveId));
             return workspace ? structuredClone(workspace) : null;
         },
-        async saveWorkspaceCorrection({ projectId, actor, state, workspaceId, directiveId, correction }) {
-            return saveLedgerWorkspaceCorrection({ state, projectId, actor, workspaceId, directiveId, ...correction, now });
+        async saveWorkspaceCorrection({ projectId, actor, users = demoUsers, state, workspaceId, directiveId, correction }) {
+            const workspace = state.ledgerWorkspaces?.find(item => item.id === workspaceId && item.projectId === projectId);
+            if (!workspace || workspace.directiveId !== directiveId) fail('作業コピーが見つかりません。', 404);
+            if (workspace.createdBy !== actor?.id) fail('作業コピーの作成者のみ修正案を変更できます。', 403);
+            const original = workspace.entries.find(item => item.directiveId === directiveId)?.directive;
+            const saved = saveLedgerWorkspaceCorrection({ state, projectId, actor, workspaceId, directiveId, ...correction, now });
+            const entry = workspace.entries.find(item => item.directiveId === directiveId);
+            entry.originalDirective = structuredClone(original);
+            entry.pendingCorrection.operatorId = actor.id;
+            entry.pendingCorrection.originalDirective = structuredClone(original);
+
+            // Create a normal approval card backed by a private working copy of this
+            // record. The raw catalog snapshot is never used as writable state.
+            if (!entry.approvalCardId) {
+                const rawId = `RAW-${randomUUID()}`;
+                const cardId = `LEDGER-${randomUUID()}`;
+                const directive = structuredClone(original);
+                const title = Array.from(directive.text.replace(/\s+/g, ' '));
+                state.raw.unshift({ id: rawId, owner: actor.id, text: JSON.stringify(directive, null, 2), files: [], revision: 1, scope: 'project', createdAt: now(), source: {
+                    provider: 'ledger-correction-workspace', internalProjectId: projectId, sourceProjectId: workspace.sourceProjectId,
+                    ledgerVersionId: workspace.sourceVersionId, directiveId, workspaceId: workspace.id, sourceRecordSha256: entry.sourceRecordSha256
+                } });
+                state.cards.unshift({ id: cardId, rawId, rawRevision: 1, owner: actor.id, version: 1, versions: [], directive,
+                    title: title.slice(0, 90).join('') + (title.length > 90 ? '…' : ''), problem: directive.scope, conditions: directive.scope,
+                    action: directive.text, evidence: directive.source, claim: 'unverified', resolved: true, simulation: false,
+                    status: 'draft', route: [], step: 0, votes: [], importance: '重要', priority: 'P2', category: '副知識',
+                    createdAt: now(), ledgerVersionId: workspace.sourceVersionId, sourceProjectId: workspace.sourceProjectId, workspaceId: workspace.id
+                });
+                entry.approvalCardId = cardId;
+            }
+            const card = state.cards.find(item => item.id === entry.approvalCardId);
+            if (!card) fail('承認用の作業カードが見つかりません。', 409);
+            apply(state, actor, users, 'correct', { id: card.id, version: card.version, text: correction.text, scope: correction.scope, keywords: correction.keywords, reason: correction.reason });
+            return { ...saved, cardId: entry.approvalCardId };
         }
     };
 }

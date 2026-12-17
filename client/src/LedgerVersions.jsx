@@ -127,7 +127,7 @@ export default function LedgerVersions({
     useEffect(() => {
         let active = true;
         setWorkspace(null); setWorkspaceActive(false); setWorkspaceError('');
-        if (!snapshot?.v2 && !snapshot?.localPreview) return () => { active = false; };
+        if (!snapshot?.v2) return () => { active = false; };
         const workspaceApi = snapshot.localPreview ? '/local-preview/ledger-workspaces' : '/v2/ledger-workspaces';
         request(`${workspaceApi}?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`).then(result => {
             if (active) setWorkspace(result.workspace);
@@ -186,9 +186,21 @@ export default function LedgerVersions({
     async function saveWorkspaceCorrection(card, correction) {
         const workspaceApi = snapshot.localPreview ? '/local-preview/ledger-workspaces' : '/v2/ledger-workspaces';
         const saved = await request(`${workspaceApi}/${encodeURIComponent(workspace.id)}/entries/${encodeURIComponent(card.directive.id)}`, { method: 'PUT', body: JSON.stringify(correction) });
-        const loaded = await request(`${workspaceApi}?sourceVersionId=${encodeURIComponent(snapshot.version.id)}`);
+        const scopeQuery = `sourceVersionId=${encodeURIComponent(snapshot.version.id)}&sourceProjectId=${encodeURIComponent(card.sourceProjectId || '')}&directiveId=${encodeURIComponent(card.directive.id)}`;
+        const loaded = await request(`${workspaceApi}?${scopeQuery}`);
         setWorkspace(loaded.workspace);
         return saved;
+    }
+    async function confirmLocalWorkspace(card) {
+        const workspaceApi = '/local-preview/ledger-workspaces';
+        await request(workspaceApi, { method: 'POST', body: JSON.stringify({
+            sourceVersionId: snapshot.version.id, sourceProjectId: card.sourceProjectId, directiveId: card.directive.id,
+            confirm: true, idempotencyKey: `confirm-${snapshot.version.id}`
+        }) });
+        const scopeQuery = `sourceVersionId=${encodeURIComponent(snapshot.version.id)}&sourceProjectId=${encodeURIComponent(card.sourceProjectId)}&directiveId=${encodeURIComponent(card.directive.id)}`;
+        const loaded = await request(`${workspaceApi}?${scopeQuery}`);
+        setWorkspace(loaded.workspace);
+        return loaded.workspace;
     }
     async function loadDiff() {
         if (!catalog?.isV2 || !compareVersionId || compareVersionId === versionId) return;
@@ -213,7 +225,7 @@ export default function LedgerVersions({
         {source && !loading && <span className="ledger-mode-chip" title={workspaceMode ? '修正は確認済み作業コピー内に保存されます。' : '取得元の台帳は閲覧のみです。'}>{workspaceMode ? '作業コピーを編集中' : latest ? '最新版を表示' : '過去の版を表示'}</span>}
         {source && workspace && !workspaceMode && <button className="secondary" onClick={() => setWorkspaceActive(true)}>この版の作業コピーを開く</button>}
         {workspaceMode && <button className="secondary" onClick={() => setWorkspaceActive(false)}>原本に戻る</button>}
-        {source && snapshot && (!baseline || versionWorkspaceEnabled) && canFinalize && <button className="secondary ledger-finalize-button" disabled={busy} onClick={() => { setConfirming(value => !value); setConfirmed(false); setWorkspaceCreated(null); }}>{versionWorkspaceEnabled ? 'この版の作業コピーを作成' : 'この版を承認用に確定'}</button>}
+        {source && snapshot && !snapshot.localPreview && (!baseline || versionWorkspaceEnabled) && canFinalize && <button className="secondary ledger-finalize-button" disabled={busy} onClick={() => { setConfirming(value => !value); setConfirmed(false); setWorkspaceCreated(null); }}>{versionWorkspaceEnabled ? 'この版の作業コピーを作成' : 'この版を承認用に確定'}</button>}
         {catalog?.isV2 && source && <label className="ledger-diff-select">比較する版<select aria-label="差分の比較元" value={compareVersionId} onChange={event => { setCompareVersionId(event.target.value); setDiff(null); }}><option value="">比較する版を選択</option>{catalog.versions.filter(version => version.id !== versionId).map(version => <option key={version.id} value={version.id}>{compactVersionLabel(version)}</option>)}</select><button className="text-button" disabled={!compareVersionId || diffLoading} onClick={loadDiff}>差分を表示</button></label>}
         <button className="ledger-tool-button" aria-label="最新版を確認" title="最新版を確認" disabled={busy || catalogLoading} onClick={() => setReload(value => value + 1)}><RefreshCw size={17} /></button>
         <details ref={versionInfo} className="ledger-info-menu">
@@ -257,7 +269,9 @@ export default function LedgerVersions({
             {...(!source ? {
                 agentRequest: request, command, busy, open, commandError, onCorrectionSaved,
                 imports, raw, directiveIds: registered ? directiveIds : null, clearFilter
-            } : workspaceMode ? { workspaceCorrection: true, onWorkspaceCorrectionSave: saveWorkspaceCorrection, busy, commandError: workspaceError } : {})}
+            } : workspaceMode ? { workspaceCorrection: true, onWorkspaceCorrectionSave: saveWorkspaceCorrection, busy, commandError: workspaceError }
+                : snapshot?.localPreview ? { agentRequest: request, localPreviewCorrection: true, onWorkspaceConfirm: confirmLocalWorkspace,
+                    onWorkspaceCorrectionSave: saveWorkspaceCorrection, onCorrectionSaved, busy, commandError: workspaceError } : {})}
         />}
     </section>;
 }
