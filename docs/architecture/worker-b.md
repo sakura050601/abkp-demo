@@ -19,7 +19,8 @@
 
 - `server/index.js`、`server/ledger-catalog.js`、`shared/domain.js`
 - `client/src/LedgerVersions.jsx`、`LedgerVersions.css`、`KnowledgeGraph.jsx`、`graphSpace.js`
-- `tests/ledger-versions.test.js`、`tests/ledger-versions.browser.js`、`tests/knowledge-graph.test.js`、`tests/knowledge-graph.browser.js`、`tests/graph-space.test.js`
+- `tests/ledger-versions.test.js`、`tests/ledger-versions.browser.js`、`tests/knowledge-graph.test.js`、`tests/knowledge-graph.browser.js`、`tests/graph-space.test.js`、`tests/agent-advice.browser.js`
+- 仅在 v2 图谱接入直接造成 Agent Advice UI 回归时，可最小修改 `client/src/AgentAdvice.jsx`、`client/src/AgentAdvice.css`；不得改写 Agent Advice 的 provider、提示词、模型选择或服务端行为
 - 新增 Worker B 专属隔离测试（建议 `tests/ledger-workflow-v2.test.js`、`tests/ledger-workflow-v2.browser.js`）；新增文件名先告知 Supervisor。
 
 **只读共享：**
@@ -42,7 +43,7 @@
 
 ## 测试要求
 
-所有测试使用全虚构 fixture、mock catalog/API 与临时数据目录。覆盖三 API 的认证、授权、非法/不存在 ID、跨项目拒绝、同项目 diff、分页/校验；版本切换、四类 diff、加载/错误状态；相同确认幂等创建 workspace；不同版本独立 workspace；旧 core/审批事件完全不变；旧状态迁移幂等且失败回退。浏览器使用可访问 name/role selectors，验证键盘交互及 517/1000 条加载、过滤和图谱渲染链路。
+所有测试使用全虚构 fixture、mock catalog/API 与临时数据目录。覆盖三 API 的认证、授权、非法/不存在 ID、跨项目拒绝、同项目 diff、分页/校验；版本切换、四类 diff、加载/错误状态；相同确认幂等创建 workspace；不同版本独立 workspace；旧 core/审批事件完全不变；旧状态迁移幂等且失败回退。浏览器使用可访问 name/role selectors，验证键盘交互及 517/1000 条加载、过滤和图谱渲染链路。验证 Agent Advice 图谱入口仍使用原有只读请求/证据范围、取消行为和人工审批边界；优先扩展现有 `tests/agent-advice.browser.js`，使用 mock，不调用外部模型。
 
 ```sh
 node --test tests/ledger-versions.test.js tests/knowledge-graph.test.js tests/graph-space.test.js tests/ledger-workflow-v2.test.js
