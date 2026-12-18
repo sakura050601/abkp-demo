@@ -282,7 +282,7 @@ export default function AgentAdvice({
       <h4 id={`${fieldId}-title`}><Lightbulb size={16} />AI参考案</h4>
       <span className="agent-connection-status" role="status" title={connection.detail}>{connection.label}</span>
       {targetControl}
-      <button type="button" className="secondary agent-generate" disabled={!enabled || generationDisabled || generating || busy || !selectedMethods.length} onClick={generate}>
+      <button type="button" className="secondary agent-generate" disabled={!enabled || generationDisabled || generating || busy || !selectedMethods.length} onClick={() => generate()}>
           <RefreshCw size={14} className={generating ? "agent-spinning" : ""} />{generating ? "作成中…" : "AI参考案を作成"}
       </button>
       {generating && <button type="button" className="text-button" onClick={cancelGeneration}>生成を中止</button>}
