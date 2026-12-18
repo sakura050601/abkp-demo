@@ -4,6 +4,7 @@ import { createAgentAdvice, prepareAdviceContext } from '../server/agent-advice.
 import { createAgentProvider } from '../server/agent-provider.js';
 import { apply, emptyState, demoUsers } from '../shared/domain.js';
 import { syntheticDirectives, syntheticLedger } from './ledger-fixtures.js';
+import { makeLongSyntheticFields } from './agent-advice-long-fixture.js';
 
 const actor = demoUsers[0];
 const env = {
@@ -423,6 +424,110 @@ test('local compact requests keep every loaded synthetic record and resolution w
     assert.ok(result.evidence.every(item => !/^M\d+$/.test(item.memoryId) && payload.cards.some(card => card.id === item.cardId)));
     assert.equal(result.contextHash, prepareAdviceContext(state.record, input, actor).fingerprint);
     assert.deepEqual(state.record, before);
+});
+
+test('mock: realistic long synthetic fields preserve distinct Direct, MemGPT and GA paths with privacy-safe diagnostics', async () => {
+    const state = fixture();
+    const fields = makeLongSyntheticFields();
+    state.target.directive.text = fields.target;
+    state.related.directive.text = fields.neighbor;
+    state.related.directive.note = fields.note;
+    state.input.draft.text = fields.target;
+    const diagnostics = [];
+    const stages = [];
+    const provider = scriptedProvider((context, index) => {
+        stages.push(context.stage);
+        if (context.stage === 'ga-reflect') return { observations: [{ text: '架空の記録で条件を分ける。', evidenceIds: [context.target.memoryId] }], questions: [] };
+        if (context.stage === 'memgpt') return { action: 'answer', answer: answer(context) };
+        return answer(context);
+    });
+    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview' }, fetchImpl: provider.fetchImpl,
+        logger: { info: (_name, event) => diagnostics.push(event), warn: (_name, event) => diagnostics.push(event) } });
+    for (const method of ['direct', 'ga', 'memgpt']) {
+        state.input.method = method;
+        const result = await service.run(state);
+        assert.equal(result.method, method);
+        assert.equal(result.usage.calls, method === 'ga' ? 2 : 1);
+        assert.ok(result.evidence.length);
+    }
+    assert.deepEqual(stages, ['direct', 'ga-reflect', 'ga-final', 'memgpt']);
+    assert.equal(diagnostics.length, 3);
+    for (const event of diagnostics) {
+        assert.ok(['direct', 'ga', 'memgpt'].includes(event.method));
+        assert.ok(event.elapsedMs >= 0);
+        assert.ok(event.modelCallCount > 0);
+        assert.ok(event.inputCharacters > 0);
+        assert.ok(event.outputCharacters > 0);
+        assert.equal(event.errorCategory, 'none');
+        assert.equal(event.failingStage, null);
+    }
+    assert.ok(!JSON.stringify(diagnostics).includes(fields.target));
+    assert.ok(!JSON.stringify(diagnostics).includes(fields.note));
+});
+
+test('mock: MemGPT deduplicates repeated model-selected memory IDs before updating its bounded window', async () => {
+    const state = fixture();
+    state.input.method = 'memgpt';
+    addApprovedHistory(state, state.related);
+    let selected;
+    const provider = scriptedProvider((context, index) => {
+        if (index === 0) {
+            selected = context.catalog.find(memory => memory.memoryId.startsWith('approved:')).memoryId;
+            return { action: 'read_memory', memoryIds: [selected, selected] };
+        }
+        assert.equal(context.memories.filter(memory => memory.memoryId === selected).length, 1);
+        return { action: 'answer', answer: answer(context, { evidenceIds: [context.target.memoryId, selected] }) };
+    });
+    const result = await createAgentAdvice({ env, fetchImpl: provider.fetchImpl }).run(state);
+    assert.equal(result.usage.calls, 2);
+    assert.equal(result.evidence.filter(item => item.memoryId === selected).length, 1);
+});
+
+test('mock: one method failure leaves other synthetic method results available and logs only a safe category', async () => {
+    const logs = [];
+    const service = createAgentAdvice({ env, logger: { info: (_name, event) => logs.push(event), warn: (_name, event) => logs.push(event) }, fetchImpl: async (_url, options) => {
+        const context = JSON.parse(JSON.parse(options.body).messages[1].content);
+        if (context.stage === 'direct') return new Response(JSON.stringify({ error: 'PRIVATE_SYNTHETIC_SENTINEL' }), { status: 500 });
+        if (context.stage === 'ga-reflect') return response({ observations: [{ text: '合成条件を確認する。', evidenceIds: [context.target.memoryId] }], questions: [] });
+        if (context.stage === 'memgpt') return response({ action: 'answer', answer: answer(context) });
+        return response(answer(context));
+    } });
+    const requests = ['direct', 'ga', 'memgpt'].map(method => {
+        const state = fixture();
+        state.input.method = method;
+        return service.run(state);
+    });
+    const results = await Promise.allSettled(requests);
+    assert.equal(results[0].status, 'rejected');
+    assert.equal(results[1].status, 'fulfilled');
+    assert.equal(results[2].status, 'fulfilled');
+    assert.ok(logs.some(event => event.method === 'direct' && event.errorCategory === 'upstream_http_error' && event.failingStage === 'direct'));
+    assert.ok(!JSON.stringify(logs).includes('PRIVATE_SYNTHETIC_SENTINEL'));
+});
+
+test('mock: local context overflow retries with bounded excerpts and marks advice as partial', async () => {
+    const state = fixture();
+    const fields = makeLongSyntheticFields();
+    state.target.directive.text = fields.target;
+    state.related.directive.text = fields.neighbor;
+    state.input.draft.text = fields.target;
+    let calls = 0, originalLength = 0, compactLength = 0;
+    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview' }, fetchImpl: async (_url, options) => {
+        calls++;
+        const context = JSON.parse(JSON.parse(options.body).messages[1].content);
+        if (calls === 1) {
+            originalLength = context.memories.reduce((sum, memory) => sum + memory.text.length, 0);
+            return new Response(JSON.stringify({ error: 'input length exceeds context length 8192' }), { status: 500 });
+        }
+        compactLength = context.memories.reduce((sum, memory) => sum + memory.text.length, 0);
+        assert.ok(context.memories.some(memory => memory.truncated));
+        return response(answer(context));
+    } });
+    const result = await service.run(state);
+    assert.equal(calls, 2);
+    assert.ok(compactLength < originalLength);
+    assert.equal(result.usage.calls, 2);
+    assert.ok(result.uncertainties.some(item => item.includes('省略部分')));
 });
 
 test('local compact draft inherits only unchanged fields and preserves explicit edits', async () => {

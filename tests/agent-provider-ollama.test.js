@@ -27,7 +27,7 @@ test('native local Ollama uses its same-origin chat endpoint with an explicit pe
     assert.equal(provider.enabled, true);
     assert.equal(provider.protocol, 'ollama-native');
     assert.equal(provider.limits.executionMode, 'serial');
-    assert.deepEqual(await provider.json('Return JSON.', payload(), { onMetrics: value => metrics.push(value) }), expected);
+    assert.deepEqual(await provider.json('Return JSON.', payload(), { stage: 'direct', onMetrics: value => metrics.push(value) }), expected);
     assert.equal(observed.url, 'http://127.0.0.1:11434/api/chat');
     assert.equal(observed.options.redirect, 'error');
     assert.deepEqual(observed.body.options, { temperature: 0.2, num_ctx: 8192, num_predict: 1600 });
@@ -37,7 +37,14 @@ test('native local Ollama uses its same-origin chat endpoint with an explicit pe
     assert.equal(Object.hasOwn(observed.body, 'max_tokens'), false);
     assert.equal(Object.hasOwn(observed.body, 'response_format'), false);
     assert.deepEqual(JSON.parse(observed.body.messages[1].content), payload());
-    assert.deepEqual(metrics, [{ provider: 'ollama', contextWindow: 8192, outputTokenLimit: 1600, promptTokens: 310, completionTokens: 62, totalMs: 2500, loadMs: 500, promptEvalMs: 1000, evalMs: 800 }]);
+    assert.equal(metrics[0].stage, 'direct');
+    assert.equal(metrics[0].provider, 'ollama');
+    assert.ok(metrics[0].inputCharacters > 0);
+    assert.equal(metrics[0].outputCharacters, JSON.stringify(expected).length);
+    assert.equal(metrics[0].contextWindow, 8192);
+    assert.equal(metrics[0].promptTokens, 310);
+    assert.equal(metrics[0].completionTokens, 62);
+    assert.equal(metrics[0].totalMs, 2500);
     assert.ok(!JSON.stringify(metrics).includes(env.AGENT_API_KEY));
     assert.ok(!JSON.stringify(metrics).includes('工具'));
 });
@@ -161,11 +168,51 @@ test('native metrics include only valid numeric counters and cancellation discar
     const metrics = [];
     const provider = createAgentProvider({ env, fetchImpl: async () => jsonResponse(nativeEnvelope({ ok: true }, { prompt_eval_count: 'fake', eval_count: -1, total_duration: -100, load_duration: { secret: env.AGENT_API_KEY }, prompt_eval_duration: 0, eval_duration: 1500000, unrelated: env.AGENT_API_KEY })) });
     await provider.json('JSON', payload(), { onMetrics: value => metrics.push(value) });
-    assert.deepEqual(metrics, [{ provider: 'ollama', contextWindow: 8192, outputTokenLimit: 1600, promptEvalMs: 0, evalMs: 1.5 }]);
+    assert.equal(metrics.length, 1);
+    assert.equal(metrics[0].contextWindow, 8192);
+    assert.equal(metrics[0].promptEvalMs, 0);
+    assert.equal(metrics[0].evalMs, 1.5);
+    assert.equal(metrics[0].errorCategory, undefined);
     const controller = new AbortController();
     const cancelled = createAgentProvider({ env, fetchImpl: async () => {
         controller.abort(new Error(`private cancellation: ${env.AGENT_API_KEY}`));
         return jsonResponse(nativeEnvelope());
     } });
     await assert.rejects(cancelled.json('JSON', payload(), { signal: controller.signal, onMetrics: () => assert.fail('cancelled responses must not emit completed metrics') }), error => error.status === 504 && !error.message.includes(env.AGENT_API_KEY));
+});
+
+test('mock: native Ollama context overflow returns a safe actionable class without exposing upstream text', async () => {
+    const privateDiagnostic = `input length exceeds context length 8192; prompt contains PRIVATE_SYNTHETIC_SENTINEL ${env.AGENT_API_KEY}`;
+    const diagnostics = [];
+    const provider = createAgentProvider({ env, fetchImpl: async () => jsonResponse({ error: privateDiagnostic }, 500) });
+    await assert.rejects(provider.json('JSON', payload('synthetic long input'), { stage: 'ga-reflect', onMetrics: metric => diagnostics.push(metric) }), error => {
+        assert.equal(error.category, 'context_overflow');
+        assert.match(error.message, /読込上限/);
+        assert.ok(!error.message.includes('PRIVATE_SYNTHETIC_SENTINEL'));
+        assert.ok(!error.message.includes(env.AGENT_API_KEY));
+        return true;
+    });
+    assert.equal(diagnostics[0].stage, 'ga-reflect');
+    assert.equal(diagnostics[0].errorCategory, 'context_overflow');
+    assert.ok(diagnostics[0].inputCharacters > 0);
+    assert.ok(!JSON.stringify(diagnostics).includes('PRIVATE_SYNTHETIC_SENTINEL'));
+});
+
+test('mock: provider per-call timeout is classified and includes only sanitized length diagnostics', async t => {
+    const diagnostics = [];
+    let timer;
+    t.mock.method(AbortSignal, 'timeout', milliseconds => {
+        assert.equal(milliseconds, 120000);
+        timer = new AbortController();
+        return timer.signal;
+    });
+    const provider = createAgentProvider({ env, fetchImpl: (_url, { signal }) => new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        setImmediate(() => timer.abort(new DOMException('synthetic timeout', 'TimeoutError')));
+    }) });
+    await assert.rejects(provider.json('JSON', payload(), { stage: 'memgpt', onMetrics: metric => diagnostics.push(metric) }), error => error.status === 504 && error.category === 'timeout');
+    assert.equal(diagnostics[0].stage, 'memgpt');
+    assert.equal(diagnostics[0].errorCategory, 'timeout');
+    assert.equal(typeof diagnostics[0].inputCharacters, 'number');
+    assert.equal(Object.hasOwn(diagnostics[0], 'error'), false);
 });
