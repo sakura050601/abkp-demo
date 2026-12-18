@@ -1,4 +1,5 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Lightbulb, RefreshCw, Check, AlertTriangle } from "lucide-react";
 import "./AgentAdvice.css";
 
@@ -82,8 +83,10 @@ function ResultEvidence({ result }) {
   const uncertainties = (result.uncertainties || []).map(valueText).filter(Boolean);
   const checks = (result.checks || []).map(valueText).filter(Boolean);
   return <>
-    {uncertainties.length > 0 && <div className="agent-questions"><h5>まだ確認が必要なこと</h5><ul>{uncertainties.map((value, i) => <li key={i}>{value}</li>)}</ul></div>}
-    {checks.length > 0 && <div className="agent-checks"><h5>修正前の確認事項</h5><ul>{checks.map((value, i) => <li key={i}>{value}</li>)}</ul></div>}
+    {(uncertainties.length > 0 || checks.length > 0) && <details className="agent-review-details"><summary>確認事項（{uncertainties.length + checks.length}件）</summary>
+      {uncertainties.length > 0 && <div className="agent-questions"><h5>まだ確認が必要なこと</h5><ul>{uncertainties.map((value, i) => <li key={i}>{value}</li>)}</ul></div>}
+      {checks.length > 0 && <div className="agent-checks"><h5>修正前の確認事項</h5><ul>{checks.map((value, i) => <li key={i}>{value}</li>)}</ul></div>}
+    </details>}
     <details className="agent-evidence"><summary>参照した根拠（{evidence.length}件）</summary>
       {evidence.length ? evidence.map((item, index) => <article key={`${item.memoryId || item.cardId}-${index}`}>
         <strong>{item.directiveId || item.label || "参照資料"}</strong>
@@ -109,6 +112,7 @@ export default function AgentAdvice({
   placement = "editor", adoptDisabled = false, adoptDisabledReason = "",
   generationDisabled = false, generationDisabledReason = "",
   targetControl = null,
+  previewHost = null,
 }) {
   const fieldId = useId();
   const comparison = placement === "comparison";
@@ -128,7 +132,7 @@ export default function AgentAdvice({
   const related = [...new Set(relatedCardIds.filter((id) => id !== card.id))].sort();
   const scopedRelatedDirectives = [...new Set(relatedDirectiveIds)].filter(id => id !== card.directive.id).sort();
   const versionScopedAdvice = Boolean(card.workspaceId) || (typeof card.ledgerVersionId === "string" && card.ledgerVersionId.startsWith("localpv_"));
-  const inputKey = JSON.stringify({ cardId: card.id, ledgerVersionId: card.ledgerVersionId, sourceProjectId: card.sourceProjectId, directiveId: card.directive.id, workspaceId: card.workspaceId, version: card.version, relatedCardIds: related, relatedDirectiveIds: scopedRelatedDirectives, draft, question });
+  const inputKey = JSON.stringify({ cardId: card.id, internalProjectId: card.internalProjectId, ledgerVersionId: card.ledgerVersionId, sourceProjectId: card.sourceProjectId, directiveId: card.directive.id, workspaceId: card.workspaceId, version: card.version, relatedCardIds: related, relatedDirectiveIds: scopedRelatedDirectives, draft, question });
   const latestInputKey = useRef(inputKey);
   latestInputKey.current = inputKey;
   const methods = useMemo(() => {
@@ -170,8 +174,8 @@ export default function AgentAdvice({
     setSelectedMethods((values) => values.includes(id) ? values.filter((value) => value !== id) : [...values, id]);
   }
 
-  async function generate() {
-    const ids = selectedMethods.filter((id) => methods.some((method) => method.id === id));
+  async function generate(onlyMethod = null) {
+    const ids = (onlyMethod ? [onlyMethod] : selectedMethods).filter((id) => methods.some((method) => method.id === id));
     if (!enabled || generationDisabled || generating || busy || !ids.length) return;
     active.current.controller?.abort();
     const controller = new AbortController();
@@ -182,7 +186,7 @@ export default function AgentAdvice({
     setGenerating(true);
     setAdoptedRunId(null);
     setConnectionFailure({ label: "応答を確認中…", detail: "AIモデルの応答を確認しています。" });
-    setPreviewMethod(comparison ? null : ids[0]);
+    setPreviewMethod(comparison ? (onlyMethod ? previewMethod : null) : ids[0]);
     const serial = config.executionMode === "serial";
     const requestTimeout = Number.isFinite(config.requestTimeoutMs) ? Math.min(365000, Math.max(95000, config.requestTimeoutMs)) : 95000;
     setRuns((previous) => ({ ...previous, ...Object.fromEntries(ids.map((method) => [method, { status: serial ? "queued" : "pending", inputKey: snapshotKey }])) }));
@@ -255,6 +259,24 @@ export default function AgentAdvice({
     onAdopt(proposal, result);
   }
 
+  const selectedPreview = result && <section className="agent-selected-preview" aria-label={`${methodLabel(result.method)}の変更プレビュー`}>
+    <h4>変更プレビュー · {methodLabel(result.method)}</h4>
+    <p className="agent-preview-caption">承認前の台帳 v{card.version} と比較します。</p>
+    {proposal ? <>
+      <ChangePreview title="本文" before={card.directive.text} after={proposal.text} />
+      <ChangePreview title="適用範囲" before={card.directive.scope} after={proposal.scope} />
+      <ChangePreview title="キーワード" before={card.directive.topics.join(" / ")} after={proposal.keywords.join(" / ")} />
+      <div className="agent-reason"><h5>修正理由の案</h5><p>{proposal.reason}</p></div>
+    </> : <p className="agent-no-proposal">本文の修正案はありません。判断と確認事項を参考にしてください。</p>}
+    <ResultEvidence result={result} />
+    {proposal && <div className="agent-adopt">
+      <p>{comparison ? "この案を選ぶと、本文・適用範囲・キーワード・修正理由を入れたフォームが開きます。保存して承認へ進むまでは台帳は変わりません。" : "反映すると、本文・適用範囲・キーワード・修正理由の入力欄がこの案に置き換わります。"}</p>
+      <button type="button" className="secondary" disabled={busy || stale || adopted || !hasChange || adoptDisabled || !onAdopt} onClick={adopt}><Check size={15} />{adopted ? "入力欄へ反映済み" : comparison ? "この案で修正フォームを開く" : "この案を入力欄に反映"}</button>
+      {adoptDisabled && adoptDisabledReason && <p>{adoptDisabledReason}</p>}
+      {!hasChange && <p>原文と同じため、反映する変更はありません。</p>}
+      {adopted && <p role="status">{comparison ? "修正フォームに反映しました。内容を確認・調整してから保存し、承認経路へ進んでください。" : "入力欄に反映しました。内容を確認してから、下の保存ボタンで承認経路へ進んでください。"}</p>}
+    </div>}
+  </section>;
   return <section className={`agent-advice${comparison ? " agent-advice-comparison" : ""}`} aria-labelledby={`${fieldId}-title`}>
     <div className="agent-action-row">
       <h4 id={`${fieldId}-title`}><Lightbulb size={16} />AI参考案</h4>
@@ -270,8 +292,8 @@ export default function AgentAdvice({
       </details>}
     </div>
     {(!enabled || generationDisabled) && <p className="agent-permission-note" role="status">{enabled ? generationDisabledReason || connection.detail : connection.detail}</p>}
-      <details className="agent-options" open={true}><summary>方法・確認事項</summary>
-      <p className="agent-method-note">{selectedMethods.length}方式を実行します。MemGPT型・GA型（Generative Agents）は、それぞれの記憶の扱いを取り入れた軽量実装です。</p>
+      <details className="agent-options"><summary>実行方式を選ぶ（{selectedMethods.length}件選択）</summary>
+      <p className="agent-method-note">MemGPT型・GA型（Generative Agents）は、それぞれの記憶の扱いを取り入れた軽量実装です。</p>
       <fieldset className="agent-methods" disabled={!enabled || generationDisabled || generating || busy}>
       <legend>比較する方法</legend>
       {methods.map((method) => <label key={method.id}>
@@ -297,34 +319,14 @@ export default function AgentAdvice({
           {run?.status === "error" && <p className="agent-error" role="alert">{run.error}</p>}
           {run?.status === "completed" && <>
             <p className="agent-result-summary">{run.result.summary}</p>
-            {comparison && (run.result.proposal ? <div className="agent-proposal-summary" aria-label={`${methodLabel(method.id)}の修正参考案`}>
-              <h6>修正後の本文</h6><p className="agent-proposal-text">{run.result.proposal.text}</p>
-              <h6>適用範囲</h6><p>{run.result.proposal.scope}</p>
-              <h6>修正理由</h6><p>{run.result.proposal.reason}</p>
-            </div> : <p className="agent-no-proposal">この方法から本文の修正案は出ていません。判断と確認事項を参照してください。</p>)}
+            {comparison && !run.result.proposal && <p className="agent-no-proposal">本文の修正案はありません。判断と確認事項を参照してください。</p>}
             {run.inputKey !== inputKey && <p className="agent-result-outdated">変更前の条件で作成した参考案です。</p>}
             <div className="agent-result-actions"><button type="button" className="text-button" aria-pressed={previewMethod === method.id} onClick={() => setPreviewMethod(method.id)}>{methodLabel(method.id)}の詳細・変更案を見る</button>{run.result.cacheHit && <small>同条件の結果を再表示</small>}</div>
           </>}
+          {run?.status === "error" && <button type="button" className="text-button agent-retry" disabled={busy || generating || !enabled || generationDisabled} onClick={() => generate(method.id)}>この方式を再試行</button>}
         </article>;
       })}
     </div>}
-    {result && <section className="agent-selected-preview" aria-label={`${methodLabel(result.method)}の変更プレビュー`}>
-      <h4>変更プレビュー · {methodLabel(result.method)}</h4>
-      <p className="agent-preview-caption">承認前の台帳 v{card.version} と比較します。</p>
-      {proposal ? <>
-        <ChangePreview title="本文" before={card.directive.text} after={proposal.text} />
-        <ChangePreview title="適用範囲" before={card.directive.scope} after={proposal.scope} />
-        <ChangePreview title="キーワード" before={card.directive.topics.join(" / ")} after={proposal.keywords.join(" / ")} />
-        <div className="agent-reason"><h5>修正理由の案</h5><p>{proposal.reason}</p></div>
-      </> : <p className="agent-no-proposal">本文の修正案はありません。判断と確認事項を参考にしてください。</p>}
-      <ResultEvidence result={result} />
-      {proposal && <div className="agent-adopt">
-        <p>{comparison ? "この案を選ぶと、本文・適用範囲・キーワード・修正理由を入れたフォームが開きます。保存して承認へ進むまでは台帳は変わりません。" : "反映すると、本文・適用範囲・キーワード・修正理由の入力欄がこの案に置き換わります。"}</p>
-        <button type="button" className="secondary" disabled={busy || stale || adopted || !hasChange || adoptDisabled || !onAdopt} onClick={adopt}><Check size={15} />{adopted ? "入力欄へ反映済み" : comparison ? "この案で修正フォームを開く" : "この案を入力欄に反映"}</button>
-        {adoptDisabled && adoptDisabledReason && <p>{adoptDisabledReason}</p>}
-        {!hasChange && <p>原文と同じため、反映する変更はありません。</p>}
-        {adopted && <p role="status">{comparison ? "修正フォームに反映しました。内容を確認・調整してから保存し、承認経路へ進んでください。" : "入力欄に反映しました。内容を確認してから、下の保存ボタンで承認経路へ進んでください。"}</p>}
-      </div>}
-    </section>}
+    {comparison && previewHost ? createPortal(selectedPreview, previewHost) : selectedPreview}
   </section>;
 }
