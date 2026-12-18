@@ -124,20 +124,20 @@ test('local direct advice sends the selected original and comparison records tog
 test('browser comparison payload resolves source scope and preserves draft and optional question', async t => {
     const api = await start(t, (_payload, context) => {
         assert.deepEqual(context.input, {
-            ledgerVersionId: versionId, sourceProjectId: 'source-a', directiveId: 'dir-0001', version: 1,
+            ledgerVersionId: api.selectedVersionId, sourceProjectId: 'source-a', directiveId: 'dir-0001', version: 1,
             method: 'direct', relatedDirectiveIds: ['dir-0002'], relatedCardIds: ['dir-0002'],
             draft: { text: 'Synthetic edited draft.', scope: 'Synthetic revised scope', keywords: ['synthetic', 'edited'], reason: 'Synthetic correction reason.' },
             question: 'Synthetic user question?'
         });
-        return finalAnswer(['M1', 'M2']);
+        return finalAnswer(context.memories.slice(0, 2).map(memory => memory.memoryId));
     });
     const result = await api.request('/agent-advice', {
-        cardId: `source:${versionId}:dir-0001`, version: 1, method: 'direct', relatedCardIds: [`source:${versionId}:dir-0002`],
+        cardId: `source:${api.selectedVersionId}:dir-0001`, version: 1, method: 'direct', relatedCardIds: [`source:${api.selectedVersionId}:dir-0002`],
         draft: { text: 'Synthetic edited draft.', scope: 'Synthetic revised scope', keywords: ['synthetic', 'edited'], reason: 'Synthetic correction reason.' },
         question: 'Synthetic user question?'
     });
     assert.equal(result.status, 200);
-    assert.equal(result.data.ledgerVersionId, versionId);
+    assert.equal(result.data.ledgerVersionId, api.selectedVersionId);
     assert.equal(result.data.internalProjectId, 'internal-one');
     assert.equal(result.data.sourceProjectId, 'source-a');
     assert.equal(result.data.directiveId, 'dir-0001');
@@ -148,11 +148,11 @@ test('browser comparison payload resolves source scope and preserves draft and o
 test('browser workspace card is resolved against authenticated workspace scope and retains workspace identity', async t => {
     const api = await start(t, (_payload, context) => {
         assert.equal(context.input.workspaceId, 'workspace-fixture-1');
-        assert.equal(context.input.ledgerVersionId, versionId);
+        assert.equal(context.input.ledgerVersionId, api.selectedVersionId);
         assert.equal(context.input.sourceProjectId, 'source-a');
         assert.equal(context.input.directiveId, 'dir-0001');
         assert.equal(context.input.question, 'Synthetic workspace question.');
-        return finalAnswer(['M1']);
+        return finalAnswer([context.memories[0].memoryId]);
     });
     const body = { cardId: 'workspace:workspace-fixture-1:dir-0001', version: 1, method: 'direct', relatedCardIds: [],
         draft: { text: 'Synthetic workspace draft.', scope: 'Synthetic workspace scope', keywords: ['workspace'], reason: 'Synthetic workspace reason.' },
@@ -161,7 +161,7 @@ test('browser workspace card is resolved against authenticated workspace scope a
     assert.equal(result.status, 200);
     assert.equal(result.data.workspaceId, 'workspace-fixture-1');
     assert.equal(result.data.internalProjectId, 'internal-one');
-    assert.equal(result.data.ledgerVersionId, versionId);
+    assert.equal(result.data.ledgerVersionId, api.selectedVersionId);
     assert.equal(result.data.sourceProjectId, 'source-a');
     assert.equal(result.data.directiveId, 'dir-0001');
     assert.equal((await api.request('/agent-advice', { ...body, cardId: 'workspace:workspace-other-1:dir-0001' })).status, 404);
