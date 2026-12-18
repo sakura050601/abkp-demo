@@ -91,6 +91,7 @@ export default function KnowledgeGraph({
     [listPage, setListPage] = useState(0),
     [evidenceLimit, setEvidenceLimit] = useState(8);
   const [correctionDraft, setCorrectionDraft] = useState(null);
+  const [comparisonFormDrafts, setComparisonFormDrafts] = useState({});
   const [workspaceConfirmCard, setWorkspaceConfirmCard] = useState(null);
   const [workspaceConfirmChecked, setWorkspaceConfirmChecked] = useState(false);
   const [workspaceConfirmError, setWorkspaceConfirmError] = useState("");
@@ -1001,6 +1002,8 @@ export default function KnowledgeGraph({
             localPreviewMode={localPreviewCorrection || localPreviewApprovalMode}
             onSave={workspaceCorrection || localPreviewCorrection ? onWorkspaceCorrectionSave : null}
             correctionDraft={correctionDraft}
+            correctionFormDrafts={comparisonFormDrafts}
+            onComparisonFormDraftChange={(key, values) => setComparisonFormDrafts(previous => ({ ...previous, [key]: values }))}
             onWorkspaceAdopt={localPreviewCorrection ? correction : null}
             onCorrectionSaved={onCorrectionSaved}
             open={open}
@@ -1019,9 +1022,10 @@ export default function KnowledgeGraph({
   );
 }
 
-function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, command, commandError, workspaceMode, localPreviewMode, onSave, correctionDraft, onWorkspaceAdopt, onCorrectionSaved, open }) {
+function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, command, commandError, workspaceMode, localPreviewMode, onSave, correctionDraft, correctionFormDrafts = {}, onComparisonFormDraftChange, onWorkspaceAdopt, onCorrectionSaved, open }) {
   const [targetId, setTargetId] = useState(() => (cards.find(c => c.directive.id === correctionDraft?.directiveId) || cards.find(canEdit) || cards[0]).id);
   const [adoptedAdvice, setAdoptedAdvice] = useState(null);
+  const [previewHost, setPreviewHost] = useState(null);
   const target = cards.find(c => c.id === targetId) || cards.find(canEdit) || cards[0];
   const directive = target.pendingCorrection?.directive || target.directive;
   const localLedger = typeof target.ledgerVersionId === "string" && target.ledgerVersionId.startsWith("localpv_");
@@ -1030,10 +1034,12 @@ function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, comm
   const disabledReason = comparisonError || (scopeMissing ? "来源项目または指示 ID を確認できないため、AI参考案は作成できません。手動修正は利用できます。" : "参考案を作成できるのは、この知識の所有者で、草案・差戻し・承認済みの状態の場合です。別の対象を選ぶか、所有者に確認してください。");
   const comparisonReason = `関連知識 ${cards.map(c => c.directive.id).join(" / ")} の食い違いを確認：\n`;
   const editable = canEdit(target);
+  const formContext = JSON.stringify([target.id, target.internalProjectId || null, target.ledgerVersionId, target.sourceProjectId, target.directive.id, target.version, target.workspaceId || null]);
+  const saveFormDraft = values => onComparisonFormDraftChange?.(formContext, values);
   return <div className="network-comparison-workspace" aria-label="AI参考案と修正フォーム">
     <section className="network-comparison-advice" aria-label="比較から参考案を作成">
       <AgentAdvice
-        key={target.id}
+        key={JSON.stringify([target.id, target.internalProjectId || null, target.ledgerVersionId, target.sourceProjectId, target.directive.id, target.version, target.workspaceId || null])}
         placement="comparison"
         card={target}
         relatedCardIds={cards.filter(c => c.id !== target.id).map(c => c.id)}
@@ -1045,19 +1051,23 @@ function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, comm
         generationDisabledReason={disabledReason}
         adoptDisabled={!allowed}
         adoptDisabledReason={disabledReason}
+        previewHost={previewHost}
         targetControl={<label className="network-advice-target">修正対象<select aria-label="参考案を作る対象" value={target.id} disabled={busy} onChange={event => { setAdoptedAdvice(null); setTargetId(event.target.value); }}>{cards.map(c => <option key={c.id} value={c.id}>{c.directive.id}</option>)}</select></label>}
         onAdopt={(proposal, result) => onWorkspaceAdopt ? onWorkspaceAdopt(target, proposal, result) : setAdoptedAdvice({ cardId: target.id, directiveId: target.directive.id, version: target.version, proposal, result })}
       />
     </section>
-    {editable && (!localPreviewMode || workspaceMode) && <section className="network-comparison-editor" aria-label="修正フォーム">
+    {editable && (!localPreviewMode || workspaceMode) ? <section className="network-comparison-editor" aria-label="修正フォーム">
+      <div className="network-comparison-preview-host" ref={setPreviewHost} />
       <CorrectionForm
-        key={`${target.id}:${target.version}:${adoptedAdvice?.result.runId || "manual"}`}
+        key={formContext}
         card={target}
         initialAdvice={adoptedAdvice?.cardId === target.id && adoptedAdvice.version === target.version
           ? adoptedAdvice
           : correctionDraft?.directiveId === target.directive.id && correctionDraft.version === target.version
             ? correctionDraft
             : null}
+        savedValues={correctionFormDrafts[formContext] || null}
+        onDraftChange={saveFormDraft}
         command={command}
         busy={busy}
         cancel={() => setAdoptedAdvice(null)}
@@ -1073,6 +1083,11 @@ function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, comm
         hideAgentAdvice
         onSave={onSave ? payload => onSave(target, payload) : null}
       />
+    </section> : <section className="network-comparison-editor network-comparison-guide" aria-label="修正作業の案内">
+      <div className="network-comparison-preview-host" ref={setPreviewHost} />
+      <h3>修正を始めるには</h3>
+      <p>{workspaceMode ? "この作業コピーでは選択した指示だけを編集できます。対象を確認し、権限のある作業コピーを開いてください。" : "修正フォームはこの指示の所有者が利用できます。選択中の参考案と変更内容を確認し、所有者に修正を依頼してください。"}</p>
+      <p className="muted">AI参考案は入力候補です。採用しても台帳や承認状態は変わりません。</p>
     </section>}
   </div>;
 }
@@ -1080,6 +1095,8 @@ function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, comm
 function CorrectionForm({
   card,
   initialAdvice = null,
+  savedValues = null,
+  onDraftChange = null,
   command,
   busy,
   cancel,
@@ -1102,6 +1119,18 @@ function CorrectionForm({
   const [reason, setReason] = useState(
     initialAdvice ? agentProposalReason(initialAdvice.proposal, initialAdvice.result) : card.pendingCorrection?.reason || comparisonReason,
   );
+  useEffect(() => {
+    if (!savedValues) return;
+    setText(savedValues.text);
+    setScope(savedValues.scope);
+    setKeywords(savedValues.keywords);
+    setReason(savedValues.reason);
+  }, [savedValues]);
+  function changeDraft(field, value) {
+    const values = { text, scope, keywords, reason, [field]: value };
+    ({ text: setText, scope: setScope, keywords: setKeywords, reason: setReason })[field](value);
+    onDraftChange?.(values);
+  }
   const [saveError, setSaveError] = useState("");
   async function submit(event) {
     event.preventDefault();
@@ -1143,10 +1172,9 @@ function CorrectionForm({
         generationDisabledReason={adviceDisabledReason}
         draft={{ text, scope, keywords: keywords.split(",").map((value) => value.trim()).filter(Boolean), reason }}
         onAdopt={(proposal, result) => {
-          setText(proposal.text);
-          setScope(proposal.scope);
-          setKeywords(proposal.keywords.join(", "));
-          setReason(agentProposalReason(proposal, result));
+          const adopted = { text: proposal.text, scope: proposal.scope, keywords: proposal.keywords.join(", "), reason: agentProposalReason(proposal, result) };
+          setText(adopted.text); setScope(adopted.scope); setKeywords(adopted.keywords); setReason(adopted.reason);
+          onDraftChange?.(adopted);
           setSaveError("");
         }}
       />}
@@ -1157,7 +1185,7 @@ function CorrectionForm({
           rows={5}
           maxLength={12000}
           value={text}
-          onChange={(event) => setText(event.target.value)}
+          onChange={(event) => changeDraft("text", event.target.value)}
           required
         />
       </label>
@@ -1167,7 +1195,7 @@ function CorrectionForm({
           aria-labelledby={`${fieldId}-scope-label`}
           maxLength={500}
           value={scope}
-          onChange={(event) => setScope(event.target.value)}
+          onChange={(event) => changeDraft("scope", event.target.value)}
           required
         />
       </label>
@@ -1176,7 +1204,7 @@ function CorrectionForm({
         <input
           aria-labelledby={`${fieldId}-keywords-label`}
           value={keywords}
-          onChange={(event) => setKeywords(event.target.value)}
+          onChange={(event) => changeDraft("keywords", event.target.value)}
           placeholder="カンマ区切り"
         />
       </label>
@@ -1187,7 +1215,7 @@ function CorrectionForm({
           rows={3}
           maxLength={2000}
           value={reason}
-          onChange={(event) => setReason(event.target.value)}
+          onChange={(event) => changeDraft("reason", event.target.value)}
           required
         />
       </label>

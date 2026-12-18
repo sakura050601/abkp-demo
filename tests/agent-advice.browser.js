@@ -93,7 +93,9 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(comparison.locator('.agent-result')).toHaveCount(0);
   await expect(comparison.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeVisible();
   await expect(comparison.locator('.agent-methods input[type="checkbox"]:checked')).toHaveCount(3);
+  assert.equal(await comparison.locator('details.agent-options').evaluate(element => element.open), false, 'method selection is collapsed until requested');
   await expect(comparison.locator(".correction-form")).toBeVisible();
+  await page.getByLabel('修正後の指示', { exact: true }).fill('未保存の人手編集 dir-0001');
   assert.equal(calls.length, 0, "opening pair comparison must not invoke an LLM");
   const firstMethod = pauseNextMethod('direct');
   await generate.click();
@@ -107,6 +109,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText("モデルに接続できません");
   await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
   await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
+  assert.equal(await comparison.locator('.agent-result').count(), 3, 'each method has its own compact summary card');
   await expect(comparison.locator('.agent-selected-preview')).toHaveCount(0);
   await expect(comparison.locator(".correction-form")).toBeVisible();
   assert.equal((await getState()).revision, 0);
@@ -118,12 +121,19 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(generate).toBeEnabled();
   assert.equal(calls.length, 3, "switching the target must clear results without invoking an LLM");
   await comparison.getByLabel('参考案を作る対象', { exact: true }).selectOption(firstCard.id);
+  await expect(page.getByLabel('修正後の指示', { exact: true })).toHaveValue('未保存の人手編集 dir-0001');
   await expect(generate).toBeEnabled();
   await generate.click();
   await expect(generate).toBeEnabled();
   assert.equal(calls.length, 6);
   await page.getByRole("button", { name: "GA型の詳細・変更案を見る", exact: true }).click();
-  await expect(page.getByRole("region", { name: "GA型の変更プレビュー" })).toContainText("保守時は工具の操作空間を確認する。");
+  const selectedPreview = page.getByRole("region", { name: "GA型の変更プレビュー" });
+  await expect(selectedPreview).toContainText("保守時は工具の操作空間を確認する。");
+  await expect(selectedPreview).toContainText('適用範囲');
+  await expect(selectedPreview).toContainText('キーワード');
+  await expect(selectedPreview.locator('details.agent-review-details')).toBeVisible();
+  await expect(selectedPreview.locator('details.agent-evidence')).toBeVisible();
+  await expect(selectedPreview.locator('details.agent-trace')).toBeVisible();
   await page.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
   const adopt = page.getByRole("button", { name: "この案で修正フォームを開く", exact: true });
   await expect(adopt).toBeEnabled();
@@ -164,9 +174,29 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
     await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
   }
   memgptUnavailable = false;
+  const retryCount = calls.length;
+  forcedFailure = 'retry only this method';
+  memgptUnavailable = true;
+  await comparison.getByRole('article', { name: 'MemGPT型の結果' }).getByRole('button', { name: 'この方式を再試行', exact: true }).click();
+  await expect(generate).toBeEnabled();
+  assert.equal(calls.length, retryCount + 1, 'retry invokes only the failed method');
+  assert.equal(calls.at(-1).method, 'memgpt');
+  await expect(page.getByRole('article', { name: '直接比較の結果' })).toContainText(proposedDirect);
+  await expect(page.getByRole('article', { name: 'GA型の結果' })).toContainText('保守時は工具の操作空間を確認する。');
+  memgptUnavailable = false;
   await openMethodOptions();
   await comparison.getByRole('button', { name: '3方式を選択', exact: true }).click();
 
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const wideAdvice = await comparison.locator('.network-comparison-advice').boundingBox();
+  const wideEditor = await comparison.locator('.network-comparison-editor').boundingBox();
+  assert.ok(wideAdvice && wideEditor && Math.abs(wideAdvice.y - wideEditor.y) < 12, '1440x900 retains the desktop two-column workspace without zoom');
+  await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-advice-1440x900.png" });
+  await page.setViewportSize({ width: 1920, height: 1080 });
+  const largeAdvice = await comparison.locator('.network-comparison-advice').boundingBox();
+  const largeEditor = await comparison.locator('.network-comparison-editor').boundingBox();
+  assert.ok(largeAdvice && largeEditor && Math.abs(largeAdvice.y - largeEditor.y) < 12, '1920x1080 retains the desktop two-column workspace without zoom');
+  await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-advice-1920x1080.png" });
   await page.setViewportSize({ width: 1080, height: 1000 });
   await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-reference-preview.png" });
   await page.setViewportSize({ width: 390, height: 844 });
