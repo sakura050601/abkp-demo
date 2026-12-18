@@ -109,8 +109,10 @@ function ResultEvidence({ result }) {
 
 export default function AgentAdvice({
   card, relatedCardIds = [], relatedDirectiveIds = [], draft, request, onAdopt, busy = false,
+  initialQuestion = "", onQuestionChange = null, questionEditableWhenUnavailable = false,
   placement = "editor", adoptDisabled = false, adoptDisabledReason = "",
   generationDisabled = false, generationDisabledReason = "",
+  methodSelectionDisabled = false,
   targetControl = null,
   previewHost = null,
 }) {
@@ -122,7 +124,7 @@ export default function AgentAdvice({
   const [connected, setConnected] = useState(false);
   const [connectionFailure, setConnectionFailure] = useState(null);
   const [selectedMethods, setSelectedMethods] = useState(() => comparison ? DEFAULT_METHODS.map((method) => method.id) : ["direct"]);
-  const [question, setQuestion] = useState("");
+  const [question, setQuestion] = useState(initialQuestion);
   const [runs, setRuns] = useState({});
   const [previewMethod, setPreviewMethod] = useState(() => comparison ? null : "direct");
   const [generating, setGenerating] = useState(false);
@@ -297,7 +299,7 @@ export default function AgentAdvice({
       <div className="agent-options">
       <p className="agent-options-heading">実行方式を選ぶ（{selectedMethods.length}件選択）</p>
       <p className="agent-method-note">MemGPT型・GA型（Generative Agents）は、それぞれの記憶の扱いを取り入れた軽量実装です。</p>
-      <fieldset className="agent-methods" disabled={!enabled || generationDisabled || generating || busy}>
+      <fieldset className="agent-methods" disabled={!enabled || methodSelectionDisabled || generating || busy}>
       <legend>比較する方法</legend>
       {methods.map((method) => <label key={method.id}>
         <input type="checkbox" checked={selectedMethods.includes(method.id)} onChange={() => toggleMethod(method.id)} />
@@ -306,7 +308,7 @@ export default function AgentAdvice({
       <button type="button" className="text-button" disabled={!enabled || generationDisabled} onClick={() => setSelectedMethods(methods.map((method) => method.id))}>3方式を選択</button>
       </fieldset>
       <label className="agent-question" htmlFor={`${fieldId}-question`}>特に確認したいこと（任意）
-        <textarea id={`${fieldId}-question`} rows={2} maxLength={1000} value={question} disabled={!enabled || generationDisabled || busy} onChange={(event) => setQuestion(event.target.value)} placeholder="例：適用条件の違いか、後続の更新かを確認" />
+        <textarea id={`${fieldId}-question`} rows={2} maxLength={1000} value={question} disabled={!enabled || generationDisabled && !questionEditableWhenUnavailable || busy} onChange={(event) => { setQuestion(event.target.value); onQuestionChange?.(event.target.value); }} placeholder="例：適用条件の違いか、後続の更新かを確認" />
       </label>
       </div>
     {generating && <p className="agent-wait" role="status">{config.executionMode === "serial" ? "本機のモデルで1方式ずつ実行しています。完了した結果から表示します。" : "完了した結果から表示します。"}</p>}

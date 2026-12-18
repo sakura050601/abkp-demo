@@ -92,6 +92,8 @@ export default function KnowledgeGraph({
     [evidenceLimit, setEvidenceLimit] = useState(8);
   const [correctionDraft, setCorrectionDraft] = useState(null);
   const [comparisonFormDrafts, setComparisonFormDrafts] = useState({});
+  const [comparisonQuestionDrafts, setComparisonQuestionDrafts] = useState({});
+  const [comparisonTarget, setComparisonTarget] = useState(null);
   const [workspaceConfirmCard, setWorkspaceConfirmCard] = useState(null);
   const [workspaceConfirmChecked, setWorkspaceConfirmChecked] = useState(false);
   const [workspaceConfirmError, setWorkspaceConfirmError] = useState("");
@@ -184,8 +186,9 @@ export default function KnowledgeGraph({
     );
   const compared = cards.filter((c) => compare.includes(c.id));
   const cardIdentity = cards.map((c) => `${c.id}:${c.ledgerVersionId || ""}:${c.workspaceId || ""}`).join("|");
-  const comparisonCohorts = new Set(compared.map(c => c.ledgerVersionId ? `ledger:${c.ledgerVersionId}` : batchByRaw.get(c.rawId) ? `batch:${batchByRaw.get(c.rawId)}` : `card:${c.id}`));
-  const comparisonAdviceError = comparisonCohorts.size > 1 ? "AI参考案の比較対象は、同じ台帳版・同じ取込に含まれる知識から選んでください。" : "";
+  const comparisonCohorts = new Set(compared.map(c => c.ledgerVersionId ? `ledger:${c.ledgerVersionId}:${c.sourceProjectId || "unclassified"}` : batchByRaw.get(c.rawId) ? `batch:${batchByRaw.get(c.rawId)}` : `card:${c.id}`));
+  const comparisonAdviceError = comparisonCohorts.size > 1 ? "AI参考案の比較対象は、同じ台帳版・同じ来源プロジェクトに含まれる知識から選んでください。" : "";
+  const sourceAdviceWorkspace = readOnly && !localPreviewCorrection && compared.length === 2 && compared.every(c => c.ledgerVersionId);
   const canEdit = (c) =>
     workspaceCorrection
       ? Boolean(c?.workspaceId) && ["designer", "senior", "supervisor"].includes(user?.role)
@@ -385,9 +388,16 @@ export default function KnowledgeGraph({
       if (!workspace?.id || !entry) throw new Error("修正作業コピーを確認できませんでした。もう一度お試しください。");
       const workspaceCardId = `workspace:${workspace.id}:${entry.directiveId}`;
       const confirmedAdvice = target.confirmedAdvice ? { cardId: workspaceCardId, directiveId: entry.directiveId, version: target.version, ...target.confirmedAdvice } : null;
+      const sourceContext = JSON.stringify([target.id, target.internalProjectId || null, target.ledgerVersionId, target.sourceProjectId, target.directive.id, target.version, target.workspaceId || null]);
+      const workspaceContext = JSON.stringify([workspaceCardId, target.internalProjectId || null, target.ledgerVersionId, target.sourceProjectId, target.directive.id, target.version, workspace.id]);
+      const unsavedForm = comparisonFormDrafts[sourceContext];
+      const unsavedQuestion = comparisonQuestionDrafts[sourceContext];
+      if (unsavedForm) setComparisonFormDrafts(previous => ({ ...previous, [workspaceContext]: unsavedForm }));
+      if (unsavedQuestion) setComparisonQuestionDrafts(previous => ({ ...previous, [workspaceContext]: unsavedQuestion }));
       setWorkspaceConfirmCard(null);
       choose(workspaceCardId);
-      setCorrectionDraft(confirmedAdvice);
+      setComparisonTarget({ ledgerVersionId: target.ledgerVersionId, sourceProjectId: target.sourceProjectId, directiveId: entry.directiveId });
+      setCorrectionDraft(unsavedForm ? null : confirmedAdvice);
       setEditing(true);
     } catch (error) {
       setWorkspaceConfirmError(error.message || "作業コピーを準備できませんでした。");
@@ -989,7 +999,7 @@ export default function KnowledgeGraph({
               </article>
             ))}
           </div>
-          {(!readOnly || workspaceCorrection || localPreviewCorrection) ? <ComparisonAdvice
+          {(!readOnly || workspaceCorrection || localPreviewCorrection || sourceAdviceWorkspace) ? <ComparisonAdvice
             key={compared.map(c => `${c.id}:${c.version}`).join("|")}
             cards={compared}
             canEdit={canEdit}
@@ -1002,12 +1012,17 @@ export default function KnowledgeGraph({
             localPreviewMode={localPreviewCorrection || localPreviewApprovalMode}
             onSave={workspaceCorrection || localPreviewCorrection ? onWorkspaceCorrectionSave : null}
             correctionDraft={correctionDraft}
+            sourceReadOnlyMode={sourceAdviceWorkspace}
+            user={user}
+            selectedTarget={comparisonTarget}
             correctionFormDrafts={comparisonFormDrafts}
             onComparisonFormDraftChange={(key, values) => setComparisonFormDrafts(previous => ({ ...previous, [key]: values }))}
+            comparisonQuestionDrafts={comparisonQuestionDrafts}
+            onComparisonQuestionDraftChange={(key, value) => setComparisonQuestionDrafts(previous => ({ ...previous, [key]: value }))}
             onWorkspaceAdopt={localPreviewCorrection ? correction : null}
             onCorrectionSaved={onCorrectionSaved}
             open={open}
-          /> : <p className="network-advice-readonly">取得元の原本を表示中です。AI参考案と修正は、承認用コピーで利用できます。</p>}
+          /> : <p className="network-advice-readonly">取得元の原本を表示中です。版を選んで比較すると、AI参考案と修正入力を利用できます。</p>}
         </section>
       )}
       {workspaceConfirmCard && <section className="panel ledger-entry-confirm" aria-label="修正作業コピーの確認">
@@ -1022,20 +1037,31 @@ export default function KnowledgeGraph({
   );
 }
 
-function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, command, commandError, workspaceMode, localPreviewMode, onSave, correctionDraft, correctionFormDrafts = {}, onComparisonFormDraftChange, onWorkspaceAdopt, onCorrectionSaved, open }) {
-  const [targetId, setTargetId] = useState(() => (cards.find(c => c.directive.id === correctionDraft?.directiveId) || cards.find(canEdit) || cards[0]).id);
+function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, command, commandError, workspaceMode, localPreviewMode, sourceReadOnlyMode = false, user, selectedTarget = null, onSave, correctionDraft, correctionFormDrafts = {}, onComparisonFormDraftChange, comparisonQuestionDrafts = {}, onComparisonQuestionDraftChange, onWorkspaceAdopt, onCorrectionSaved, open }) {
+  const [targetId, setTargetId] = useState(() => (cards.find(c => c.directive.id === correctionDraft?.directiveId || c.ledgerVersionId === selectedTarget?.ledgerVersionId && c.sourceProjectId === selectedTarget?.sourceProjectId && c.directive.id === selectedTarget?.directiveId) || cards.find(canEdit) || cards[0]).id);
   const [adoptedAdvice, setAdoptedAdvice] = useState(null);
   const [previewHost, setPreviewHost] = useState(null);
   const target = cards.find(c => c.id === targetId) || cards.find(canEdit) || cards[0];
   const directive = target.pendingCorrection?.directive || target.directive;
   const localLedger = typeof target.ledgerVersionId === "string" && target.ledgerVersionId.startsWith("localpv_");
   const scopeMissing = (localLedger || target.workspaceId) && (!target.sourceProjectId || !target.directive?.id);
-  const allowed = canEdit(target) && !comparisonError && !scopeMissing;
-  const disabledReason = comparisonError || (scopeMissing ? "来源项目または指示 ID を確認できないため、AI参考案は作成できません。手動修正は利用できます。" : "参考案を作成できるのは、この知識の所有者で、草案・差戻し・承認済みの状態の場合です。別の対象を選ぶか、所有者に確認してください。");
+  const sourceAdviceScopeValid = Boolean(target.ledgerVersionId && target.sourceProjectId && target.sourceProjectAttribution === "source" && target.directive?.id);
+  const sourceAdviceRoleAllowed = ["designer", "senior", "supervisor"].includes(user?.role);
+  const sourceAdviceApiAvailable = typeof target.ledgerVersionId === "string" && target.ledgerVersionId.startsWith("localpv_");
+  const allowed = (canEdit(target) || sourceReadOnlyMode && sourceAdviceApiAvailable && sourceAdviceScopeValid && sourceAdviceRoleAllowed) && !comparisonError && !scopeMissing;
+  const disabledReason = comparisonError || (sourceReadOnlyMode && !sourceAdviceScopeValid ? "原本の来源プロジェクトまたは指示 ID を確認できないため、AI参考案を作成できません。修正内容は手入力できます。" : sourceReadOnlyMode && !sourceAdviceApiAvailable ? "現在の v2 API は原本だけを対象とする AI 参考案に未対応です。入力欄で内容を整えられますが、保存できる指示単位の作業コピー API はまだありません。" : sourceReadOnlyMode && !sourceAdviceRoleAllowed ? "AI参考案を作成できる権限がありません。修正内容は手入力できます。" : scopeMissing ? "来源プロジェクトまたは指示 ID を確認できないため、AI参考案は作成できません。手動修正は利用できます。" : "参考案を作成できるのは、この知識の所有者で、草案・差戻し・承認済みの状態の場合です。別の対象を選ぶか、所有者に確認してください。");
   const comparisonReason = `関連知識 ${cards.map(c => c.directive.id).join(" / ")} の食い違いを確認：\n`;
-  const editable = canEdit(target);
+  const editable = canEdit(target) || sourceReadOnlyMode;
   const formContext = JSON.stringify([target.id, target.internalProjectId || null, target.ledgerVersionId, target.sourceProjectId, target.directive.id, target.version, target.workspaceId || null]);
   const saveFormDraft = values => onComparisonFormDraftChange?.(formContext, values);
+  const saveQuestionDraft = value => onComparisonQuestionDraftChange?.(formContext, value);
+  const savedFormValues = correctionFormDrafts[formContext] || null;
+  const adviceDraft = savedFormValues ? {
+    text: savedFormValues.text,
+    scope: savedFormValues.scope,
+    keywords: savedFormValues.keywords.split(",").map(value => value.trim()).filter(Boolean),
+    reason: savedFormValues.reason,
+  } : { text: directive.text, scope: directive.scope, keywords: directive.topics, reason: target.pendingCorrection?.reason || comparisonReason };
   return <div className="network-comparison-workspace" aria-label="AI参考案と修正フォーム">
     <section className="network-comparison-advice" aria-label="比較から参考案を作成">
       <AgentAdvice
@@ -1044,11 +1070,15 @@ function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, comm
         card={target}
         relatedCardIds={cards.filter(c => c.id !== target.id).map(c => c.id)}
         relatedDirectiveIds={cards.filter(c => c.id !== target.id).map(c => c.directive.id)}
-        draft={{ text: directive.text, scope: directive.scope, keywords: directive.topics, reason: target.pendingCorrection?.reason || comparisonReason }}
+        draft={adviceDraft}
+        initialQuestion={comparisonQuestionDrafts[formContext] || ""}
+        onQuestionChange={saveQuestionDraft}
+        questionEditableWhenUnavailable={sourceReadOnlyMode}
         request={request}
         busy={busy}
         generationDisabled={!allowed}
         generationDisabledReason={disabledReason}
+        methodSelectionDisabled={!sourceReadOnlyMode && !allowed}
         adoptDisabled={!allowed}
         adoptDisabledReason={disabledReason}
         previewHost={previewHost}
@@ -1081,6 +1111,7 @@ function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, comm
         workspaceMode={workspaceMode}
         localPreviewMode={localPreviewMode}
         hideAgentAdvice
+        sourceReadOnlyMode={sourceReadOnlyMode}
         onSave={onSave ? payload => onSave(target, payload) : null}
       />
     </section> : <section className="network-comparison-editor network-comparison-guide" aria-label="修正作業の案内">
@@ -1108,6 +1139,7 @@ function CorrectionForm({
   adviceDisabledReason = "",
   workspaceMode = false,
   localPreviewMode = false,
+  sourceReadOnlyMode = false,
   hideAgentAdvice = false,
   onSave,
 }) {
@@ -1119,12 +1151,20 @@ function CorrectionForm({
   const [reason, setReason] = useState(
     initialAdvice ? agentProposalReason(initialAdvice.proposal, initialAdvice.result) : card.pendingCorrection?.reason || comparisonReason,
   );
+  const [saveError, setSaveError] = useState("");
   useEffect(() => {
     if (!initialAdvice) return;
-    setText(initialAdvice.proposal.text);
-    setScope(initialAdvice.proposal.scope);
-    setKeywords(initialAdvice.proposal.keywords.join(", "));
-    setReason(agentProposalReason(initialAdvice.proposal, initialAdvice.result));
+    const adoptedValues = {
+      text: initialAdvice.proposal.text,
+      scope: initialAdvice.proposal.scope,
+      keywords: initialAdvice.proposal.keywords.join(", "),
+      reason: agentProposalReason(initialAdvice.proposal, initialAdvice.result),
+    };
+    setText(adoptedValues.text);
+    setScope(adoptedValues.scope);
+    setKeywords(adoptedValues.keywords);
+    setReason(adoptedValues.reason);
+    onDraftChange?.(adoptedValues);
     setSaveError("");
   }, [initialAdvice]);
   useEffect(() => {
@@ -1139,9 +1179,9 @@ function CorrectionForm({
     ({ text: setText, scope: setScope, keywords: setKeywords, reason: setReason })[field](value);
     onDraftChange?.(values);
   }
-  const [saveError, setSaveError] = useState("");
   async function submit(event) {
     event.preventDefault();
+    if (sourceReadOnlyMode || localPreviewMode && !workspaceMode) return;
     setSaveError("");
     const payload = {
       text,
@@ -1167,7 +1207,12 @@ function CorrectionForm({
     <form className="correction-form" onSubmit={submit}>
       <h3>{workspaceMode ? "作業コピーに修正を保存" : "修正案を作成"}</h3>
       {initialAdvice && <p className="hint" role="status">選択したAI参考案を入力欄へ反映しました。まだ保存されていません。内容を確認してから承認経路へ進んでください。</p>}
-      <p className="muted">{workspaceMode
+      {sourceReadOnlyMode && <p className="network-source-draft-note" role="status">ここでの入力は未保存の下書きです。原本・承認履歴は変更されません。現在の v2 API は指示単位の作業コピーを作成できないため、この原本画面からは保存できません。</p>}
+      <p className="muted">{sourceReadOnlyMode
+        ? "入力内容は比較画面内の一時下書きです。保存と承認は行えません。"
+        : localPreviewMode && !workspaceMode
+        ? "提案と手入力はまだ未保存です。上の確認で版・来源プロジェクト・指示 ID に限定した作業コピーを準備してから保存できます。"
+        : workspaceMode
         ? localPreviewMode ? "原本の指示と修正案を選択版の作業コピーへ保存します。原本と既存の承認履歴は変更されず、保存後に既存の承認タスクを開きます。"
           : "修正はこの版の作業コピーだけに保存されます。原本と承認済み記録は変更されず、この操作で承認されることもありません。"
         : "保存後、承認経路の設定へ進みます。最終承認が完了すると台帳原文へ反映されます。修正理由だけでなく、本文・適用範囲・キーワードのいずれかを変更してください。"}</p>
@@ -1236,13 +1281,13 @@ function CorrectionForm({
         <button type="button" className="text-button" onClick={cancel}>
           キャンセル
         </button>
-        <button
+        {!sourceReadOnlyMode && <button
           className="primary"
-          disabled={busy || !text.trim() || !scope.trim() || !reason.trim()}
+          disabled={busy || !text.trim() || !scope.trim() || !reason.trim() || localPreviewMode && !workspaceMode}
         >
           <Check size={16} />
           {localPreviewMode ? "保存して承認タスクを開く" : workspaceMode ? "作業コピーに保存" : "保存して承認経路を設定"}
-        </button>
+        </button>}
       </div>
     </form>
   );

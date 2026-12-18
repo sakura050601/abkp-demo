@@ -29,13 +29,15 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     let revision = 0;
     const user = demoUsers[0];
     const versionId = `localpv_${'a'.repeat(64)}`;
-    const version = { id: versionId, label: '合成の最新版（2件）', sourceCommit: 'b'.repeat(40), sourceProjectIds: ['source-a'] };
+    const version = { id: versionId, label: '合成の最新版（2件）', sourceCommit: 'b'.repeat(40), contentSha256: 'c'.repeat(64), sha256: 'd'.repeat(64), sourceProjectIds: ['source-a'] };
     const originals = [
         { id: 'fixture-compare-left', kind: 'require', text: '**対象条件** を確認し、fixture-compare-right の適用場面と比較する。', scope: '架空の左側範囲', source: 'synthetic fixture left', topics: ['fixture'], sourceProjectId: 'source-a', sourceProjectAttribution: 'source' },
         { id: 'fixture-compare-right', kind: 'require', text: '別の架空条件を確認する。', scope: '架空の右側範囲', source: 'synthetic fixture right', topics: ['fixture'], sourceProjectId: 'source-a', sourceProjectAttribution: 'source' }
     ];
     const workspaces = [];
     const adviceCalls = [];
+    const immutableOriginals = structuredClone(originals);
+    const immutableVersionHashes = { contentSha256: version.contentSha256, sha256: version.sha256 };
     const pageState = () => ({ revision, payload: state, user, users: demoUsers, mode: 'demo' });
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || chromium.executablePath(), headless: true, args: ['--no-sandbox'] });
     t.after(() => browser.close());
@@ -107,9 +109,16 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     await page.getByLabel('fixture-compare-right を比較に追加', { exact: true }).check();
     await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
     const comparison = page.getByRole('region', { name: '知識の比較', exact: true });
+    await expect(comparison.locator('.network-comparison-advice')).toBeVisible();
+    await expect(comparison.locator('.agent-methods input[type="checkbox"]:checked')).toHaveCount(3);
+    await page.getByLabel('参考案を作る対象', { exact: true }).selectOption('source:' + versionId + ':fixture-compare-right');
+    await comparison.getByLabel('修正後の指示').fill('Synthetic current human draft for source advice.');
+    await comparison.getByLabel('適用範囲').fill('Synthetic current human scope.');
+    await comparison.getByLabel('キーワード').fill('fixture, human');
+    await comparison.getByLabel('修正理由').fill('Synthetic current human reason.');
+    await comparison.getByLabel('特に確認したいこと（任意）').fill('Synthetic question scoped to this comparison.');
     await expect(comparison.locator('strong')).toContainText('対象条件');
     await expect(comparison.locator('mark.network-conflict-reference')).toHaveText('fixture-compare-right');
-    await page.getByLabel('参考案を作る対象', { exact: true }).selectOption('source:' + versionId + ':fixture-compare-right');
     await page.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
     const gaResult = comparison.locator('.agent-result').filter({ hasText: /^GA型/ });
     await expect(comparison.locator('.agent-result')).toHaveCount(3);
@@ -119,15 +128,31 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     await expect(comparison.locator('.agent-result').filter({ hasText: /^MemGPT型/ })).toContainText('合成モック結果 memgpt');
     assert.deepEqual(adviceCalls.map(call => call.method), ['direct', 'memgpt', 'ga']);
     assert.ok(adviceCalls.every(call => call.ledgerVersionId === versionId && call.sourceProjectId === 'source-a' && call.directiveId === 'fixture-compare-right' && call.version === 1 && call.relatedDirectiveIds.length === 1 && call.relatedDirectiveIds[0] === 'fixture-compare-left'), 'all methods stay within the selected ledger version, source project, directive, and comparison scope');
+    assert.ok(adviceCalls.every(call => call.question === 'Synthetic question scoped to this comparison.' && call.draft.text === 'Synthetic current human draft for source advice.' && call.draft.scope === 'Synthetic current human scope.' && call.draft.keywords.join(', ') === 'fixture, human' && call.draft.reason === 'Synthetic current human reason.'), 'all methods receive the current unsaved human draft and question');
+    await page.getByRole('button', { name: '直接比較の詳細・変更案を見る', exact: true }).click();
+    await expect(comparison.getByLabel('修正後の指示')).toHaveValue('Synthetic current human draft for source advice.');
     await page.getByRole('button', { name: 'GA型の詳細・変更案を見る', exact: true }).click();
+    await expect(comparison.getByLabel('修正後の指示')).toHaveValue('Synthetic current human draft for source advice.');
+    const revisionBeforeAdopt = revision;
     await page.getByRole('button', { name: 'この案で修正フォームを開く', exact: true }).click();
     await expect(page.getByRole('region', { name: '修正作業コピーの確認' })).toContainText('架空の修正案 ga。');
+    await expect(comparison.getByLabel('修正後の指示')).toHaveValue('架空の修正案 ga。');
+    await expect(comparison.getByLabel('適用範囲')).toHaveValue('架空の修正範囲');
+    await expect(comparison.getByLabel('キーワード')).toHaveValue('fixture');
+    await expect(comparison.getByLabel('修正理由')).toHaveValue(/合成テストの提案理由/);
+    assert.equal(revision, revisionBeforeAdopt, 'adopting a proposal only fills the correction form');
     assert.equal(workspaces.length, 0, 'workspace initialization waits for explicit confirmation');
+    await expect(comparison.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toBeDisabled();
+    assert.deepEqual(originals, immutableOriginals, 'adopting a proposal does not change the source snapshot');
+    assert.deepEqual({ contentSha256: version.contentSha256, sha256: version.sha256 }, immutableVersionHashes, 'source snapshot hashes remain unchanged through advice and adoption');
+    await comparison.getByLabel('適用範囲').fill('Synthetic manual scope before workspace confirmation.');
     await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
     await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
     await expect(comparison.locator('.network-comparison-editor')).toBeVisible();
     await expect(comparison.getByLabel('参考案を作る対象', { exact: true })).toHaveValue(`workspace:${workspaces[0].id}:fixture-compare-right`);
     await expect(comparison.getByLabel('修正後の指示', { exact: true })).toHaveValue('架空の修正案 ga。');
+    await expect(comparison.getByLabel('適用範囲', { exact: true })).toHaveValue('Synthetic manual scope before workspace confirmation.');
+    await expect(comparison.getByLabel('特に確認したいこと（任意）')).toHaveValue('Synthetic question scoped to this comparison.');
     await expect(comparison.getByLabel('修正理由', { exact: true })).toHaveValue(/合成テストの提案理由/);
     const priorAdviceCount = adviceCalls.length;
     await comparison.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
@@ -153,6 +178,8 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     assert.equal(workspaces[0].sourceVersionId, versionId);
     assert.equal(workspaces[0].directiveId, 'fixture-compare-right');
     assert.deepEqual(workspaces[0].entries.map(entry => entry.directiveId), ['fixture-compare-left', 'fixture-compare-right'], 'a confirmed workspace contains all records from its source project and version');
+    assert.deepEqual(originals, immutableOriginals, 'saving into the workspace leaves the source snapshot unchanged');
+    assert.deepEqual({ contentSha256: version.contentSha256, sha256: version.sha256 }, immutableVersionHashes, 'workspace saves do not change source snapshot hashes');
     assert.deepEqual(errors, []);
     assert.ok(!logs.includes('Error'), logs);
 });

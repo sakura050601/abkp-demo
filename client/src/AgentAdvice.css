@@ -5,6 +5,7 @@
 .network-comparison-workspace .network-comparison-advice { margin-top: 0; }
 .network-comparison-editor { min-width: 0; padding: 14px; border: 1px solid #dce6e5; border-radius: 7px; background: #fbfdfc; }
 .network-comparison-editor .correction-form { margin: 0; }
+.network-source-draft-note { margin: 10px 0; padding: 9px 11px; border: 1px solid #ead8b4; border-radius: 5px; background: #fff8e9; color: #705723; font-size: 12px; line-height: 1.7; }
 .network-comparison-guide { min-height: 180px; }
 .network-comparison-guide h3 { margin: 0 0 10px; font-size: 15px; }
 .network-comparison-guide p { margin: 8px 0; font-size: 12px; line-height: 1.8; }
