@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createLocalLedgerPreviewApi, createLocalLedgerPreviewProvider } from '../server/ledger-catalog.js';
 import { createLocalLedgerAgentAdvice, installLocalLedgerAgentAdvice } from '../server/agent-advice.js';
+import { makeLongSyntheticFields } from './agent-advice-long-fixture.js';
 
 const env = { DEPLOYMENT_PROVIDER: 'local-preview', AGENT_MODEL_URL: 'http://127.0.0.1:11434/v1', AGENT_MODEL: 'fixture-model', AGENT_API_KEY: '' };
 const versionId = `localpv_${'a'.repeat(64)}`;
@@ -21,27 +22,28 @@ const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(
     ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
 const sha = value => createHash('sha256').update(value).digest('hex');
 
-async function start(t, responder = null) {
+async function start(t, responder = null, { realInference = false, records = rows } = {}) {
     const dataDir = await mkdtemp(join(tmpdir(), 'agent-advice-local-preview-'));
     const snapshotsDir = join(dataDir, 'snapshots');
     await mkdir(snapshotsDir);
     await writeFile(join(dataDir, 'state.json'), JSON.stringify({ revision: 0, payload: { ledgerWorkspaces: [], approvals: [] } }));
     const filename = 'expert_directives_20261218_01.json';
-    const snapshot = JSON.stringify({ directives: rows });
+    const snapshot = JSON.stringify({ directives: records });
     await writeFile(join(snapshotsDir, filename), snapshot);
     const snapshotValue = JSON.parse(snapshot), contentSha256 = sha(canonical(snapshotValue)), rawSha256 = sha(snapshot);
+    const sourceProjectCount = new Set(records.map(row => row.project_id).filter(Boolean)).size;
     const version = { versionId: `localpv_${contentSha256}`, filename, captureKind: 'dated', capturedAt: null, capturedDate: '2026-12-18', rawSha256, contentSha256,
-        recordCount: rows.length, sourceProjectCount: 2, unclassifiedRecordCount: 0, sourceFiles: [{ filename, rawSha256, sourceBlobSha: 'a'.repeat(40) }], source: { sourceCommit: 'b'.repeat(40), sourceBlobSha: 'a'.repeat(40) } };
+        recordCount: records.length, sourceProjectCount, unclassifiedRecordCount: 0, sourceFiles: [{ filename, rawSha256, sourceBlobSha: 'a'.repeat(40) }], source: { sourceCommit: 'b'.repeat(40), sourceBlobSha: 'a'.repeat(40) } };
     const historicalFilename = 'expert_directives_historical.json';
-    const historicalSnapshot = JSON.stringify({ directives: rows.filter(row => row.id !== 'dir-0004') });
+    const historicalSnapshot = JSON.stringify({ directives: records.filter(row => row.id !== 'dir-0004') });
     await writeFile(join(snapshotsDir, historicalFilename), historicalSnapshot);
     const historicalValue = JSON.parse(historicalSnapshot), historicalContentSha256 = sha(canonical(historicalValue)), historicalRawSha256 = sha(historicalSnapshot);
     const historicalVersion = { versionId: `localpv_${historicalContentSha256}`, filename: historicalFilename, captureKind: 'historical', capturedAt: null, capturedDate: null,
-        rawSha256: historicalRawSha256, contentSha256: historicalContentSha256, recordCount: historicalValue.directives.length, sourceProjectCount: 2, unclassifiedRecordCount: 0,
+        rawSha256: historicalRawSha256, contentSha256: historicalContentSha256, recordCount: historicalValue.directives.length, sourceProjectCount, unclassifiedRecordCount: 0,
         sourceFiles: [{ filename: historicalFilename, rawSha256: historicalRawSha256, sourceBlobSha: 'c'.repeat(40) }], source: { sourceCommit: 'd'.repeat(40), sourceBlobSha: 'c'.repeat(40) } };
     const identity = { schemaVersion: 1, format: 'abkp-local-preview-catalog', source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'main' }, latestVersionId: version.versionId, versions: [historicalVersion, version] };
     await writeFile(join(dataDir, 'catalog.json'), JSON.stringify({ ...identity, catalogHash: sha(canonical(identity)) }));
-    const sourceBefore = structuredClone(rows);
+    const sourceBefore = structuredClone(records);
     const workspaces = [{ id: 'workspace-fixture-1', projectId: 'internal-one', sourceProjectId: 'source-a', sourceVersionId: version.versionId, createdBy: 'author',
         entries: [{ directiveId: 'dir-0001' }] }];
     let calls = 0;
@@ -51,14 +53,16 @@ async function start(t, responder = null) {
     const app = express();
     app.use(express.json());
     app.use('/api', (req, _res, next) => { req.project = req.get('x-project') || 'internal-one'; req.actor = { id: req.get('x-actor') || 'author', role: req.get('x-role') || 'designer' }; next(); });
-    const service = createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace: async (project, workspaceId) => workspaces.find(item => item.id === workspaceId && item.projectId === project) || null, env, fetchImpl: async (_url, options) => {
+    const modelEnv = realInference ? { ...env, AGENT_PROVIDER: 'ollama', AGENT_MODEL: 'qwen2.5:3b' } : env;
+    const fetchImpl = realInference ? fetch : async (_url, options) => {
         calls++;
         const payload = JSON.parse(options.body);
         const context = JSON.parse(payload.messages[1].content);
         const answer = responder ? await responder(payload, context, calls, JSON.parse(options.body).messages[0].content) : { classification: 'insufficient', summary: 'Synthetic evidence is insufficient.', proposal: null,
             evidenceIds: [context.memories[0].memoryId], uncertainties: ['Synthetic uncertainty.'], checks: ['Synthetic check.'] };
         return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
-    } });
+    };
+    const service = createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace: async (project, workspaceId) => workspaces.find(item => item.id === workspaceId && item.projectId === project) || null, env: modelEnv, fetchImpl });
     installLocalLedgerAgentAdvice(app, { ledgerApi, service });
     app.use((error, _req, res, _next) => res.status(error.status || 500).json({ error: error.message }));
     const server = createServer(app);
@@ -78,6 +82,47 @@ const input = (selectedVersionId = versionId, extra = {}) => ({ ledgerVersionId:
 
 const finalAnswer = evidenceIds => ({ classification: 'insufficient', summary: 'Synthetic evidence is insufficient.', proposal: null,
     evidenceIds, uncertainties: ['Synthetic uncertainty.'], checks: ['Synthetic check.'] });
+
+test('real local qwen long-input V2 advice runs each method serially with bounded stages and cited synthetic evidence', {
+    skip: process.env.ABK_REAL_OLLAMA !== '1', timeout: 600000
+}, async t => {
+    const long = makeLongSyntheticFields();
+    const records = [
+        { id: 'dir-0001', kind: 'require', text: long.target, scope: 'Synthetic assembly', topics: ['synthetic', 'assembly'], source: 'Fixture A', project_id: 'source-a' },
+        { id: 'dir-0002', kind: 'require', text: long.neighbor, scope: 'Synthetic assembly comparison', topics: ['synthetic', 'comparison'], source: 'Fixture B', project_id: 'source-a' },
+        ...['dir-0003', 'dir-0004', 'dir-0005', 'dir-0006'].map((id, index) => ({ id, kind: 'require', text: `${'Synthetic process check: verify a gauge before the fictional assembly step. '.repeat(10)} Synthetic record ${index + 3}.`, scope: 'Synthetic procedure', topics: ['synthetic', 'check'], source: `Fixture ${index + 3}`, project_id: 'source-a' }))
+    ];
+    const api = await start(t, null, { realInference: true, records });
+    const summaries = [], failures = [];
+    const methodsToRun = process.env.ABK_REAL_OLLAMA_METHOD ? [process.env.ABK_REAL_OLLAMA_METHOD] : ['direct', 'memgpt', 'ga'];
+    for (const method of methodsToRun) {
+        const result = await api.request('/agent-advice', {
+            ledgerVersionId: api.selectedVersionId, sourceProjectId: 'source-a', directiveId: 'dir-0001', version: 1,
+            method, relatedDirectiveIds: ['dir-0002'], draft: { text: long.target, scope: 'Synthetic assembly', keywords: ['synthetic', 'assembly'], reason: '' },
+            question: method === 'memgpt' ? 'dir-0006 に書かれた後半の個別確認事項を読み、適用条件を説明してください。' : '固定比較記録と対象本文を参照し、未確定条件を確認してください。'
+        });
+        if (result.status !== 200) {
+            failures.push({ method, status: result.status, error: result.data.error || 'request failed' });
+            summaries.push({ method, status: result.status, error: result.data.error || 'request failed', calls: null, memoryReads: null, reflections: null });
+            continue;
+        }
+        assert.equal(result.data.method, method);
+        assert.equal(result.data.model, 'qwen2.5:3b');
+        assert.ok(result.data.evidence.length > 0);
+        assert.ok(result.data.evidence.every(item => ['dir-0001', 'dir-0002', 'dir-0003', 'dir-0004', 'dir-0005', 'dir-0006'].includes(item.directiveId)));
+        assert.ok(result.data.usage.modelSteps.every(step => step.contextWindow === 8192));
+        assert.ok(result.data.trace.some(step => step.step === (method === 'direct' ? 'direct' : method === 'ga' ? 'reflection' : 'read_memory')) || method === 'memgpt');
+        summaries.push({ method, model: result.data.model, calls: result.data.usage.calls, elapsedMs: result.data.usage.elapsedMs,
+            stages: result.data.usage.modelSteps.map(step => ({ stage: step.stage, inputCharacters: step.inputCharacters, outputCharacters: step.outputCharacters,
+                promptTokens: step.promptTokens, completionTokens: step.completionTokens, outputTokenLimit: step.outputTokenLimit, contextWindow: step.contextWindow,
+                errorCategory: step.errorCategory || null })),
+            memoryReads: result.data.trace.filter(step => step.step === 'read_memory').length,
+            reflections: result.data.trace.filter(step => step.step === 'reflection').length });
+    }
+    console.log('synthetic_qwen_method_summary', JSON.stringify(summaries));
+    assert.deepEqual(records, api.sourceBefore, 'real inference must not mutate the synthetic fixture');
+    assert.deepEqual(failures, [], 'each real method must return a schema-valid answer or a safe actionable error');
+});
 
 test('local preview installs authenticated advice routes and cites only the selected immutable source context', async t => {
     const api = await start(t);
