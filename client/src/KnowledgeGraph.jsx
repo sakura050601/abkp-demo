@@ -1139,7 +1139,7 @@ function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, comm
         workspaceMode={workspaceMode}
         localPreviewMode={localPreviewMode}
         hideAgentAdvice
-        sourceReadOnlyMode={sourceReadOnlyMode}
+        sourceReadOnlyMode={sourceReadOnlyMode && !workspaceMode}
         onPrepareWorkspace={sourceReadOnlyMode && localPreviewMode && sourceAdviceRoleAllowed && sourceAdviceScopeValid && onWorkspaceAdopt
           ? () => onWorkspaceAdopt(target, adoptedAdvice?.cardId === target.id && adoptedAdvice.version === target.version ? adoptedAdvice.proposal : null, adoptedAdvice?.cardId === target.id && adoptedAdvice.version === target.version ? adoptedAdvice.result : null)
           : null}
