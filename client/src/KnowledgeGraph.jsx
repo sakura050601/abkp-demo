@@ -383,7 +383,7 @@ export default function KnowledgeGraph({
       const entry = workspace?.entries?.find(item => item.directiveId === target.directive.id);
       if (!workspace?.id || !entry) throw new Error("修正作業コピーを確認できませんでした。もう一度お試しください。");
       const workspaceCardId = `workspace:${workspace.id}:${entry.directiveId}`;
-      const confirmedAdvice = target.confirmedAdvice ? { cardId: workspaceCardId, version: target.version, ...target.confirmedAdvice } : null;
+      const confirmedAdvice = target.confirmedAdvice ? { cardId: workspaceCardId, directiveId: entry.directiveId, version: target.version, ...target.confirmedAdvice } : null;
       setWorkspaceConfirmCard(null);
       choose(workspaceCardId);
       setCorrectionDraft(confirmedAdvice);
@@ -1020,9 +1020,9 @@ export default function KnowledgeGraph({
 }
 
 function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, command, commandError, workspaceMode, localPreviewMode, onSave, correctionDraft, onWorkspaceAdopt, onCorrectionSaved, open }) {
-  const [targetId, setTargetId] = useState(() => (cards.find(canEdit) || cards[0]).id);
+  const [targetId, setTargetId] = useState(() => (cards.find(c => c.directive.id === correctionDraft?.directiveId) || cards.find(canEdit) || cards[0]).id);
   const [adoptedAdvice, setAdoptedAdvice] = useState(null);
-  const target = cards.find(c => c.id === targetId) || cards[0];
+  const target = cards.find(c => c.id === targetId) || cards.find(canEdit) || cards[0];
   const directive = target.pendingCorrection?.directive || target.directive;
   const localLedger = typeof target.ledgerVersionId === "string" && target.ledgerVersionId.startsWith("localpv_");
   const scopeMissing = (localLedger || target.workspaceId) && (!target.sourceProjectId || !target.directive?.id);

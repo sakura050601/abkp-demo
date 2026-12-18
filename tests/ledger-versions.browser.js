@@ -351,6 +351,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     assert.deepEqual(adviceCalls, []);
     await sourceComparison.getByLabel('特に確認したいこと（任意）', { exact: true }).fill('synthetic user question');
     await sourceComparison.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
+    await sourceComparison.getByRole('button', { name: '直接比較の詳細・変更案を見る', exact: true }).click();
     await expect(sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true })).toBeEnabled();
     const workspaceContext = adviceCalls[0];
     assert.equal(workspaceContext.ledgerVersionId, latestId);
@@ -371,9 +372,11 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await expect(page.locator('.approval-setup')).toHaveCount(0);
     await sourceComparison.getByRole('button', { name: '保存して承認タスクを開く', exact: true }).click();
     await expect(page.getByRole('heading', { name: '承認経路を設定して申請', exact: true })).toBeVisible();
-    await expect(page.locator('.detail-title')).toContainText('Synthetic correction saved only to the selected latest workspace.');
+    await expect(page.locator('.detail-title')).toContainText('Synthetic latest source A record.');
     await expect(page.locator('.approval-setup')).toContainText('修正案を保存しました。次に担当者を選択');
     await expect(page.locator('.correction-preview')).toContainText('Synthetic correction saved only to the selected latest workspace.');
+    assert.equal(state.cards[0].directive.text, 'Synthetic latest source A record.', 'opening the approval task preserves the original directive');
+    assert.equal(state.cards[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');
     await expect(page.getByRole('button', { name: '申請', exact: true })).toBeEnabled();
     assert.equal(state.cards[0].status, 'draft', 'opening the approval task does not submit or approve the correction');
     const latestWorkspace = workspaces.find(item => item.sourceVersionId === latestId);
@@ -381,7 +384,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     assert.equal(latestWorkspace.directiveId, 'fixture-local-latest-a');
     assert.equal(latestWorkspace.entries[0].directive.text, latestDirectives[0].text, 'saving a correction leaves the source record unchanged');
     assert.equal(latestWorkspace.entries[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');
-    assert.equal(latestDirectives[1].text, 'Synthetic latest source B record.', 'a correction for one record does not affect other records');
+    assert.equal(latestDirectives[2].text, 'Synthetic latest source B record.', 'a correction for one record does not affect another source project');
     assert.deepEqual(workspaceReads.at(-1), { sourceVersionId: latestId, sourceProjectId: 'fictional-source-a', directiveId: 'fixture-local-latest-a' }, 'saving refreshes only the scoped latest-version correction workspace');
     await page.getByRole('navigation').getByRole('button', { name: '知識ネットワーク', exact: true }).click();
     await expect(versionSelect).toHaveValue(latestId);

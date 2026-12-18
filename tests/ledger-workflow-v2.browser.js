@@ -55,7 +55,8 @@ test('local snapshot comparison opens a scoped correction and existing approval 
         ] });
         if (path === '/agent-advice' && route.request().method() === 'POST') {
             const body = route.request().postDataJSON();
-            assert.deepEqual(Object.keys(body).sort(), ['directiveId', 'draft', 'ledgerVersionId', 'method', 'question', 'relatedDirectiveIds', 'sourceProjectId', 'version'].sort(), 'local-preview advice uses its strict version and source scoped contract');
+            assert.deepEqual(Object.keys(body).sort(), ['directiveId', 'draft', 'ledgerVersionId', 'method', 'question', 'relatedDirectiveIds', 'sourceProjectId', 'version', ...(body.workspaceId ? ['workspaceId'] : [])].sort(), 'local-preview advice uses its strict version and source scoped contract');
+            if (body.workspaceId) assert.equal(body.workspaceId, workspaces[0]?.id, 'workspace advice retains the confirmed working-copy identity');
             adviceCalls.push(body);
             return json({ runId: `mock-${body.method}-${adviceCalls.length}`, method: body.method, model: 'synthetic-mock', generatedAt: '2026-02-05T00:00:00.000Z', baseVersion: body.version, contextHash: 'fixture', cacheHit: false, advisory: true, implementation: 'lightweight', classification: 'scope_difference', summary: `合成モック結果 ${body.method}`, proposal: { text: `架空の修正案 ${body.method}。`, scope: '架空の修正範囲', keywords: ['fixture'], reason: '合成テストの提案理由' }, evidence: [], uncertainties: [], checks: [], trace: [], usage: { calls: 1, elapsedMs: 1 } });
         }
@@ -120,16 +121,24 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
     await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
     await expect(comparison.locator('.network-comparison-editor')).toBeVisible();
+    await expect(comparison.getByLabel('参考案を作る対象', { exact: true })).toHaveValue(`workspace:${workspaces[0].id}:fixture-compare-right`);
     await expect(comparison.getByLabel('修正後の指示', { exact: true })).toHaveValue('架空の修正案 ga。');
     await expect(comparison.getByLabel('修正理由', { exact: true })).toHaveValue(/合成テストの提案理由/);
+    const priorAdviceCount = adviceCalls.length;
+    await comparison.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
+    await expect(comparison.getByRole('article', { name: 'GA型の結果' })).toContainText('合成モック結果 ga');
+    assert.equal(adviceCalls.length, priorAdviceCount + 3);
+    assert.ok(adviceCalls.slice(priorAdviceCount).every(call => call.directiveId === 'fixture-compare-right' && call.relatedDirectiveIds.length === 1 && call.relatedDirectiveIds[0] === 'fixture-compare-left'), 'advice after workspace remapping remains scoped to the selected directive and its comparison record');
     await expect(comparison.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toBeEnabled();
     await expect(page.locator('.detail-title')).toHaveCount(0);
     await expect(page.locator('.approval-setup')).toHaveCount(0);
     await comparison.getByRole('button', { name: '保存して承認タスクを開く', exact: true }).click();
     await expect(page.getByRole('heading', { name: '承認経路を設定して申請', exact: true })).toBeVisible();
-    await expect(page.locator('.detail-title')).toContainText('架空の修正案 ga。');
+    await expect(page.locator('.detail-title')).toContainText('別の架空条件を確認する。');
     await expect(page.locator('.approval-setup')).toContainText('修正案を保存しました。次に担当者を選択');
     await expect(page.locator('.correction-preview')).toContainText('架空の修正案 ga。');
+    assert.equal(state.cards[0].directive.text, '別の架空条件を確認する。', 'opening the approval task does not modify the immutable source text');
+    assert.equal(state.cards[0].pendingCorrection.directive.text, '架空の修正案 ga。');
     await page.getByRole('button', { name: '申請', exact: true }).click();
     await expect(page.getByText('承認申請', { exact: true })).toHaveCount(0);
     await page.getByRole('navigation').getByRole('button', { name: '操作履歴', exact: true }).click();
