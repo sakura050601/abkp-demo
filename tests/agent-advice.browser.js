@@ -112,10 +112,14 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(generate).toBeEnabled();
   assert.deepEqual(calls.map((body) => body.method), ["direct", "memgpt", "ga"], "each method starts after its predecessor, including after a failed method");
   await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText("モデルに接続できません");
-  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
-  await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
+  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText("対象条件を追記する案です");
+  await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("作業場面を分ける案です");
   assert.equal(await comparison.locator('.agent-result').count(), 3, 'each method has its own compact summary card');
   await expect(comparison.locator('.agent-selected-preview')).toHaveCount(0);
+  await comparison.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
+  await expect(comparison.locator('.agent-selected-preview')).toContainText(proposedDirect);
+  await comparison.getByRole("button", { name: "GA型の詳細・変更案を見る", exact: true }).click();
+  await expect(comparison.locator('.agent-selected-preview')).toContainText("保守時は工具の操作空間を確認する。");
   await expect(comparison.locator(".correction-form")).toBeVisible();
   assert.equal((await getState()).revision, 0);
   const [firstCard, secondCard] = (await getState()).payload.cards;
@@ -150,8 +154,11 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(generate).toBeEnabled();
   await expect(comparison.locator('.agent-selected-preview')).toHaveCount(0);
   await page.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
+  await expect(comparison.locator('.agent-selected-preview')).toContainText(proposedDirect);
   await expect(adopt).toBeEnabled();
-  await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText(proposedDirect);
+  await comparison.getByRole("button", { name: "MemGPT型の詳細・変更案を見る", exact: true }).click();
+  await expect(comparison.locator('.agent-selected-preview')).toContainText(proposedDirect);
+  await comparison.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
   await expect(comparison.locator('.agent-connection-status')).toHaveText('接続済み');
 
   // Keep the comparison mounted while exercising synthetic method failures.
@@ -169,8 +176,8 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
     await generate.click();
     await expect(generate).toBeEnabled();
     await expect(comparison.locator('.agent-connection-status')).toHaveText(status);
-    await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
-    await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
+    await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText("対象条件を追記する案です");
+    await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("作業場面を分ける案です");
   }
   memgptUnavailable = false;
   const retryCount = calls.length;
@@ -180,8 +187,8 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(generate).toBeEnabled();
   assert.equal(calls.length, retryCount + 1, 'retry invokes only the failed method');
   assert.equal(calls.at(-1).method, 'memgpt');
-  await expect(page.getByRole('article', { name: '直接比較の結果' })).toContainText(proposedDirect);
-  await expect(page.getByRole('article', { name: 'GA型の結果' })).toContainText('保守時は工具の操作空間を確認する。');
+  await expect(page.getByRole('article', { name: '直接比較の結果' })).toContainText("対象条件を追記する案です");
+  await expect(page.getByRole('article', { name: 'GA型の結果' })).toContainText("作業場面を分ける案です");
   memgptUnavailable = false;
   await comparison.getByRole('button', { name: '3方式を選択', exact: true }).click();
 
@@ -202,7 +209,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   const cancelledMethod = pauseNextMethod('memgpt');
   const completedCalls = calls.length;
   await generate.click();
-  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
+  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText("対象条件を追記する案です");
   await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText("作成中…");
   await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("実行待ち");
   assert.deepEqual(calls.slice(completedCalls).map(body => body.method), ['direct', 'memgpt']);
@@ -213,18 +220,19 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(generate).toBeEnabled();
   await expect(page.getByRole("article", { name: "MemGPT型の結果" })).toContainText("中止しました。");
   await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("中止しました。");
-  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
+  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText("対象条件を追記する案です");
   // Let the aborted fetch settle before checking that queued GA never starts.
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   assert.equal(calls.length, completedCalls + 2, "cancel must not start the queued method and must preserve the completed proposal");
   assert.equal((await getState()).revision, 0, "generation and cancellation must not mutate ledger state");
   await page.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
   await expect(adopt).toBeEnabled();
+  const callsBeforeAdopt = calls.length;
   await adopt.click();
   await expect(comparison).toBeVisible();
   await expect(page.getByLabel("修正後の指示", { exact: true })).toHaveValue(proposedDirect);
   await expect(page.getByLabel("修正理由", { exact: true })).toHaveValue(/AI参考案：直接比較 \/ 設定済みモデル/);
-  assert.equal(calls.length, 16, "opening a prefilled correction form must not regenerate advice");
+  assert.equal(calls.length, callsBeforeAdopt, "opening a prefilled correction form must not regenerate advice");
   const afterAdopt = await getState();
   assert.equal(afterAdopt.revision, 0, "adopting advice only changes local form state");
   assert.equal(afterAdopt.payload.cards[0].directive.text, target.text);
@@ -238,6 +246,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   assert.equal(saved.payload.cards[0].status, "draft");
   assert.deepEqual(saved.payload.cards[0].route, []);
 
+  const callsBeforeDisabledConfig = calls.length;
   enabled = false;
   await page.setViewportSize({ width: 1080, height: 1000 });
   await page.getByRole("navigation").getByRole("button", { name: "知識ネットワーク", exact: true }).click();
@@ -256,7 +265,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(page.getByLabel('適用範囲', { exact: true })).toBeEnabled();
   await expect(page.getByLabel('修正理由', { exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'キャンセル', exact: true }).click();
-  assert.equal(calls.length, 16);
+  assert.equal(calls.length, callsBeforeDisabledConfig, 'disabled AI cannot send another request');
   assert.deepEqual(errors, []);
   assert.equal(logs, "");
   assert.equal(JSON.parse(await readFile(join(dir, "state.json"), "utf8")).revision, 1);
