@@ -988,7 +988,7 @@ export default function KnowledgeGraph({
               </article>
             ))}
           </div>
-          {(!readOnly || localPreviewCorrection) ? <ComparisonAdvice
+          {(!readOnly || workspaceCorrection || localPreviewCorrection) ? <ComparisonAdvice
             key={compared.map(c => `${c.id}:${c.version}`).join("|")}
             cards={compared}
             canEdit={canEdit}
@@ -1002,6 +1002,8 @@ export default function KnowledgeGraph({
             onSave={workspaceCorrection || localPreviewCorrection ? onWorkspaceCorrectionSave : null}
             correctionDraft={correctionDraft}
             onWorkspaceAdopt={localPreviewCorrection ? correction : null}
+            onCorrectionSaved={onCorrectionSaved}
+            open={open}
           /> : <p className="network-advice-readonly">取得元の原本を表示中です。AI参考案と修正は、承認用コピーで利用できます。</p>}
         </section>
       )}
@@ -1017,7 +1019,7 @@ export default function KnowledgeGraph({
   );
 }
 
-function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, command, commandError, workspaceMode, localPreviewMode, onSave, correctionDraft, onWorkspaceAdopt }) {
+function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, command, commandError, workspaceMode, localPreviewMode, onSave, correctionDraft, onWorkspaceAdopt, onCorrectionSaved, open }) {
   const [targetId, setTargetId] = useState(() => (cards.find(canEdit) || cards[0]).id);
   const [adoptedAdvice, setAdoptedAdvice] = useState(null);
   const target = cards.find(c => c.id === targetId) || cards[0];
@@ -1059,7 +1061,10 @@ function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, comm
         command={command}
         busy={busy}
         cancel={() => setAdoptedAdvice(null)}
-        complete={() => setAdoptedAdvice(null)}
+        complete={result => {
+          setAdoptedAdvice(null);
+          (onCorrectionSaved || open)(result?.cardId || result?.id || target.id);
+        }}
         comparisonReason={comparisonReason}
         commandError={commandError}
         agentRequest={request}
