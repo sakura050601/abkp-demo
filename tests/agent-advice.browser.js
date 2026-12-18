@@ -93,7 +93,12 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(comparison.locator('.agent-result')).toHaveCount(0);
   await expect(comparison.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeVisible();
   await expect(comparison.locator('.agent-methods input[type="checkbox"]:checked')).toHaveCount(3);
-  assert.equal(await comparison.locator('details.agent-options').evaluate(element => element.open), false, 'method selection is collapsed until requested');
+  await expect(comparison.locator('.agent-methods input[type="checkbox"]')).toHaveCount(3);
+  await expect(comparison.locator('.agent-methods input[type="checkbox"]').first()).toBeVisible();
+  await comparison.locator('.agent-methods input[type="checkbox"]').nth(1).uncheck();
+  await expect(comparison.locator('.agent-methods input[type="checkbox"]:checked')).toHaveCount(2);
+  await comparison.locator('.agent-methods input[type="checkbox"]').nth(1).check();
+  await expect(comparison.locator('.agent-methods input[type="checkbox"]:checked')).toHaveCount(3);
   await expect(comparison.locator(".correction-form")).toBeVisible();
   await page.getByLabel('修正後の指示', { exact: true }).fill('未保存の人手編集 dir-0001');
   assert.equal(calls.length, 0, "opening pair comparison must not invoke an LLM");
@@ -150,10 +155,6 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(comparison.locator('.agent-connection-status')).toHaveText('接続済み');
 
   // Keep the comparison mounted while exercising synthetic method failures.
-  const methodOptions = comparison.locator('details.agent-options');
-  const openMethodOptions = async () => {
-    if (!await methodOptions.evaluate(element => element.open)) await methodOptions.locator('summary').click();
-  };
   for (const [failure, status] of [
     ["モデルから応答を取得できませんでした。", "モデルに接続できません"],
     ["model not found", "モデルが見つかりません"],
@@ -163,9 +164,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   ]) {
     forcedFailure = failure;
     memgptUnavailable = true;
-    await openMethodOptions();
     await comparison.locator('.agent-methods input[type="checkbox"]').nth(0).uncheck();
-    await openMethodOptions();
     await comparison.locator('.agent-methods input[type="checkbox"]').nth(2).uncheck();
     await generate.click();
     await expect(generate).toBeEnabled();
@@ -184,7 +183,6 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(page.getByRole('article', { name: '直接比較の結果' })).toContainText(proposedDirect);
   await expect(page.getByRole('article', { name: 'GA型の結果' })).toContainText('保守時は工具の操作空間を確認する。');
   memgptUnavailable = false;
-  await openMethodOptions();
   await comparison.getByRole('button', { name: '3方式を選択', exact: true }).click();
 
   await page.setViewportSize({ width: 1440, height: 900 });
