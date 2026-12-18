@@ -63,7 +63,7 @@ test('local snapshot comparison opens a scoped correction and existing approval 
             const body = route.request().postDataJSON();
             let workspace = workspaces.find(item => item.projectId === 'demo' && item.sourceProjectId === body.sourceProjectId && item.sourceVersionId === body.sourceVersionId && item.directiveId === body.directiveId);
             if (!workspace) {
-                workspace = { id: `workspace-fixture-${workspaces.length + 1}`, projectId: 'demo', sourceProjectId: body.sourceProjectId, sourceVersionId: body.sourceVersionId, ledgerVersionId: body.sourceVersionId, directiveId: body.directiveId, createdBy: user.id, state: 'draft', createdAt: '2026-02-05T00:00:00.000Z', entries: [{ directiveId: body.directiveId, directive: structuredClone(originals.find(item => item.id === body.directiveId)), state: 'draft' }], events: [] };
+                workspace = { id: `workspace-fixture-${workspaces.length + 1}`, projectId: 'demo', sourceProjectId: body.sourceProjectId, sourceVersionId: body.sourceVersionId, ledgerVersionId: body.sourceVersionId, directiveId: body.directiveId, createdBy: user.id, state: 'draft', createdAt: '2026-02-05T00:00:00.000Z', entries: originals.filter(item => item.sourceProjectId === body.sourceProjectId).map(directive => ({ directiveId: directive.id, directive: structuredClone(directive), state: 'draft' })), events: [] };
                 workspaces.push(workspace); state.ledgerWorkspaces = workspaces; revision++;
             }
             return json({ workspaceId: workspace.id, sourceVersionId: workspace.sourceVersionId, state: workspace.state, createdAt: workspace.createdAt });
@@ -138,6 +138,7 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     assert.equal(workspaces[0].sourceProjectId, 'source-a');
     assert.equal(workspaces[0].sourceVersionId, versionId);
     assert.equal(workspaces[0].directiveId, 'fixture-compare-right');
+    assert.deepEqual(workspaces[0].entries.map(entry => entry.directiveId), ['fixture-compare-left', 'fixture-compare-right'], 'a confirmed workspace contains all records from its source project and version');
     assert.deepEqual(errors, []);
     assert.ok(!logs.includes('Error'), logs);
 });

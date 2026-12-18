@@ -347,7 +347,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await expect(sourceComparison).toBeVisible();
     await expect(page.getByRole('status').filter({ hasText: '比較する知識 2/2' })).toContainText('fixture-local-latest-a');
     await expect(sourceComparison.locator('.network-comparison-editor')).toBeVisible();
-    await expect(page.getByText('Synthetic comparison record for source A.', { exact: true })).toBeVisible();
+    await expect(sourceComparison.getByText('Synthetic comparison record for source A.', { exact: true })).toBeVisible();
     assert.deepEqual(adviceCalls, []);
     await sourceComparison.getByLabel('特に確認したいこと（任意）', { exact: true }).fill('synthetic user question');
     await sourceComparison.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
