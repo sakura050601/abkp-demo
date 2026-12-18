@@ -339,7 +339,9 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
     const sourceComparison = page.getByRole('region', { name: '知識の比較', exact: true });
     await sourceComparison.getByRole('button', { name: 'この知識の修正案を作成', exact: true }).first().click();
-    await expect(sourceComparison.locator('.network-comparison-editor')).toHaveCount(0);
+    await expect(sourceComparison.getByRole('region', { name: '修正作業の案内', exact: true })).toBeVisible();
+    await expect(sourceComparison.locator('.network-comparison-guide')).toContainText('修正フォームはこの指示の所有者が利用できます。');
+    assert.equal(workspaces.length, 0, 'the read-only guide does not create a workspace');
     assert.deepEqual(workspaceWrites, [], 'source comparison cannot save before workspace confirmation');
     await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
     await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();

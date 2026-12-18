@@ -88,7 +88,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   const advice = await comparison.locator('.network-comparison-advice').boundingBox();
   const editor = await comparison.locator('.network-comparison-editor').boundingBox();
   assert.ok(originals && advice && editor && originals.y < advice.y, 'the two original ledger texts must precede the workspace');
-  assert.ok(Math.abs(advice.y - editor.y) < 12, 'AI advice and the editable correction form share a two-column workspace');
+  assert.ok(advice && editor && Math.abs(advice.y - editor.y) < 12 && advice.x + advice.width <= editor.x, 'AI advice and the editable correction form share a desktop two-column workspace');
   await expect(comparison.locator('.network-original-text strong')).toHaveText('隙間');
   await expect(comparison.locator('.agent-result')).toHaveCount(0);
   await expect(comparison.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeVisible();
@@ -190,12 +190,12 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.setViewportSize({ width: 1440, height: 900 });
   const wideAdvice = await comparison.locator('.network-comparison-advice').boundingBox();
   const wideEditor = await comparison.locator('.network-comparison-editor').boundingBox();
-  assert.ok(wideAdvice && wideEditor && Math.abs(wideAdvice.y - wideEditor.y) < 12, '1440x900 retains the desktop two-column workspace without zoom');
+  assert.ok(wideAdvice && wideEditor && Math.abs(wideAdvice.y - wideEditor.y) < 12 && wideAdvice.x + wideAdvice.width <= wideEditor.x, '1440x900 retains the desktop two-column workspace without zoom');
   await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-advice-1440x900.png" });
   await page.setViewportSize({ width: 1920, height: 1080 });
   const largeAdvice = await comparison.locator('.network-comparison-advice').boundingBox();
   const largeEditor = await comparison.locator('.network-comparison-editor').boundingBox();
-  assert.ok(largeAdvice && largeEditor && Math.abs(largeAdvice.y - largeEditor.y) < 12, '1920x1080 retains the desktop two-column workspace without zoom');
+  assert.ok(largeAdvice && largeEditor && Math.abs(largeAdvice.y - largeEditor.y) < 12 && largeAdvice.x + largeAdvice.width <= largeEditor.x, '1920x1080 retains the desktop two-column workspace without zoom');
   await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-advice-1920x1080.png" });
   await page.setViewportSize({ width: 1080, height: 1000 });
   await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-reference-preview.png" });
