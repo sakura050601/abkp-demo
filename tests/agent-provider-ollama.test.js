@@ -30,7 +30,7 @@ test('native local Ollama uses its same-origin chat endpoint with an explicit pe
     assert.deepEqual(await provider.json('Return JSON.', payload(), { stage: 'direct', onMetrics: value => metrics.push(value) }), expected);
     assert.equal(observed.url, 'http://127.0.0.1:11434/api/chat');
     assert.equal(observed.options.redirect, 'error');
-    assert.deepEqual(observed.body.options, { temperature: 0.2, num_ctx: 8192, num_predict: 1600 });
+    assert.deepEqual(observed.body.options, { temperature: 0.2, num_ctx: 8192, num_predict: 2200 });
     assert.equal(observed.body.model, env.AGENT_MODEL);
     assert.equal(observed.body.format, 'json');
     assert.equal(observed.body.stream, false);
@@ -63,7 +63,7 @@ test('local generation budgets use the compact target memory and keep reflection
     await provider.json('JSON', mixed);
     await provider.json('JSON', { stage: 'ga-final', target: { text: '互換形式の短い本文' }, memories: [] });
     await provider.json('JSON', { stage: 'direct', target: { memoryId: 'unknown' }, memories: [] });
-    assert.deepEqual(seen, [640, 1600, 3500, 1600, 1600, 3500]);
+    assert.deepEqual(seen, [700, 2200, 2200, 1400, 2200, 2200]);
 });
 
 test('native endpoint conversion accepts known loopback bases and fails closed for remote or ambiguous configurations', async () => {
@@ -215,4 +215,20 @@ test('mock: provider per-call timeout is classified and includes only sanitized 
     assert.equal(diagnostics[0].errorCategory, 'timeout');
     assert.equal(typeof diagnostics[0].inputCharacters, 'number');
     assert.equal(Object.hasOwn(diagnostics[0], 'error'), false);
+});
+
+test('native local context budgets reserve output space per independent method stage', async () => {
+    let observed;
+    const provider = createAgentProvider({ env, fetchImpl: async (_url, options) => {
+        observed = JSON.parse(options.body);
+        return jsonResponse(nativeEnvelope());
+    } });
+    const system = '共通の合成指示文。'.repeat(80);
+    for (const [stage, outputTokens] of [['direct', 2200], ['memgpt', 1400], ['memgpt-final', 2200], ['ga-reflect', 700], ['ga-reflect-repair', 700], ['ga-final', 2200]]) {
+        const budget = provider.inputCharacterBudget(system, stage);
+        assert.equal(budget, 8192 - outputTokens - 768 - system.length);
+        assert.ok(system.length + budget + outputTokens + 768 <= 8192);
+    }
+    await provider.json('Synthetic prompt.', payload(), { stage: 'direct', outputTokenLimit: 3500 });
+    assert.equal(observed.options.num_predict, 3000, 'truncation recovery must remain bounded');
 });

@@ -4,6 +4,14 @@ const MAX_RESPONSE_BYTES = 160 * 1024;
 const STANDARD_LIMITS = Object.freeze({ callTimeoutMs: 40000, runTimeoutMs: 90000, requestTimeoutMs: 95000, executionMode: 'parallel' });
 const LOCAL_PREVIEW_LIMITS = Object.freeze({ callTimeoutMs: 120000, runTimeoutMs: 300000, requestTimeoutMs: 305000, executionMode: 'serial' });
 const OLLAMA_CONTEXT_WINDOW = 8192;
+const OLLAMA_CONTEXT_SAFETY_TOKENS = 768;
+
+function ollamaOutputLimit(stage) {
+    if (stage === 'ga-reflect' || stage === 'ga-reflect-repair') return 700;
+    if (stage === 'memgpt') return 1400;
+    if (stage?.endsWith('-reason')) return 700;
+    return 2200;
+}
 
 // Raw `node --env-file` local preview startup shares the preview launcher's
 // opt-in discovery policy: only inspect loopback metadata, select exactly one
@@ -110,11 +118,16 @@ export function createAgentProvider({ env = process.env, fetchImpl = fetch } = {
         limits,
         // Include endpoint in server-side cache identity, never return credentials.
         identity: `${endpoint || ''}|${model}`,
+        inputCharacterBudget(system, stage, extraSafetyTokens = 0, outputTokenLimitOverride) {
+            if (!nativeOllama) return Infinity;
+            const outputTokens = Math.min(3000, outputTokenLimitOverride || ollamaOutputLimit(stage));
+            return Math.max(0, OLLAMA_CONTEXT_WINDOW - outputTokens - OLLAMA_CONTEXT_SAFETY_TOKENS - extraSafetyTokens - String(system || '').length);
+        },
         /** @param {{signal?: AbortSignal, stage?: string, onMetrics?: (metrics: OllamaMetrics) => void}} [options] */
-        async json(system, payload, { signal, stage = 'unknown', onMetrics } = {}) {
+        async json(system, payload, { signal, stage = payload?.stage || 'unknown', outputTokenLimit: requestedOutputLimit, onMetrics } = {}) {
             if (protocol === 'disabled') throw fail(reason, 503);
             const boundedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(limits.callTimeoutMs)]) : AbortSignal.timeout(limits.callTimeoutMs);
-            const outputTokenLimit = localPreview ? localOutputLimit(payload) : 3500;
+            const outputTokenLimit = nativeOllama ? Math.min(3000, requestedOutputLimit || ollamaOutputLimit(stage)) : localPreview ? localOutputLimit(payload) : 3500;
             const messages = [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(payload) }];
             const inputCharacters = system.length + messages[1].content.length;
             const callStarted = Date.now();
@@ -165,8 +178,9 @@ export function createAgentProvider({ env = process.env, fetchImpl = fetch } = {
                 catch { throw fail('モデルの応答形式を読み取れませんでした。対象を絞って再実行してください。', 502, 'invalid_response_json'); }
                 const choice = envelope.choices?.[0];
                 if (nativeOllama) providerMetrics = ollamaMetrics(envelope, outputTokenLimit);
-                if (nativeOllama ? envelope.done_reason === 'length' || envelope.done !== true : choice?.finish_reason === 'length') throw fail('モデルの回答が途中で終了しました。対象を絞って再実行してください。', 502, 'truncated_output');
                 const content = nativeOllama ? envelope.message?.content : choice?.message?.content;
+                if (typeof content === 'string') outputCharacters = content.length;
+                if (nativeOllama ? envelope.done_reason === 'length' || envelope.done !== true : choice?.finish_reason === 'length') throw fail('回答が出力上限内に収まりませんでした。提案対象や草稿を短くして再実行してください。', 502, 'truncated_output');
                 if (typeof content !== 'string' || !content.trim()) throw fail('モデルから有効な参考案が返りませんでした。', 502, 'empty_output');
                 // Only JSON content is accepted, never execute model output or tool names.
                 const text = content.trim().replace(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/, '$1');

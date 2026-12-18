@@ -165,7 +165,7 @@ function localModelWire(context) {
         ? { ...reflection, observations: Array.isArray(reflection.observations) ? reflection.observations.map(item => item && typeof item === 'object' && !Array.isArray(item) ? { ...item, evidenceIds: mapIds(item.evidenceIds, mapping) } : item) : reflection.observations } : reflection;
     return {
         instruction: 'target.memoryIdはmemories内の対象本文への参照です。draft.sameAsTargetMemoryIdを基準に、draft内で省略されたtext・scope・keywordsはその対象本文と同じです。指定された差分だけ草稿として上書きして読みます。M1等は今回だけの根拠IDです。catalogのsummaryは目次の抜粋で、読んだ本文や証拠には数えません。',
-        payload(stage, memories, extra, compact = false) {
+        payload(stage, memories, extra, inputCharacterBudget = Infinity) {
             const original = context.input.draft, target = context.target;
             const draft = { sameAsTargetMemoryId: aliases.get(target.memoryId), reason: original.reason };
             if (original.text !== target.text) draft.text = original.text;
@@ -177,18 +177,81 @@ function localModelWire(context) {
                 const summary = `${memory.scope} ${memory.text}`;
                 return { memoryId: aliases.get(memory.memoryId), directiveId: memory.directiveId, summary: evidenceText(summary, 80), summaryTruncated: summary.length > 80 || memory.truncated, kind: memory.kind, version: memory.version, timestamp: memory.timestamp };
             });
-            const dto = memory => {
-                const text = evidenceText(memory.text, compact ? (memory.memoryId === target.memoryId ? 2400 : 320) : Infinity);
-                if (text.length < memory.text.length) memory.truncated = true;
-                return { memoryId: aliases.get(memory.memoryId), directiveId: memory.directiveId,
+            const dto = memory => ({
+                originalMemoryId: memory.memoryId,
+                memoryId: aliases.get(memory.memoryId), directiveId: memory.directiveId,
                     version: memory.version, kind: memory.kind, status: memory.status, timestamp: memory.timestamp,
-                    text, scope: memory.scope, keywords: memory.keywords, note: memory.note, source: memory.source,
-                    truncated: memory.truncated, ...(memory.reason ? { reason: memory.reason } : {}) };
-            };
-            return { stage, target: { memoryId: aliases.get(target.memoryId), directiveId: target.directiveId }, draft, question: context.input.question, memories: memories.map(dto), ...compactExtra };
+                    text: memory.text, scope: memory.scope, keywords: memory.keywords, note: memory.note, source: memory.source,
+                    truncated: memory.truncated, ...(memory.reason ? { reason: memory.reason } : {})
+            });
+            const result = { stage, target: { memoryId: aliases.get(target.memoryId), directiveId: target.directiveId }, draft, question: context.input.question, memories: memories.map(dto), ...compactExtra };
+            if (JSON.stringify(result).length <= inputCharacterBudget) {
+                for (const memory of result.memories) delete memory.originalMemoryId;
+                return result;
+            }
+
+            // Preserve every memory ID. Budget text by role: target first, then
+            // explicitly pinned comparisons, then method-specific retrieval,
+            // and finally non-fixed neighbors. Clipping is marked as truncated.
+            const blanked = { ...result, memories: result.memories.map(memory => ({ ...memory, text: '' })) };
+            const overhead = JSON.stringify(blanked).length;
+            const remaining = inputCharacterBudget - overhead;
+            if (remaining < 0) fail('固定の草稿・目次情報だけでモデルの入力上限を超えています。本文や質問を短くして再実行してください。', 502, 'context_budget_exceeded');
+            const pinnedIds = new Set(context.pinned.map(memory => memory.memoryId));
+            const groups = { target: [], fixed: [], retrieved: [], neighbor: [] };
+            for (const memory of result.memories) {
+                if (memory.originalMemoryId === target.memoryId) groups.target.push(memory);
+                else if (pinnedIds.has(memory.originalMemoryId)) groups.fixed.push(memory);
+                else if (context.input.method === 'memgpt' && ['memgpt', 'memgpt-final'].includes(stage)) groups.retrieved.push(memory);
+                else groups.neighbor.push(memory);
+            }
+            const weights = context.input.method === 'memgpt' && groups.retrieved.length
+                ? { target: 0.38, fixed: 0.22, retrieved: 0.40, neighbor: 0 }
+                : context.input.method === 'ga' ? { target: 0.42, fixed: 0.35, retrieved: 0, neighbor: 0.23 }
+                    : { target: 0.55, fixed: 0.32, retrieved: 0, neighbor: 0.13 };
+            const allocations = new Map();
+            for (const [name, group] of Object.entries(groups)) {
+                if (!group.length || !weights[name]) continue;
+                const share = Math.floor(remaining * weights[name] / group.length);
+                for (const memory of group) allocations.set(memory, Math.min(memory.text.length, share));
+            }
+            let assigned = [...allocations.values()].reduce((sum, value) => sum + value, 0);
+            // Reassign unused share (short records, absent roles) to fixed
+            // evidence before neighbors, without ever exceeding the input cap.
+            for (const name of ['target', 'fixed', 'retrieved', 'neighbor']) {
+                for (const memory of groups[name]) {
+                    if (assigned >= remaining) break;
+                    const current = allocations.get(memory) || 0;
+                    const add = Math.min(memory.text.length - current, remaining - assigned);
+                    allocations.set(memory, current + add); assigned += add;
+                }
+            }
+            for (const memory of result.memories) {
+                const originalMemory = context.memories.find(item => item.memoryId === memory.originalMemoryId);
+                const limit = allocations.get(memory) || 0;
+                memory.text = evidenceText(memory.text, limit);
+                if (memory.text.length < originalMemory.text.length) {
+                    memory.truncated = true;
+                    originalMemory.truncated = true;
+                }
+                delete memory.originalMemoryId;
+            }
+            for (const name of ['neighbor', 'retrieved', 'fixed', 'target']) {
+                for (const memory of groups[name]) {
+                    let excess = JSON.stringify(result).length - inputCharacterBudget;
+                    if (excess <= 0) break;
+                    const currentLength = memory.text.length;
+                    if (currentLength <= 160) continue;
+                    const originalMemory = context.memories.find(item => aliases.get(item.memoryId) === memory.memoryId);
+                    memory.text = evidenceText(originalMemory.text, Math.max(160, currentLength - excess - 32));
+                    if (memory.text.length < originalMemory.text.length) memory.truncated = originalMemory.truncated = true;
+                }
+            }
+            if (JSON.stringify(result).length > inputCharacterBudget) fail('固定の草稿・目次情報だけでモデルの入力上限を超えています。本文や質問を短くして再実行してください。', 502, 'context_budget_exceeded');
+            return result;
         },
         decode(stage, value) {
-            if (stage === 'ga-reflect') return mapReflection(value, originals);
+            if (stage === 'ga-reflect' || stage === 'ga-reflect-repair') return mapReflection(value, originals);
             if (stage.endsWith('-reason')) return value;
             if (stage === 'memgpt' && value && typeof value === 'object' && !Array.isArray(value)) {
                 if (value.action === 'read_memory') return { ...value, memoryIds: mapIds(value.memoryIds, originals) };
@@ -235,22 +298,31 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
                 return out;
             }, { inputCharacters: 0, outputCharacters: 0, promptTokens: 0, completionTokens: 0 });
             const event = { method: input.method, elapsedMs: Date.now() - started, modelCallCount: calls, ...totals,
+                contextWindow: modelSteps.find(step => step.contextWindow)?.contextWindow,
+                modelSteps: modelSteps.map(({ stage, provider: providerName, inputCharacters, outputCharacters, elapsedMs, outputTokenLimit, contextWindow, promptTokens, completionTokens, errorCategory: callError }) => ({
+                    stage, provider: providerName, inputCharacters, outputCharacters, elapsedMs, outputTokenLimit, contextWindow, promptTokens, completionTokens,
+                    ...(callError ? { errorCategory: callError } : {})
+                })),
                 failingStage: errorCategory === 'none' ? null : activeStage, errorCategory };
             try { (errorCategory === 'none' ? logger.info : logger.warn)?.call(logger, 'agent_advice_diagnostic', event); } catch { /* logging cannot change advice behavior */ }
         };
         const ask = async (system, stage, memories, extra = {}) => {
             activeStage = stage;
-            const invoke = compact => {
+            const systemPrompt = commonPrompt + (wire?.instruction || '') + system;
+            const invoke = (extraSafetyTokens, outputTokenLimit) => {
+                const modelPayload = wire
+                    ? wire.payload(stage, memories, extra, provider.inputCharacterBudget(systemPrompt, stage, extraSafetyTokens, outputTokenLimit))
+                    : payloadFor(context, stage, memories, extra);
                 calls++;
-                return provider.json(commonPrompt + (wire?.instruction || '') + system,
-                    wire ? wire.payload(stage, memories, extra, compact) : payloadFor(context, stage, memories, extra),
-                    { signal, stage, onMetrics: metrics => modelSteps.push(metrics) });
+                return provider.json(systemPrompt, modelPayload, { signal, stage, ...(outputTokenLimit ? { outputTokenLimit } : {}), onMetrics: metrics => modelSteps.push(metrics) });
             };
             let value;
-            try { value = await invoke(false); }
+            try { value = await invoke(0); }
             catch (error) {
-                if (!wire || error.category !== 'context_overflow') throw error;
-                value = await invoke(true);
+                if (!wire || !['context_overflow', 'truncated_output'].includes(error.category)) throw error;
+                value = error.category === 'truncated_output'
+                    ? await invoke(768, Math.min(3000, 512 + (modelSteps.at(-1)?.outputTokenLimit || 2200)))
+                    : await invoke(768);
             }
             return wire ? wire.decode(stage, value) : value;
         };
@@ -275,7 +347,14 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
         } else if (input.method === 'ga') {
             loaded = windowWith(context.pinned, context.scored, 7);
             trace.push({ step: 'retrieval', label: '記憶の順位付け', detail: '関連性0.65＋重要度0.20＋記録の新しさ0.15。順位は検索用で、正しさや優先規則の判定ではありません。', ids: loaded.map(memory => memory.memoryId), scores: loaded.map(memory => ({ memoryId: memory.memoryId, ...context.scored.find(item => item.memoryId === memory.memoryId).score })) });
-            const reflection = parseModel(reflectionSchema, await ask('根拠間の条件・時期・未確認点を短く振り返ります。JSON形式は {"observations":[{"text":"根拠に基づく観察","evidenceIds":["memoryId"]}],"questions":["未確認点"]}。観察には必ず根拠を付けてください。修正や承認は行いません。', 'ga-reflect', loaded));
+            let reflectionValue = await ask('根拠間の条件・時期・未確認点を短く振り返ります。次のJSONの全キーを必ず出力してください。observationsは根拠付きで1件、evidenceIdsは実際に読んだmemoryIdを1件、questionsは不明点がなければ空配列です。例: {"observations":[{"text":"根拠に基づく観察","evidenceIds":["M1"]}],"questions":[]}。JSON以外は返しません。修正や承認は行いません。', 'ga-reflect', loaded);
+            let reflection;
+            try { reflection = parseModel(reflectionSchema, reflectionValue); }
+            catch (error) {
+                if (error.category !== 'invalid_model_schema') throw error;
+                reflectionValue = await ask('前回の振り返りは形式が不足していました。loaded memoriesだけを根拠に、次のJSON全キーを必ず出力してください。observationsは根拠付きで1件、evidenceIdsはloaded memories内のmemoryIdを1件、questionsは不明点がなければ空配列です。例: {"observations":[{"text":"条件を区別する","evidenceIds":["M1"]}],"questions":[]}。未読情報を追加せず、JSON以外は返しません。', 'ga-reflect-repair', loaded);
+                reflection = parseModel(reflectionSchema, reflectionValue);
+            }
             reflection.observations.forEach(observation => verifyIds(observation.evidenceIds, loaded));
             trace.push({ step: 'reflection', label: '根拠付きの振り返り', detail: reflection.observations.map(observation => observation.text).join('\n'), ids: [...new Set(reflection.observations.flatMap(observation => observation.evidenceIds))] });
             answer = await finishGeneratedAnswer(await ask('reflectionはこの実行で生成した参考意見で、原文の代わりではありません。原文に照らして修正案と確認手順をまとめてください。' + finalFormat, 'ga-final', loaded, { reflection }), 'ga-final', loaded, { reflection });

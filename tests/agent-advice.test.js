@@ -56,6 +56,21 @@ function response(value) {
     return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(value) } }], usage: { prompt_tokens: 100, completion_tokens: 40 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 }
 
+function nativeResponse(value) {
+    return new Response(JSON.stringify({ message: { role: 'assistant', content: JSON.stringify(value) }, done: true, done_reason: 'stop', prompt_eval_count: 500, eval_count: 100 }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } });
+}
+
+function nativeScriptedProvider(responder) {
+    const calls = [];
+    return { calls, fetchImpl: async (_url, options) => {
+        const body = JSON.parse(options.body);
+        const context = JSON.parse(body.messages[1].content);
+        calls.push({ body, context });
+        return nativeResponse(await responder(context, calls.length - 1));
+    } };
+}
+
 function scriptedProvider(responder) {
     const calls = [];
     const fetchImpl = async (url, options) => {
@@ -158,6 +173,22 @@ test('GA performs cited reflection before proposal and ignores unapproved versio
     assert.deepEqual(state.record, before);
     assert.ok(!JSON.stringify(provider.calls).includes('DRAFT_HISTORY_SECRET'));
     assert.ok(result.trace.length >= 2);
+});
+
+test('mock: GA retries one malformed reflection schema, then validates IDs before final generation', async () => {
+    const state = fixture();
+    state.input.method = 'ga';
+    const provider = scriptedProvider(context => {
+        if (context.stage === 'ga-reflect') return { observations: [{ text: '架空条件を区別する。' }], questions: [] };
+        if (context.stage === 'ga-reflect-repair') return { observations: [{ text: '架空条件を区別する。', evidenceIds: [context.memories[0].memoryId] }], questions: [] };
+        assert.equal(context.stage, 'ga-final');
+        return answer(context);
+    });
+    const result = await createAgentAdvice({ env, fetchImpl: provider.fetchImpl, logger: { info() {}, warn() {} } }).run(state);
+    assert.deepEqual(provider.calls.map(call => call.context.stage), ['ga-reflect', 'ga-reflect-repair', 'ga-final']);
+    assert.equal(result.usage.calls, 3);
+    assert.ok(result.trace.some(step => step.step === 'reflection'));
+    assert.ok(result.evidence.length);
 });
 
 test('MemGPT actually reads selected archival memory before answering', async () => {
@@ -433,24 +464,45 @@ test('mock: realistic long synthetic fields preserve distinct Direct, MemGPT and
     state.related.directive.text = fields.neighbor;
     state.related.directive.note = fields.note;
     state.input.draft.text = fields.target;
+    addApprovedHistory(state, state.related);
     const diagnostics = [];
     const stages = [];
-    const provider = scriptedProvider((context, index) => {
+    let memgptSelected;
+    const provider = nativeScriptedProvider((context, index) => {
         stages.push(context.stage);
         if (context.stage === 'ga-reflect') return { observations: [{ text: '架空の記録で条件を分ける。', evidenceIds: [context.target.memoryId] }], questions: [] };
-        if (context.stage === 'memgpt') return { action: 'answer', answer: answer(context) };
+        if (context.stage === 'memgpt' && index === 3) {
+            const selected = context.catalog.find(memory => memory.memoryId.startsWith('M') && memory.kind === 'approved');
+            assert.ok(selected);
+            memgptSelected = selected.memoryId;
+            assert.ok(!context.memories.some(memory => memory.memoryId === selected.memoryId));
+            return { action: 'read_memory', memoryIds: [selected.memoryId] };
+        }
+        if (context.stage === 'memgpt') {
+            assert.ok(context.memories.some(memory => memory.kind === 'approved'));
+            assert.ok(context.memories.some(memory => memory.memoryId === memgptSelected));
+            return { action: 'answer', answer: answer(context, { evidenceIds: [context.target.memoryId, memgptSelected] }) };
+        }
         return answer(context);
     });
-    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview' }, fetchImpl: provider.fetchImpl,
+    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama' }, fetchImpl: provider.fetchImpl,
         logger: { info: (_name, event) => diagnostics.push(event), warn: (_name, event) => diagnostics.push(event) } });
     for (const method of ['direct', 'ga', 'memgpt']) {
         state.input.method = method;
         const result = await service.run(state);
         assert.equal(result.method, method);
-        assert.equal(result.usage.calls, method === 'ga' ? 2 : 1);
+        assert.equal(result.usage.calls, method === 'direct' ? 1 : 2);
         assert.ok(result.evidence.length);
+        assert.ok(result.usage.modelSteps.every(step => step.contextWindow === 8192 && step.promptTokens === 500 && step.completionTokens === 100));
     }
-    assert.deepEqual(stages, ['direct', 'ga-reflect', 'ga-final', 'memgpt']);
+    assert.deepEqual(stages, ['direct', 'ga-reflect', 'ga-final', 'memgpt', 'memgpt']);
+    for (const { body, context } of provider.calls) {
+        const inputCharacters = body.messages[0].content.length + body.messages[1].content.length;
+        assert.ok(inputCharacters + body.options.num_predict + 768 <= 8192, `${context.stage} must reserve output tokens and safety headroom`);
+        assert.equal(body.options.num_ctx, 8192);
+        assert.ok(context.memories.some(memory => memory.memoryId === context.target.memoryId));
+        assert.ok(context.memories.some(memory => memory.directiveId === 'dir-0002'), `${context.stage} must retain the pinned comparison record`);
+    }
     assert.equal(diagnostics.length, 3);
     for (const event of diagnostics) {
         assert.ok(['direct', 'ga', 'memgpt'].includes(event.method));
@@ -458,11 +510,14 @@ test('mock: realistic long synthetic fields preserve distinct Direct, MemGPT and
         assert.ok(event.modelCallCount > 0);
         assert.ok(event.inputCharacters > 0);
         assert.ok(event.outputCharacters > 0);
+        assert.ok(event.promptTokens > 0);
+        assert.ok(event.completionTokens > 0);
         assert.equal(event.errorCategory, 'none');
         assert.equal(event.failingStage, null);
     }
     assert.ok(!JSON.stringify(diagnostics).includes(fields.target));
     assert.ok(!JSON.stringify(diagnostics).includes(fields.note));
+    assert.ok(!JSON.stringify(diagnostics).includes(env.AGENT_API_KEY));
 });
 
 test('mock: MemGPT deduplicates repeated model-selected memory IDs before updating its bounded window', async () => {
@@ -512,7 +567,7 @@ test('mock: local context overflow retries with bounded excerpts and marks advic
     state.related.directive.text = fields.neighbor;
     state.input.draft.text = fields.target;
     let calls = 0, originalLength = 0, compactLength = 0;
-    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama' }, fetchImpl: async (_url, options) => {
+    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama' }, logger: { info() {}, warn() {} }, fetchImpl: async (_url, options) => {
         calls++;
         const context = JSON.parse(JSON.parse(options.body).messages[1].content);
         if (calls === 1) {
@@ -521,13 +576,44 @@ test('mock: local context overflow retries with bounded excerpts and marks advic
         }
         compactLength = context.memories.reduce((sum, memory) => sum + memory.text.length, 0);
         assert.ok(context.memories.some(memory => memory.truncated));
-        return response(answer(context));
+        return new Response(JSON.stringify({
+            message: { role: 'assistant', content: JSON.stringify(answer(context)) },
+            done: true,
+            done_reason: 'stop'
+        }), { headers: { 'content-type': 'application/json' } });
     } });
     const result = await service.run(state);
     assert.equal(calls, 2);
     assert.ok(compactLength < originalLength);
     assert.equal(result.usage.calls, 2);
     assert.ok(result.uncertainties.some(item => item.includes('省略部分')));
+});
+
+test('mock: one truncated local output retries once with less input and a larger output allowance', async () => {
+    const state = fixture();
+    const fields = makeLongSyntheticFields();
+    state.target.directive.text = fields.target;
+    state.related.directive.text = fields.neighbor;
+    state.input.draft.text = fields.target;
+    const bodies = [];
+    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama' }, logger: { info() {}, warn() {} }, fetchImpl: async (_url, options) => {
+        const body = JSON.parse(options.body);
+        bodies.push(body);
+        if (bodies.length === 1) return new Response(JSON.stringify({ message: { content: '{"summary":"途中' }, done: true, done_reason: 'length', prompt_eval_count: 4000, eval_count: 2200 }), { status: 200 });
+        const context = JSON.parse(body.messages[1].content);
+        return nativeResponse(answer(context));
+    } });
+    const result = await service.run(state);
+    assert.equal(bodies.length, 2);
+    assert.equal(bodies[0].options.num_predict, 2200);
+    assert.ok(bodies[1].options.num_predict > bodies[0].options.num_predict);
+    assert.ok(bodies[1].options.num_predict <= 3000);
+    const inputSize = body => body.messages[0].content.length + body.messages[1].content.length;
+    assert.ok(inputSize(bodies[1]) < inputSize(bodies[0]));
+    assert.equal(result.usage.calls, 2);
+    assert.equal(result.usage.modelSteps[0].errorCategory, 'truncated_output');
+    assert.equal(result.usage.modelSteps[1].errorCategory, undefined);
+    assert.ok(result.evidence.length);
 });
 
 test('local compact draft inherits only unchanged fields and preserves explicit edits', async () => {
