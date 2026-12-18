@@ -1120,6 +1120,14 @@ function CorrectionForm({
     initialAdvice ? agentProposalReason(initialAdvice.proposal, initialAdvice.result) : card.pendingCorrection?.reason || comparisonReason,
   );
   useEffect(() => {
+    if (!initialAdvice) return;
+    setText(initialAdvice.proposal.text);
+    setScope(initialAdvice.proposal.scope);
+    setKeywords(initialAdvice.proposal.keywords.join(", "));
+    setReason(agentProposalReason(initialAdvice.proposal, initialAdvice.result));
+    setSaveError("");
+  }, [initialAdvice]);
+  useEffect(() => {
     if (!savedValues) return;
     setText(savedValues.text);
     setScope(savedValues.scope);

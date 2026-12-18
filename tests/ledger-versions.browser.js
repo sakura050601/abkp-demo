@@ -365,6 +365,9 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     const beforeAdopt = revision;
     await sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true }).click();
     await expect(sourceComparison.getByLabel('修正後の指示')).toHaveValue('Synthetic proposal text for workspace target.');
+    await expect(sourceComparison.getByLabel('適用範囲')).toHaveValue('Synthetic proposal scope');
+    await expect(sourceComparison.getByLabel('キーワード')).toHaveValue('synthetic');
+    await expect(sourceComparison.getByLabel('修正理由')).toHaveValue('Synthetic proposal reason.\n\n[AI参考案：直接比較 / 設定済みモデル / synthetic-workspace-advice]');
     assert.equal(revision, beforeAdopt, 'adopting a proposal only changes form values');
     await sourceComparison.getByLabel('修正後の指示').fill('Synthetic correction saved only to the selected latest workspace.');
     await sourceComparison.getByLabel('適用範囲').fill('Synthetic correction scope');

@@ -175,7 +175,9 @@ export default function AgentAdvice({
   }
 
   async function generate(onlyMethod = null) {
-    const ids = (onlyMethod ? [onlyMethod] : selectedMethods).filter((id) => methods.some((method) => method.id === id));
+    const ids = onlyMethod
+      ? methods.some((method) => method.id === onlyMethod) ? [onlyMethod] : []
+      : methods.filter((method) => selectedMethods.includes(method.id)).map((method) => method.id);
     if (!enabled || generationDisabled || generating || busy || !ids.length) return;
     active.current.controller?.abort();
     const controller = new AbortController();
