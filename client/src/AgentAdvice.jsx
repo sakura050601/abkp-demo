@@ -292,7 +292,8 @@ export default function AgentAdvice({
       </details>}
     </div>
     {(!enabled || generationDisabled) && <p className="agent-permission-note" role="status">{enabled ? generationDisabledReason || connection.detail : connection.detail}</p>}
-      <details className="agent-options"><summary>実行方式を選ぶ（{selectedMethods.length}件選択）</summary>
+      <div className="agent-options">
+      <p className="agent-options-heading">実行方式を選ぶ（{selectedMethods.length}件選択）</p>
       <p className="agent-method-note">MemGPT型・GA型（Generative Agents）は、それぞれの記憶の扱いを取り入れた軽量実装です。</p>
       <fieldset className="agent-methods" disabled={!enabled || generationDisabled || generating || busy}>
       <legend>比較する方法</legend>
@@ -305,7 +306,7 @@ export default function AgentAdvice({
       <label className="agent-question" htmlFor={`${fieldId}-question`}>特に確認したいこと（任意）
         <textarea id={`${fieldId}-question`} rows={2} maxLength={1000} value={question} disabled={!enabled || generationDisabled || busy} onChange={(event) => setQuestion(event.target.value)} placeholder="例：適用条件の違いか、後続の更新かを確認" />
       </label>
-    </details>
+      </div>
     {generating && <p className="agent-wait" role="status">{config.executionMode === "serial" ? "本機のモデルで1方式ずつ実行しています。完了した結果から表示します。" : "完了した結果から表示します。"}</p>}
     {anyStale && <p className="agent-stale" role="status"><AlertTriangle size={15} />入力や比較対象が変わりました。現在の入力で再生成すると、参考案を反映できます。</p>}
     {Object.keys(runs).length > 0 && <div className="agent-results" aria-label="方法ごとの参考案">

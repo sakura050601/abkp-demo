@@ -112,8 +112,11 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     await page.getByLabel('参考案を作る対象', { exact: true }).selectOption('source:' + versionId + ':fixture-compare-right');
     await page.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
     const gaResult = comparison.locator('.agent-result').filter({ hasText: /^GA型/ });
+    await expect(comparison.locator('.agent-result')).toHaveCount(3);
     await expect(gaResult).toHaveCount(1);
     await expect(gaResult).toContainText('合成モック結果 ga');
+    await expect(comparison.locator('.agent-result').filter({ hasText: /^直接比較/ })).toContainText('合成モック結果 direct');
+    await expect(comparison.locator('.agent-result').filter({ hasText: /^MemGPT型/ })).toContainText('合成モック結果 memgpt');
     assert.deepEqual(adviceCalls.map(call => call.method), ['direct', 'memgpt', 'ga']);
     assert.ok(adviceCalls.every(call => call.ledgerVersionId === versionId && call.sourceProjectId === 'source-a' && call.directiveId === 'fixture-compare-right' && call.version === 1 && call.relatedDirectiveIds.length === 1 && call.relatedDirectiveIds[0] === 'fixture-compare-left'), 'all methods stay within the selected ledger version, source project, directive, and comparison scope');
     await page.getByRole('button', { name: 'GA型の詳細・変更案を見る', exact: true }).click();

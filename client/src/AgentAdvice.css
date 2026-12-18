@@ -19,18 +19,18 @@
 .agent-connection-help p { margin-top: 8px !important; line-height: 1.7; }
 .agent-connection-help code { overflow-wrap: anywhere; }
 .agent-advice .agent-options { margin-top: 7px; padding: 8px 10px; border: 1px solid #dce6e5; border-radius: 5px; background: #f8faf9; font-size: 11px; }
-.agent-options > summary { width: fit-content; color: #637b81; }
+.agent-options-heading { color: #385b60; font-weight: 700; }
 .agent-advice .agent-permission-note { margin-top: 8px; font-size: 12px; line-height: 1.7; color: #806330; }
 .agent-advice .agent-method-note, .agent-advice .agent-preview-caption { margin-top: 7px; color: #687e85; font-size: 11px; line-height: 1.7; }
 .agent-advice .agent-methods { margin: 10px 0 0; padding: 0; border: 0; min-width: 0; }
 .agent-advice .agent-methods legend { font-size: 12px; font-weight: 700; margin-bottom: 6px; }
-.agent-advice .agent-methods label { display: flex; flex-direction: row; align-items: flex-start; gap: 9px; margin: 6px 0; padding: 8px; background: #fff; border: 1px solid #dfebe8; border-radius: 5px; font-size: 12px; cursor: pointer; }
+.agent-advice .agent-methods label { display: flex; flex-direction: row; align-items: flex-start; gap: 8px; margin: 4px 0; padding: 6px 7px; background: #fff; border: 1px solid #dfebe8; border-radius: 5px; font-size: 12px; cursor: pointer; }
 .agent-methods input[type="checkbox"] { width: 15px; min-width: 15px; height: 15px; margin: 2px 0 0; padding: 0; accent-color: #267e79; }
 .agent-methods label > span { display: grid; gap: 3px; min-width: 0; }
 .agent-methods label small { color: #6a7f84; font-size: 11px; line-height: 1.6; }
 .agent-methods:disabled label { opacity: 0.65; cursor: default; }
 .agent-advice .text-button { font-size: 11px; padding: 5px 0; line-height: 1.7; text-align: left; white-space: normal; }
-.agent-advice .agent-question { display: grid; gap: 6px; margin-top: 12px; font-size: 12px; }
+.agent-advice .agent-question { display: grid; gap: 5px; margin-top: 8px; font-size: 12px; }
 .agent-advice textarea { background: #fff; font-size: 12px; line-height: 1.7; width: 100%; min-width: 0; }
 .agent-advice .agent-generate { display: flex; gap: 7px; margin: 0; padding: 8px 11px; align-items: center; font-size: 12px; white-space: nowrap; }
 .agent-advice .agent-wait, .agent-advice .agent-unavailable, .agent-advice .agent-stale, .agent-advice .agent-error { margin-top: 10px; padding: 10px; border-radius: 5px; font-size: 12px; line-height: 1.7; }
@@ -95,7 +95,7 @@
 @keyframes agent-spin { to { transform: rotate(360deg); } }
 @container (min-width: 540px) { .agent-before-after { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container (min-width: 780px) {
-  .agent-advice-comparison .agent-methods { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 9px; }
+  .agent-advice-comparison .agent-methods { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0 7px; }
   .agent-advice-comparison .agent-methods > .text-button { grid-column: 1 / -1; justify-self: start; }
 }
 @media (max-width: 1200px) { .network-workspace.network-editing { grid-template-columns: 1fr; } }
