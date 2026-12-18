@@ -3121,7 +3121,7 @@ header {
 .network-original-source {font-size:12px;line-height:1.7;margin:10px 0;}
 .network-original-source summary {cursor:pointer;color:#617783;}
 .network-original-source small {margin-top:8px;}
-.network-comparison {scroll-margin-top:20px;}
+.network-comparison {scroll-margin-top:20px;container-type:inline-size;}
 .network-comparison-heading {display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:16px;}
 .network-comparison-heading h2 {font-size:17px;margin:0;}
 .network-comparison-advice {margin-top:16px;min-width:0;}

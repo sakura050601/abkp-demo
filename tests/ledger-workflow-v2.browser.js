@@ -111,7 +111,9 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     await expect(comparison.locator('mark.network-conflict-reference')).toHaveText('fixture-compare-right');
     await page.getByLabel('参考案を作る対象', { exact: true }).selectOption('source:' + versionId + ':fixture-compare-right');
     await page.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
-    await expect(page.getByRole('article', { name: 'GA型の結果' })).toContainText('合成モック結果 ga');
+    const gaResult = comparison.locator('.agent-result').filter({ hasText: /^GA型/ });
+    await expect(gaResult).toHaveCount(1);
+    await expect(gaResult).toContainText('合成モック結果 ga');
     assert.deepEqual(adviceCalls.map(call => call.method), ['direct', 'memgpt', 'ga']);
     assert.ok(adviceCalls.every(call => call.ledgerVersionId === versionId && call.sourceProjectId === 'source-a' && call.directiveId === 'fixture-compare-right' && call.version === 1 && call.relatedDirectiveIds.length === 1 && call.relatedDirectiveIds[0] === 'fixture-compare-left'), 'all methods stay within the selected ledger version, source project, directive, and comparison scope');
     await page.getByRole('button', { name: 'GA型の詳細・変更案を見る', exact: true }).click();
@@ -126,7 +128,7 @@ test('local snapshot comparison opens a scoped correction and existing approval 
     await expect(comparison.getByLabel('修正理由', { exact: true })).toHaveValue(/合成テストの提案理由/);
     const priorAdviceCount = adviceCalls.length;
     await comparison.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
-    await expect(comparison.getByRole('article', { name: 'GA型の結果' })).toContainText('合成モック結果 ga');
+    await expect(gaResult).toContainText('合成モック結果 ga');
     assert.equal(adviceCalls.length, priorAdviceCount + 3);
     assert.ok(adviceCalls.slice(priorAdviceCount).every(call => call.directiveId === 'fixture-compare-right' && call.relatedDirectiveIds.length === 1 && call.relatedDirectiveIds[0] === 'fixture-compare-left'), 'advice after workspace remapping remains scoped to the selected directive and its comparison record');
     await expect(comparison.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toBeEnabled();
