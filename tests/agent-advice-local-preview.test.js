@@ -123,12 +123,15 @@ test('local direct advice sends the selected original and comparison records tog
 
 test('browser comparison payload resolves source scope and preserves draft and optional question', async t => {
     const api = await start(t, (_payload, context) => {
-        assert.deepEqual(context.input, {
-            ledgerVersionId: api.selectedVersionId, sourceProjectId: 'source-a', directiveId: 'dir-0001', version: 1,
-            method: 'direct', relatedDirectiveIds: ['dir-0002'], relatedCardIds: ['dir-0002'],
-            draft: { text: 'Synthetic edited draft.', scope: 'Synthetic revised scope', keywords: ['synthetic', 'edited'], reason: 'Synthetic correction reason.' },
-            question: 'Synthetic user question?'
-        });
+        assert.deepEqual(context.target, { memoryId: 'M1', directiveId: 'dir-0001' });
+        assert.deepEqual(context.draft, { sameAsTargetMemoryId: 'M1', reason: 'Synthetic correction reason.',
+            text: 'Synthetic edited draft.', scope: 'Synthetic revised scope', keywords: ['synthetic', 'edited'] });
+        assert.equal(context.question, 'Synthetic user question?');
+        assert.deepEqual(context.memories.map(memory => memory.directiveId), ['dir-0001', 'dir-0002', 'dir-0004']);
+        assert.deepEqual(context.memories.slice(0, 2).map(memory => ({ memoryId: memory.memoryId, text: memory.text, scope: memory.scope })), [
+            { memoryId: 'M1', text: 'Synthetic target instruction.', scope: 'Synthetic assembly' },
+            { memoryId: 'M2', text: 'Synthetic comparison instruction.', scope: 'Synthetic assembly' }
+        ]);
         return finalAnswer(context.memories.slice(0, 2).map(memory => memory.memoryId));
     });
     const result = await api.request('/agent-advice', {
@@ -147,11 +150,15 @@ test('browser comparison payload resolves source scope and preserves draft and o
 
 test('browser workspace card is resolved against authenticated workspace scope and retains workspace identity', async t => {
     const api = await start(t, (_payload, context) => {
-        assert.equal(context.input.workspaceId, 'workspace-fixture-1');
-        assert.equal(context.input.ledgerVersionId, api.selectedVersionId);
-        assert.equal(context.input.sourceProjectId, 'source-a');
-        assert.equal(context.input.directiveId, 'dir-0001');
-        assert.equal(context.input.question, 'Synthetic workspace question.');
+        assert.deepEqual(context.target, { memoryId: 'M1', directiveId: 'dir-0001' });
+        assert.deepEqual(context.draft, { sameAsTargetMemoryId: 'M1', reason: 'Synthetic workspace reason.',
+            text: 'Synthetic workspace draft.', scope: 'Synthetic workspace scope', keywords: ['workspace'] });
+        assert.equal(context.question, 'Synthetic workspace question.');
+        assert.deepEqual(context.memories.map(memory => memory.directiveId), ['dir-0001', 'dir-0002', 'dir-0004']);
+        assert.deepEqual(context.memories[0], {
+            memoryId: 'M1', directiveId: 'dir-0001', version: 1, kind: 'current', status: 'source', timestamp: null,
+            text: 'Synthetic target instruction.', scope: 'Synthetic assembly', keywords: ['synthetic'], note: '', source: 'Fixture A', truncated: false
+        });
         return finalAnswer([context.memories[0].memoryId]);
     });
     const body = { cardId: 'workspace:workspace-fixture-1:dir-0001', version: 1, method: 'direct', relatedCardIds: [],
