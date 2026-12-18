@@ -156,7 +156,7 @@ test('browser workspace card is resolved against authenticated workspace scope a
         assert.equal(context.question, 'Synthetic workspace question.');
         assert.deepEqual(context.memories.map(memory => memory.directiveId), ['dir-0001', 'dir-0002', 'dir-0004']);
         assert.deepEqual(context.memories[0], {
-            memoryId: 'M1', directiveId: 'dir-0001', version: 1, kind: 'current', status: 'source', timestamp: null,
+            memoryId: 'M1', directiveId: 'dir-0001', version: 1, kind: 'current', status: 'source', timestamp: '',
             text: 'Synthetic target instruction.', scope: 'Synthetic assembly', keywords: ['synthetic'], note: '', source: 'Fixture A', truncated: false
         });
         return finalAnswer([context.memories[0].memoryId]);
