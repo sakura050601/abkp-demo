@@ -242,6 +242,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     const latestId = `localpv_${'b'.repeat(64)}`, historicalId = `localpv_${'a'.repeat(64)}`;
     const latestDirectives = [
         { id: 'fixture-local-latest-a', kind: 'fact', text: 'Synthetic latest source A record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], project_id: 'fictional-source-a', sourceProjectId: 'fictional-source-a', sourceProjectAttribution: 'source', unknown_attribute: { kept: true } },
+        { id: 'fixture-local-latest-a-compare', kind: 'fact', text: 'Synthetic comparison record for source A.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], project_id: 'fictional-source-a', sourceProjectId: 'fictional-source-a', sourceProjectAttribution: 'source' },
         { id: 'fixture-local-latest-b', kind: 'fact', text: 'Synthetic latest source B record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], project_id: 'fictional-source-b', sourceProjectId: 'fictional-source-b', sourceProjectAttribution: 'source' },
         { id: 'fixture-local-latest-unclassified', kind: 'fact', text: 'Synthetic latest unclassified record.', scope: 'Synthetic scope', source: 'fixture', topics: ['synthetic'], sourceProjectId: null, sourceProjectAttribution: 'unclassified' }
     ];
@@ -251,13 +252,26 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     ];
     const summaries = [
         { id: historicalId, sequence: null, capturedAt: null, captureKind: 'historical', label: '初期データ（2件）', directiveCount: 2, sourceProjectIds: [], unclassifiedCount: 2 },
-        { id: latestId, sequence: null, capturedAt: null, capturedDate: '2026-02-03', captureKind: 'dated', label: '2026-02-03（3件）', directiveCount: 3, sourceProjectIds: ['fictional-source-a', 'fictional-source-b'], unclassifiedCount: 1 }
+        { id: latestId, sequence: null, capturedAt: null, capturedDate: '2026-02-03', captureKind: 'dated', label: '2026-02-03（4件）', directiveCount: 4, sourceProjectIds: ['fictional-source-a', 'fictional-source-b'], unclassifiedCount: 1 }
     ];
     const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || '/usr/bin/chromium', headless: true, args: ['--no-sandbox'] });
     t.after(() => browser.close());
     const page = await browser.newPage();
     const workspaces = [];
     const workspaceReads = [];
+    const adviceCalls = [];
+    await page.route('**/api/agent-advice/config', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: true, methods: [{ id: 'direct', label: '直接比較', description: 'synthetic fixture' }], executionMode: 'serial' }) }));
+    await page.route('**/api/agent-advice', async route => {
+        const body = route.request().postDataJSON();
+        adviceCalls.push(body);
+        assert.deepEqual(Object.keys(body).sort(), ['draft', 'directiveId', 'ledgerVersionId', 'method', 'question', 'relatedDirectiveIds', 'sourceProjectId', 'version', 'workspaceId'].sort(), 'local preview uses its strict version-scoped advice shape');
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+            runId: 'synthetic-workspace-advice', method: 'direct', model: 'synthetic-fixture', baseVersion: body.version,
+            summary: 'Synthetic workspace comparison proposal.', classification: 'scope_difference',
+            proposal: { text: 'Synthetic proposal text for workspace target.', scope: 'Synthetic proposal scope', keywords: ['synthetic'], reason: 'Synthetic proposal reason.' },
+            evidence: [], uncertainties: [], checks: [], trace: [], usage: { calls: 1, elapsedMs: 1 }
+        }) });
+    });
     const state = emptyState();
     const user = demoUsers[0];
     let revision = 0;
@@ -292,7 +306,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
             if (!workspace) {
                 const directive = records.find(item => item.id === directiveId);
                 assert.ok(directive, 'synthetic correction targets one record in the selected version');
-                workspace = { id: `fictional-workspace-local-${workspaces.length + 1}`, projectId: 'fictional-internal-project', sourceProjectId, sourceVersionId, directiveId, state: 'draft', entries: [{ directiveId, directive: structuredClone(directive), state: 'draft' }], events: [] };
+                workspace = { id: `fictional-workspace-local-${workspaces.length + 1}`, projectId: 'fictional-internal-project', sourceProjectId, sourceVersionId, directiveId, state: 'draft', entries: records.filter(record => record.sourceProjectId === sourceProjectId).map(record => ({ directiveId: record.id, directive: structuredClone(record), state: 'draft' })), events: [] };
                 workspaces.push(workspace);
             }
             return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId, state: 'draft', createdAt: '2026-02-04T00:00:00.000Z' }) });
@@ -318,11 +332,41 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     const versionSelect = page.getByLabel('台帳の日付', { exact: true });
     await expect(versionSelect).toHaveValue(latestId);
     await expect(page.getByText('Synthetic latest source A record.', { exact: true })).toBeVisible();
-    await page.locator('.network-result > button').first().click();
-    await page.getByRole('button', { name: '修正案を作成', exact: true }).click();
+    await page.getByLabel('fixture-local-latest-a を比較に追加', { exact: true }).check();
+    await page.getByLabel('fixture-local-latest-a-compare を比較に追加', { exact: true }).check();
+    await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
+    const sourceComparison = page.getByRole('region', { name: '知識の比較', exact: true });
+    await sourceComparison.getByRole('button', { name: 'この知識の修正案を作成', exact: true }).first().click();
     await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
     await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
     await expect(page.getByText('作業コピーを編集中', { exact: true })).toBeVisible();
+    await expect(sourceComparison).toBeVisible();
+    await expect(page.getByRole('status').filter({ hasText: '比較する知識 2/2' })).toContainText('fixture-local-latest-a');
+    await expect(sourceComparison.locator('.network-comparison-editor')).toBeVisible();
+    await expect(page.getByText('Synthetic comparison record for source A.', { exact: true })).toBeVisible();
+    await page.getByLabel('fixture-local-latest-a を比較に追加', { exact: true }).check();
+    await page.getByLabel('fixture-local-latest-a-compare を比較に追加', { exact: true }).check();
+    await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
+    const comparison = page.getByRole('region', { name: '知識の比較', exact: true });
+    await expect(comparison.locator('.network-comparison-workspace')).toBeVisible();
+    await expect(comparison.locator('.network-comparison-editor')).toBeVisible();
+    assert.deepEqual(adviceCalls, []);
+    await sourceComparison.locator('details.agent-options > summary').click();
+    await sourceComparison.getByLabel('特に確認したいこと（任意）', { exact: true }).fill('synthetic user question');
+    await sourceComparison.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
+    await expect(sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true })).toBeEnabled();
+    const workspaceContext = adviceCalls[0];
+    assert.equal(workspaceContext.ledgerVersionId, latestId);
+    assert.equal(workspaceContext.sourceProjectId, 'fictional-source-a');
+    assert.equal(workspaceContext.directiveId, 'fixture-local-latest-a');
+    assert.deepEqual(workspaceContext.relatedDirectiveIds, ['fixture-local-latest-a-compare']);
+    assert.equal(workspaceContext.workspaceId, 'fictional-workspace-local-1');
+    assert.equal(workspaceContext.question, 'synthetic user question');
+    const beforeAdopt = revision;
+    await sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true }).click();
+    await expect(sourceComparison.getByLabel('修正後の指示')).toHaveValue('Synthetic proposal text for workspace target.');
+    assert.equal(revision, beforeAdopt, 'adopting a proposal only changes form values');
+    await sourceComparison.getByRole('button', { name: '解除', exact: true }).click();
     await page.getByRole('button', { name: '作業コピーに修正を保存', exact: true }).click();
     await expect(page.getByRole('heading', { name: '作業コピーに修正を保存', exact: true })).toBeVisible();
     await page.getByLabel('修正後の指示').fill('Synthetic correction saved only to the selected latest workspace.');
@@ -335,7 +379,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await expect(page.getByRole('button', { name: '申請', exact: true })).toBeEnabled();
     assert.equal(state.cards[0].status, 'draft', 'opening the approval task does not submit or approve the correction');
     const latestWorkspace = workspaces.find(item => item.sourceVersionId === latestId);
-    assert.equal(latestWorkspace.entries.length, 1, 'a correction workspace contains only its selected record');
+    assert.equal(latestWorkspace.entries.length, 2, 'a correction workspace contains only its selected source project records');
     assert.equal(latestWorkspace.directiveId, 'fixture-local-latest-a');
     assert.equal(latestWorkspace.entries[0].directive.text, latestDirectives[0].text, 'saving a correction leaves the source record unchanged');
     assert.equal(latestWorkspace.entries[0].pendingCorrection.directive.text, 'Synthetic correction saved only to the selected latest workspace.');

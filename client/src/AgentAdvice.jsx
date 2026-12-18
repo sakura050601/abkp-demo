@@ -18,6 +18,7 @@ const JUDGMENTS = {
 const valueText = (value) =>
   typeof value === "string" ? value : value?.label || value?.detail || "";
 const methodLabel = (id) => METHOD_LABELS[id] || id;
+const modelLabel = (model) => typeof model === "string" && /^[A-Za-z0-9._:/-]{1,100}$/.test(model) ? model : "設定済みモデル";
 
 function connectionMessage(config, configError, checking, connected, failure) {
   if (failure) return failure;
@@ -96,7 +97,7 @@ function ResultEvidence({ result }) {
       <ol>{(result.trace || []).map((step, index) => <li key={`${step.step}-${index}`}><b>{step.label}</b>{step.detail && <p>{step.detail}</p>}{step.ids?.length > 0 && <small>参照：{step.ids.join(" / ")}</small>}
         {step.scores?.length > 0 && <div className="agent-score-scroll"><table className="agent-scores"><caption>検索の順位付けに使った値（正しさの確率ではありません）</caption><thead><tr><th>記憶</th><th>関連性</th><th>重要度</th><th>新しさ</th><th>合計</th></tr></thead><tbody>{step.scores.map((score, scoreIndex) => <tr key={`${score.memoryId}-${scoreIndex}`}><th scope="row">{score.memoryId}</th>{["relevance", "importance", "recency", "total"].map((key) => <td key={key}>{Number.isFinite(score[key]) ? score[key].toFixed(2) : "—"}</td>)}</tr>)}</tbody></table></div>}
       </li>)}</ol>
-      <p>モデル：{result.model ? "設定済みモデル" : "未指定"}／呼出し：{result.usage?.calls ?? "—"}回</p>
+      <p>モデル：{result.model ? modelLabel(result.model) : "未指定"}／呼出し：{result.usage?.calls ?? "—"}回</p>
       {Number.isFinite(result.usage?.elapsedMs) && <p>処理時間：{(result.usage.elapsedMs / 1000).toFixed(1)}秒</p>}
       <p className="agent-run-id">実行ID：{result.runId}</p>
     </details>
@@ -126,8 +127,8 @@ export default function AgentAdvice({
   const mounted = useRef(true);
   const related = [...new Set(relatedCardIds.filter((id) => id !== card.id))].sort();
   const scopedRelatedDirectives = [...new Set(relatedDirectiveIds)].filter(id => id !== card.directive.id).sort();
-  const localPreviewScope = typeof card.ledgerVersionId === "string" && card.ledgerVersionId.startsWith("localpv_") && typeof card.sourceProjectId === "string" && card.sourceProjectId.length > 0;
-  const inputKey = JSON.stringify({ cardId: card.id, ledgerVersionId: card.ledgerVersionId, sourceProjectId: card.sourceProjectId, directiveId: card.directive.id, version: card.version, relatedCardIds: related, relatedDirectiveIds: scopedRelatedDirectives, draft, question });
+  const versionScopedAdvice = Boolean(card.workspaceId) || (typeof card.ledgerVersionId === "string" && card.ledgerVersionId.startsWith("localpv_"));
+  const inputKey = JSON.stringify({ cardId: card.id, ledgerVersionId: card.ledgerVersionId, sourceProjectId: card.sourceProjectId, directiveId: card.directive.id, workspaceId: card.workspaceId, version: card.version, relatedCardIds: related, relatedDirectiveIds: scopedRelatedDirectives, draft, question });
   const latestInputKey = useRef(inputKey);
   latestInputKey.current = inputKey;
   const methods = useMemo(() => {
@@ -192,8 +193,18 @@ export default function AgentAdvice({
       try {
         const result = await request("/agent-advice", {
           method: "POST",
-          body: JSON.stringify(localPreviewScope
-            ? { ledgerVersionId: card.ledgerVersionId, sourceProjectId: card.sourceProjectId, directiveId: card.directive.id, ...common, method, relatedDirectiveIds: scopedRelatedDirectives }
+          body: JSON.stringify(versionScopedAdvice
+            ? {
+                ledgerVersionId: card.ledgerVersionId,
+                sourceProjectId: card.sourceProjectId,
+                directiveId: card.directive.id,
+                ...(card.workspaceId ? { workspaceId: card.workspaceId } : {}),
+                version: card.version,
+                method,
+                relatedDirectiveIds: scopedRelatedDirectives,
+                draft: common.draft,
+                question,
+              }
             : { cardId: card.id, relatedCardIds: related, ...common, method }),
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
         });
@@ -261,20 +272,20 @@ export default function AgentAdvice({
       </details>}
     </div>
     {enabled && generationDisabled && generationDisabledReason && <p className="agent-permission-note" role="status">{generationDisabledReason}</p>}
-    {enabled && !generationDisabled && <details className="agent-options"><summary>方法・確認事項</summary>
+      <details className="agent-options" open={!enabled || generationDisabled}><summary>方法・確認事項</summary>
       <p className="agent-method-note">{selectedMethods.length}方式を実行します。MemGPT型・GA型（Generative Agents）は、それぞれの記憶の扱いを取り入れた軽量実装です。</p>
-      <fieldset className="agent-methods" disabled={generating || busy}>
+      <fieldset className="agent-methods" disabled={!enabled || generationDisabled || generating || busy}>
       <legend>比較する方法</legend>
       {methods.map((method) => <label key={method.id}>
         <input type="checkbox" checked={selectedMethods.includes(method.id)} onChange={() => toggleMethod(method.id)} />
         <span><b>{methodLabel(method.id)}</b><small>{method.description}</small></span>
       </label>)}
-      <button type="button" className="text-button" onClick={() => setSelectedMethods(methods.map((method) => method.id))}>3方式を選択</button>
+      <button type="button" className="text-button" disabled={!enabled || generationDisabled} onClick={() => setSelectedMethods(methods.map((method) => method.id))}>3方式を選択</button>
       </fieldset>
       <label className="agent-question" htmlFor={`${fieldId}-question`}>特に確認したいこと（任意）
-        <textarea id={`${fieldId}-question`} rows={2} maxLength={1000} value={question} disabled={busy} onChange={(event) => setQuestion(event.target.value)} placeholder="例：適用条件の違いか、後続の更新かを確認" />
+        <textarea id={`${fieldId}-question`} rows={2} maxLength={1000} value={question} disabled={!enabled || generationDisabled || busy} onChange={(event) => setQuestion(event.target.value)} placeholder="例：適用条件の違いか、後続の更新かを確認" />
       </label>
-    </details>}
+    </details>
     {generating && <p className="agent-wait" role="status">{config.executionMode === "serial" ? "本機のモデルで1方式ずつ実行しています。完了した結果から表示します。" : "完了した結果から表示します。"}</p>}
     {anyStale && <p className="agent-stale" role="status"><AlertTriangle size={15} />入力や比較対象が変わりました。現在の入力で再生成すると、参考案を反映できます。</p>}
     {Object.keys(runs).length > 0 && <div className="agent-results" aria-label="方法ごとの参考案">

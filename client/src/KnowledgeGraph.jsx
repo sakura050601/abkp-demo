@@ -102,7 +102,8 @@ export default function KnowledgeGraph({
     drag = useRef(null),
     moved = useRef(false),
     inspector = useRef(null),
-    comparisonPanel = useRef(null);
+    comparisonPanel = useRef(null),
+    previousCards = useRef(cards);
   const batchByRaw = useMemo(
     () => new Map(raw.map((r) => [r.id, r.source?.batchId])),
     [raw],
@@ -181,6 +182,7 @@ export default function KnowledgeGraph({
         .flatMap((e) => [e.source, e.target]),
     );
   const compared = cards.filter((c) => compare.includes(c.id));
+  const cardIdentity = cards.map((c) => `${c.id}:${c.ledgerVersionId || ""}:${c.workspaceId || ""}`).join("|");
   const comparisonCohorts = new Set(compared.map(c => c.ledgerVersionId ? `ledger:${c.ledgerVersionId}` : batchByRaw.get(c.rawId) ? `batch:${batchByRaw.get(c.rawId)}` : `card:${c.id}`));
   const comparisonAdviceError = comparisonCohorts.size > 1 ? "AI参考案の比較対象は、同じ台帳版・同じ取込に含まれる知識から選んでください。" : "";
   const canEdit = (c) =>
@@ -201,6 +203,23 @@ export default function KnowledgeGraph({
     setCompare([]);
     setShowCompare(false);
   }, [query, batch, directiveIds]);
+  useEffect(() => {
+    const prior = previousCards.current;
+    const selected = prior.filter((c) => compare.includes(c.id));
+    const matches = selected.map((old) => cards.find((current) =>
+      current.ledgerVersionId === old.ledgerVersionId &&
+      current.sourceProjectId === old.sourceProjectId &&
+      current.directive.id === old.directive.id,
+    ));
+    previousCards.current = cards;
+    if (selected.length && matches.every(Boolean)) {
+      setCompare(matches.map((card) => card.id));
+      return;
+    }
+    setCompare([]);
+    setShowCompare(false);
+    setEditing(false);
+  }, [cardIdentity]);
   useEffect(() => {
     if (editing)
       inspector.current
@@ -343,13 +362,12 @@ export default function KnowledgeGraph({
       setWorkspaceConfirmCard({ ...c, confirmedAdvice: proposal && result ? { proposal, result } : null });
       setWorkspaceConfirmChecked(false);
       setWorkspaceConfirmError("");
-      setCorrectionDraft(proposal && result ? { cardId: c.id, version: c.version, proposal, result } : null);
-      setShowCompare(false);
+      setCorrectionDraft(proposal && result ? { cardId: c.id, directiveId: c.directive.id, version: c.version, proposal, result } : null);
       return;
     }
     choose(c.id);
     if (proposal && result) {
-      setCorrectionDraft({ cardId: c.id, version: c.version, proposal, result });
+      setCorrectionDraft({ cardId: c.id, directiveId: c.directive.id, version: c.version, proposal, result });
     } else {
       setCorrectionDraft(null);
     }
@@ -921,7 +939,7 @@ export default function KnowledgeGraph({
           )}
         </aside>
       </div>
-      {compare.length > 0 && (
+      {compare.length > 0 && compared.length > 0 && (
         <div className="network-comparison-bar" role="status">
           <span>
             比較する知識 {compare.length}/2：
@@ -977,7 +995,13 @@ export default function KnowledgeGraph({
             request={agentRequest}
             busy={busy}
             comparisonError={comparisonAdviceError}
-            onAdopt={correction}
+            command={command}
+            commandError={commandError}
+            workspaceMode={workspaceCorrection}
+            localPreviewMode={localPreviewApprovalMode}
+            onSave={workspaceCorrection || localPreviewCorrection ? onWorkspaceCorrectionSave : null}
+            correctionDraft={correctionDraft}
+            onWorkspaceAdopt={localPreviewCorrection ? correction : null}
           /> : <p className="network-advice-readonly">取得元の原本を表示中です。AI参考案と修正は、承認用コピーで利用できます。</p>}
         </section>
       )}
@@ -993,32 +1017,59 @@ export default function KnowledgeGraph({
   );
 }
 
-function ComparisonAdvice({ cards, canEdit, request, busy, onAdopt, comparisonError }) {
+function ComparisonAdvice({ cards, canEdit, request, busy, comparisonError, command, commandError, workspaceMode, localPreviewMode, onSave, correctionDraft, onWorkspaceAdopt }) {
   const [targetId, setTargetId] = useState(() => (cards.find(canEdit) || cards[0]).id);
+  const [adoptedAdvice, setAdoptedAdvice] = useState(null);
   const target = cards.find(c => c.id === targetId) || cards[0];
   const directive = target.pendingCorrection?.directive || target.directive;
   const localLedger = typeof target.ledgerVersionId === "string" && target.ledgerVersionId.startsWith("localpv_");
-  const scopeMissing = localLedger && (!target.sourceProjectId || !target.directive?.id);
+  const scopeMissing = (localLedger || target.workspaceId) && (!target.sourceProjectId || !target.directive?.id);
   const allowed = canEdit(target) && !comparisonError && !scopeMissing;
   const disabledReason = comparisonError || (scopeMissing ? "来源项目または指示 ID を確認できないため、AI参考案は作成できません。手動修正は利用できます。" : "参考案を作成できるのは、この知識の所有者で、草案・差戻し・承認済みの状態の場合です。別の対象を選ぶか、所有者に確認してください。");
-  return <section className="network-comparison-advice" aria-label="比較から参考案を作成">
-    <AgentAdvice
-      key={target.id}
-      placement="comparison"
-      card={target}
-      relatedCardIds={cards.filter(c => c.id !== target.id).map(c => c.id)}
-      relatedDirectiveIds={cards.filter(c => c.id !== target.id && c.ledgerVersionId === target.ledgerVersionId && c.sourceProjectId === target.sourceProjectId).map(c => c.directive.id)}
-      draft={{ text: directive.text, scope: directive.scope, keywords: directive.topics, reason: target.pendingCorrection?.reason || `関連知識 ${cards.map(c => c.directive.id).join(" / ")} の食い違いを確認：\n` }}
-      request={request}
-      busy={busy}
-      generationDisabled={!allowed}
-      generationDisabledReason={disabledReason}
-      adoptDisabled={!allowed}
-      adoptDisabledReason={disabledReason}
-      targetControl={<label className="network-advice-target">修正対象<select aria-label="参考案を作る対象" value={target.id} disabled={busy} onChange={event => setTargetId(event.target.value)}>{cards.map(c => <option key={c.id} value={c.id}>{c.directive.id}</option>)}</select></label>}
-      onAdopt={(proposal, result) => onAdopt(target, proposal, result)}
-    />
-  </section>;
+  const comparisonReason = `関連知識 ${cards.map(c => c.directive.id).join(" / ")} の食い違いを確認：\n`;
+  const editable = canEdit(target);
+  return <div className="network-comparison-workspace" aria-label="AI参考案と修正フォーム">
+    <section className="network-comparison-advice" aria-label="比較から参考案を作成">
+      <AgentAdvice
+        key={target.id}
+        placement="comparison"
+        card={target}
+        relatedCardIds={cards.filter(c => c.id !== target.id).map(c => c.id)}
+        relatedDirectiveIds={cards.filter(c => c.id !== target.id).map(c => c.directive.id)}
+        draft={{ text: directive.text, scope: directive.scope, keywords: directive.topics, reason: target.pendingCorrection?.reason || comparisonReason }}
+        request={request}
+        busy={busy}
+        generationDisabled={!allowed}
+        generationDisabledReason={disabledReason}
+        adoptDisabled={!allowed}
+        adoptDisabledReason={disabledReason}
+        targetControl={<label className="network-advice-target">修正対象<select aria-label="参考案を作る対象" value={target.id} disabled={busy} onChange={event => { setAdoptedAdvice(null); setTargetId(event.target.value); }}>{cards.map(c => <option key={c.id} value={c.id}>{c.directive.id}</option>)}</select></label>}
+        onAdopt={(proposal, result) => onWorkspaceAdopt ? onWorkspaceAdopt(target, proposal, result) : setAdoptedAdvice({ cardId: target.id, directiveId: target.directive.id, version: target.version, proposal, result })}
+      />
+    </section>
+    {editable && (!localPreviewMode || workspaceMode) && <section className="network-comparison-editor" aria-label="修正フォーム">
+      <CorrectionForm
+        key={`${target.id}:${target.version}:${adoptedAdvice?.result.runId || "manual"}`}
+        card={target}
+        initialAdvice={adoptedAdvice?.cardId === target.id && adoptedAdvice.version === target.version
+          ? adoptedAdvice
+          : correctionDraft?.directiveId === target.directive.id && correctionDraft.version === target.version
+            ? correctionDraft
+            : null}
+        command={command}
+        busy={busy}
+        cancel={() => setAdoptedAdvice(null)}
+        complete={() => setAdoptedAdvice(null)}
+        comparisonReason={comparisonReason}
+        commandError={commandError}
+        agentRequest={request}
+        workspaceMode={workspaceMode}
+        localPreviewMode={localPreviewMode}
+        hideAgentAdvice
+        onSave={onSave ? payload => onSave(target, payload) : null}
+      />
+    </section>}
+  </div>;
 }
 
 function CorrectionForm({
@@ -1035,6 +1086,7 @@ function CorrectionForm({
   adviceDisabledReason = "",
   workspaceMode = false,
   localPreviewMode = false,
+  hideAgentAdvice = false,
   onSave,
 }) {
   const fieldId = useId();
@@ -1077,7 +1129,7 @@ function CorrectionForm({
         ? localPreviewMode ? "原本の指示と修正案を選択版の作業コピーへ保存します。原本と既存の承認履歴は変更されず、保存後に既存の承認タスクを開きます。"
           : "修正はこの版の作業コピーだけに保存されます。原本と承認済み記録は変更されず、この操作で承認されることもありません。"
         : "保存後、承認経路の設定へ進みます。最終承認が完了すると台帳原文へ反映されます。修正理由だけでなく、本文・適用範囲・キーワードのいずれかを変更してください。"}</p>
-      {!workspaceMode && <AgentAdvice
+      {!workspaceMode && !hideAgentAdvice && <AgentAdvice
         card={card}
         relatedCardIds={relatedCardIds}
         request={agentRequest}

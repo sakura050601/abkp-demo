@@ -271,7 +271,7 @@ export default function LedgerVersions({
             {...(!source ? {
                 agentRequest: request, command, busy, open, commandError, onCorrectionSaved,
                 imports, raw, directiveIds: registered ? directiveIds : null, clearFilter
-            } : workspaceMode ? { workspaceCorrection: true, localPreviewApprovalMode: Boolean(snapshot?.localPreview),
+            } : workspaceMode ? { workspaceCorrection: true, localPreviewApprovalMode: Boolean(snapshot?.localPreview), agentRequest: request,
                 onWorkspaceCorrectionSave: saveWorkspaceCorrection, onCorrectionSaved, busy, commandError: workspaceError }
                 : snapshot?.localPreview ? { agentRequest: request, localPreviewCorrection: true, onWorkspaceConfirm: confirmLocalWorkspace,
                     onWorkspaceCorrectionSave: saveWorkspaceCorrection, onCorrectionSaved, busy, commandError: workspaceError } : {})}

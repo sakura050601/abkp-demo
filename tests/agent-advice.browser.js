@@ -25,7 +25,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   t.after(() => { for (const gate of pauses) gate.resume(); });
   const dir = await mkdtemp(join(tmpdir(), "abkp-agent-ui-"));
   const state = emptyState();
-  const target = { id: "dir-0001", kind: "require", text: "組付け前に隙間を確認する。dir-0002と食い違いがあるため条件を確認する。", scope: "組付け", source: "テスト資料 A", topics: ["隙間", "確認"] };
+  const target = { id: "dir-0001", kind: "require", text: "組付け前に**隙間**を確認する。dir-0002と食い違いがあるため条件を確認する。", scope: "組付け", source: "テスト資料 A", topics: ["隙間", "確認"] };
   const proposedDirect = "組付け前に、対象部品の隙間を確認する。dir-0002 との食い違いは、適用する部品と作業場面を確認するまで保留する。";
   apply(state, demoUsers[0], demoUsers, "import_directives", { ledger: JSON.stringify({ directives: [target, { ...target, id: "dir-0002", text: "保守作業では工具の操作空間を確認する。", source: "テスト資料 B" }] }), consent: true });
   await writeFile(join(dir, "state.json"), JSON.stringify({ revision: 0, payload: state }));
@@ -50,7 +50,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.route("**/api/agent-advice/config", (route) => route.fulfill({ json: { enabled, reason: enabled ? "" : "AIモデルが未設定です。", model: "test-fixture", implementation: "lightweight", executionMode: "serial", requestTimeoutMs: 305000, methods: [{ id: "direct", label: "直接比較", description: "関連知識を参照" }, { id: "memgpt", label: "MemGPT型", description: "必要な履歴を追加参照" }, { id: "ga", label: "GA型", description: "記録を振り返る" }] } }));
   await page.route("**/api/agent-advice", async (route) => {
     const body = route.request().postDataJSON();
-    assert.deepEqual(Object.keys(body).sort(), ["cardId", "draft", "method", "question", "relatedCardIds", "version"].sort(), "legacy advice keeps its established request payload");
+    assert.deepEqual(Object.keys(body).sort(), ["cardId", "draft", "method", "question", "relatedCardIds", "version"].sort(), "non-local legacy advice keeps its established request payload");
     calls.push(body);
     if (nextPause?.method === body.method) {
       const gate = nextPause;
@@ -86,11 +86,14 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(comparison.locator('.agent-connection-status')).toHaveText('接続設定済み');
   const originals = await comparison.locator('.network-comparison-originals').boundingBox();
   const advice = await comparison.locator('.network-comparison-advice').boundingBox();
-  assert.ok(originals && advice && originals.y < advice.y, 'the two original ledger texts must precede AI controls');
+  const editor = await comparison.locator('.network-comparison-editor').boundingBox();
+  assert.ok(originals && advice && editor && originals.y < advice.y, 'the two original ledger texts must precede the workspace');
+  assert.ok(Math.abs(advice.y - editor.y) < 12, 'AI advice and the editable correction form share a two-column workspace');
+  await expect(comparison.locator('.network-original-text strong')).toHaveText('隙間');
   await expect(comparison.locator('.agent-result')).toHaveCount(0);
   await expect(comparison.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeHidden();
   await expect(comparison.locator('.agent-methods input[type="checkbox"]:checked')).toHaveCount(3);
-  await expect(page.locator(".correction-form")).toHaveCount(0);
+  await expect(comparison.locator(".correction-form")).toBeVisible();
   assert.equal(calls.length, 0, "opening pair comparison must not invoke an LLM");
   const firstMethod = pauseNextMethod('direct');
   await generate.click();
@@ -105,10 +108,10 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(proposedDirect);
   await expect(page.getByRole("article", { name: "GA型の結果" })).toContainText("保守時は工具の操作空間を確認する。");
   await expect(comparison.locator('.agent-selected-preview')).toHaveCount(0);
-  await expect(page.locator(".correction-form")).toHaveCount(0);
+  await expect(comparison.locator(".correction-form")).toBeVisible();
   assert.equal((await getState()).revision, 0);
   const [firstCard, secondCard] = (await getState()).payload.cards;
-  assert.ok(calls.every((body) => body.cardId === firstCard.id && body.relatedCardIds.length === 1 && body.relatedCardIds[0] === secondCard.id), 'all methods receive the same target and comparison partner');
+  assert.ok(calls.every((body) => body.cardId === firstCard.id && body.relatedCardIds.length === 1 && body.relatedCardIds[0] === secondCard.id), 'legacy requests preserve target and comparison card IDs');
   await comparison.getByLabel('参考案を作る対象', { exact: true }).selectOption(secondCard.id);
   await expect(comparison.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true })).toHaveCount(0);
   await expect(comparison.locator('.agent-result')).toHaveCount(0);
@@ -191,6 +194,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
   await expect(adopt).toBeEnabled();
   await adopt.click();
+  await expect(comparison).toBeVisible();
   await expect(page.getByLabel("修正後の指示", { exact: true })).toHaveValue(proposedDirect);
   await expect(page.getByLabel("修正理由", { exact: true })).toHaveValue(/AI参考案：直接比較 \/ 設定済みモデル/);
   assert.equal(calls.length, 16, "opening a prefilled correction form must not regenerate advice");
@@ -214,9 +218,11 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.getByRole("button", { name: "修正案を作成", exact: true }).click();
   await expect(page.locator('.agent-advice')).toContainText('AI未設定');
   await expect(generate).toHaveCount(0);
-  await expect(page.locator('.agent-methods')).toHaveCount(0);
+  await expect(page.locator('.agent-methods')).toBeVisible();
   await expect(page.locator('.agent-result')).toHaveCount(0);
-  await expect(page.getByLabel('特に確認したいこと（任意）', { exact: true })).toHaveCount(0);
+  await expect(page.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeVisible();
+  await expect(page.locator('.agent-methods input').first()).toBeDisabled();
+  await expect(page.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeDisabled();
   await expect(page.getByLabel('修正後の指示', { exact: true })).toBeEnabled();
   await expect(page.getByLabel('適用範囲', { exact: true })).toBeEnabled();
   await expect(page.getByLabel('修正理由', { exact: true })).toBeEnabled();
