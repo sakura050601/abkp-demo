@@ -9,7 +9,7 @@ export const ADVICE_METHODS = [
     { id: 'ga', label: 'GA型', description: '関連性・新しさ・重要度で記憶を選び、振り返ってから提案します。' }
 ];
 const PROMPT_VERSION = 'ledger-advice-2-local-compact';
-const fail = (message, status = 400) => { throw Object.assign(new Error(message), { status }); };
+const fail = (message, status = 400, category = 'request_error') => { throw Object.assign(new Error(message), { status, category }); };
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const short = (value, limit) => String(value || '').slice(0, limit);
 // Later resolution notes are often appended to a directive. Retain both ends
@@ -60,12 +60,12 @@ const commonPrompt = `あなたは設計指示の食い違いを確認する補�
 
 function parseModel(schema, value) {
     const result = schema.safeParse(value);
-    if (!result.success) fail('モデルの参考案が指定の形式ではありませんでした。入力内容を変えて再実行してください。', 502);
+    if (!result.success) fail('モデルの参考案が指定の形式ではありませんでした。入力内容を変えて再実行してください。', 502, 'invalid_model_schema');
     return result.data;
 }
 function verifyIds(ids, memories) {
     const allowed = new Set(memories.map(memory => memory.memoryId));
-    if (ids.some(id => !allowed.has(id))) fail('モデルが参照できない根拠を指定したため、参考案を表示できませんでした。', 502);
+    if (ids.some(id => !allowed.has(id))) fail('モデルが参照できない根拠を指定したため、参考案を表示できませんでした。', 502, 'invalid_evidence');
 }
 function tokens(value) {
     const normalized = String(value || '').normalize('NFKC').toLowerCase();
@@ -155,7 +155,7 @@ function localModelWire(context) {
     const mapIds = (ids, mapping) => {
         if (!Array.isArray(ids)) return ids; // The existing output schema reports malformed shapes.
         return ids.map(id => {
-            if (typeof id !== 'string' || !mapping.has(id)) fail('モデルが参照できない根拠を指定したため、参考案を表示できませんでした。', 502);
+            if (typeof id !== 'string' || !mapping.has(id)) fail('モデルが参照できない根拠を指定したため、参考案を表示できませんでした。', 502, 'invalid_evidence');
             return mapping.get(id);
         });
     };
@@ -163,16 +163,9 @@ function localModelWire(context) {
         ? { ...answer, evidenceIds: mapIds(answer.evidenceIds, mapping) } : answer;
     const mapReflection = (reflection, mapping) => reflection && typeof reflection === 'object' && !Array.isArray(reflection)
         ? { ...reflection, observations: Array.isArray(reflection.observations) ? reflection.observations.map(item => item && typeof item === 'object' && !Array.isArray(item) ? { ...item, evidenceIds: mapIds(item.evidenceIds, mapping) } : item) : reflection.observations } : reflection;
-    const dto = memory => ({
-        memoryId: aliases.get(memory.memoryId), directiveId: memory.directiveId,
-        version: memory.version, kind: memory.kind, status: memory.status, timestamp: memory.timestamp,
-        text: memory.text, scope: memory.scope, keywords: memory.keywords,
-        note: memory.note, source: memory.source, truncated: memory.truncated,
-        ...(memory.reason ? { reason: memory.reason } : {})
-    });
     return {
         instruction: 'target.memoryIdはmemories内の対象本文への参照です。draft.sameAsTargetMemoryIdを基準に、draft内で省略されたtext・scope・keywordsはその対象本文と同じです。指定された差分だけ草稿として上書きして読みます。M1等は今回だけの根拠IDです。catalogのsummaryは目次の抜粋で、読んだ本文や証拠には数えません。',
-        payload(stage, memories, extra) {
+        payload(stage, memories, extra, compact = false) {
             const original = context.input.draft, target = context.target;
             const draft = { sameAsTargetMemoryId: aliases.get(target.memoryId), reason: original.reason };
             if (original.text !== target.text) draft.text = original.text;
@@ -184,6 +177,14 @@ function localModelWire(context) {
                 const summary = `${memory.scope} ${memory.text}`;
                 return { memoryId: aliases.get(memory.memoryId), directiveId: memory.directiveId, summary: evidenceText(summary, 80), summaryTruncated: summary.length > 80 || memory.truncated, kind: memory.kind, version: memory.version, timestamp: memory.timestamp };
             });
+            const dto = memory => {
+                const text = evidenceText(memory.text, compact ? (memory.memoryId === target.memoryId ? 2400 : 320) : Infinity);
+                if (text.length < memory.text.length) memory.truncated = true;
+                return { memoryId: aliases.get(memory.memoryId), directiveId: memory.directiveId,
+                    version: memory.version, kind: memory.kind, status: memory.status, timestamp: memory.timestamp,
+                    text, scope: memory.scope, keywords: memory.keywords, note: memory.note, source: memory.source,
+                    truncated: memory.truncated, ...(memory.reason ? { reason: memory.reason } : {}) };
+            };
             return { stage, target: { memoryId: aliases.get(target.memoryId), directiveId: target.directiveId }, draft, question: context.input.question, memories: memories.map(dto), ...compactExtra };
         },
         decode(stage, value) {
@@ -210,7 +211,7 @@ function finishAnswer(value, memories) {
     return answer;
 }
 
-export function createAgentAdvice({ env = process.env, fetchImpl = fetch } = {}) {
+export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger = console } = {}) {
     const provider = createAgentProvider({ env, fetchImpl });
     const cache = new Map(), inflight = new Map(), recent = new Map();
     const TTL = 5 * 60000, MAX_CACHE = 80;
@@ -224,10 +225,33 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch } = {})
         const started = Date.now(), trace = [], input = context.input;
         const wire = provider.limits.executionMode === 'serial' ? localModelWire(context) : null;
         const modelSteps = [];
-        let calls = 0;
+        let calls = 0, activeStage = 'context';
+        const diagnostics = errorCategory => {
+            const totals = modelSteps.reduce((out, step) => {
+                out.inputCharacters += step.inputCharacters || 0;
+                out.outputCharacters += step.outputCharacters || 0;
+                out.promptTokens += step.promptTokens || 0;
+                out.completionTokens += step.completionTokens || 0;
+                return out;
+            }, { inputCharacters: 0, outputCharacters: 0, promptTokens: 0, completionTokens: 0 });
+            const event = { method: input.method, elapsedMs: Date.now() - started, modelCallCount: calls, ...totals,
+                failingStage: errorCategory === 'none' ? null : activeStage, errorCategory };
+            try { (errorCategory === 'none' ? logger.info : logger.warn)?.call(logger, 'agent_advice_diagnostic', event); } catch { /* logging cannot change advice behavior */ }
+        };
         const ask = async (system, stage, memories, extra = {}) => {
-            calls++;
-            const value = await provider.json(commonPrompt + (wire?.instruction || '') + system, wire ? wire.payload(stage, memories, extra) : payloadFor(context, stage, memories, extra), { signal, onMetrics: metrics => modelSteps.push({ stage, ...metrics }) });
+            activeStage = stage;
+            const invoke = compact => {
+                calls++;
+                return provider.json(commonPrompt + (wire?.instruction || '') + system,
+                    wire ? wire.payload(stage, memories, extra, compact) : payloadFor(context, stage, memories, extra),
+                    { signal, stage, onMetrics: metrics => modelSteps.push(metrics) });
+            };
+            let value;
+            try { value = await invoke(false); }
+            catch (error) {
+                if (!wire || error.category !== 'context_overflow') throw error;
+                value = await invoke(true);
+            }
             return wire ? wire.decode(stage, value) : value;
         };
         const finishGeneratedAnswer = async (value, stage, memories, extra = {}) => {
@@ -243,6 +267,7 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch } = {})
         };
         trace.push({ step: 'context', label: '対象と根拠の範囲', detail: `同じ台帳版の候補 ${context.memories.filter(memory => memory.kind === 'current').length} 件、承認済み履歴 ${context.memories.filter(memory => memory.kind === 'approved').length} 件。本文の長い周辺資料は抜粋です。`, ids: context.pinned.map(memory => memory.memoryId) });
         let loaded, answer;
+        try {
         if (input.method === 'direct') {
             loaded = windowWith(context.pinned, context.memories.filter(memory => memory.kind === 'current'), 7);
             trace.push({ step: 'direct', label: '原文を直接比較', detail: `${loaded.length} 件を同じ入力にまとめます。`, ids: loaded.map(memory => memory.memoryId) });
@@ -275,7 +300,13 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch } = {})
             return { memoryId: id, cardId: memory.cardId, directiveId: memory.directiveId, label: memory.label, excerpt: evidenceText(memory.text, 700), source: memory.source, status: memory.status, version: memory.version, truncated: memory.truncated, excerptTruncated: memory.truncated || memory.text.length > 700 };
         });
         const { evidenceIds, ...opinion } = answer;
-        return { runId: randomUUID(), method: input.method, model: provider.model, generatedAt: new Date().toISOString(), baseVersion: input.version, contextHash: context.fingerprint, cacheHit: false, advisory: true, implementation: 'lightweight', ...(context.localScope || {}), ...opinion, evidence, trace, usage: { calls, elapsedMs: Date.now() - started, ...(modelSteps.length ? { modelSteps } : {}) } };
+        const result = { runId: randomUUID(), method: input.method, model: provider.model, generatedAt: new Date().toISOString(), baseVersion: input.version, contextHash: context.fingerprint, cacheHit: false, advisory: true, implementation: 'lightweight', ...(context.localScope || {}), ...opinion, evidence, trace, usage: { calls, elapsedMs: Date.now() - started, ...(modelSteps.length ? { modelSteps } : {}) } };
+        diagnostics('none');
+        return result;
+        } catch (error) {
+            diagnostics(error.category || (signal?.aborted ? 'timeout_or_cancelled' : 'advice_generation_error'));
+            throw error;
+        }
     }
     return {
         config,

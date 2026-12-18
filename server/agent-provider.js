@@ -1,5 +1,5 @@
 // A server-only JSON adapter. No SDK, agent service, or browser API key is required.
-const fail = (message, status = 502) => Object.assign(new Error(message), { status });
+const fail = (message, status = 502, category = 'provider_error') => Object.assign(new Error(message), { status, category });
 const MAX_RESPONSE_BYTES = 160 * 1024;
 const STANDARD_LIMITS = Object.freeze({ callTimeoutMs: 40000, runTimeoutMs: 90000, requestTimeoutMs: 95000, executionMode: 'parallel' });
 const LOCAL_PREVIEW_LIMITS = Object.freeze({ callTimeoutMs: 120000, runTimeoutMs: 300000, requestTimeoutMs: 305000, executionMode: 'serial' });
@@ -110,12 +110,21 @@ export function createAgentProvider({ env = process.env, fetchImpl = fetch } = {
         limits,
         // Include endpoint in server-side cache identity, never return credentials.
         identity: `${endpoint || ''}|${model}`,
-        /** @param {{signal?: AbortSignal, onMetrics?: (metrics: OllamaMetrics) => void}} [options] */
-        async json(system, payload, { signal, onMetrics } = {}) {
+        /** @param {{signal?: AbortSignal, stage?: string, onMetrics?: (metrics: OllamaMetrics) => void}} [options] */
+        async json(system, payload, { signal, stage = 'unknown', onMetrics } = {}) {
             if (protocol === 'disabled') throw fail(reason, 503);
             const boundedSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(limits.callTimeoutMs)]) : AbortSignal.timeout(limits.callTimeoutMs);
             const outputTokenLimit = localPreview ? localOutputLimit(payload) : 3500;
             const messages = [{ role: 'system', content: system }, { role: 'user', content: JSON.stringify(payload) }];
+            const inputCharacters = system.length + messages[1].content.length;
+            const callStarted = Date.now();
+            let outputCharacters = 0, providerMetrics = {}, errorCategory = 'provider_error';
+            const reportMetrics = () => {
+                if (typeof onMetrics !== 'function') return;
+                try { onMetrics({ stage, provider: nativeOllama ? 'ollama' : 'openai-compatible', inputCharacters, outputCharacters,
+                    elapsedMs: Date.now() - callStarted, outputTokenLimit, ...(nativeOllama ? { contextWindow: OLLAMA_CONTEXT_WINDOW } : {}),
+                    ...providerMetrics, ...(errorCategory === 'none' ? {} : { errorCategory }) }); } catch { /* diagnostics cannot affect inference */ }
+            };
             const body = nativeOllama
                 ? { model, stream: false, format: 'json', messages, options: { temperature: 0.2, num_ctx: OLLAMA_CONTEXT_WINDOW, num_predict: outputTokenLimit } }
                 : { model, temperature: 0.2, max_tokens: outputTokenLimit, stream: false, response_format: { type: 'json_object' }, messages };
@@ -129,34 +138,54 @@ export function createAgentProvider({ env = process.env, fetchImpl = fetch } = {
                 });
                 boundedSignal.throwIfAborted();
                 if (!response.ok) {
+                    let contextOverflow = false;
+                    if (nativeOllama) {
+                        try {
+                            const diagnostic = await response.clone().text();
+                            contextOverflow = /(?:context|num_ctx|input length).{0,80}(?:exceed|length|limit)|(?:exceed|length|limit).{0,80}(?:context|num_ctx|input)/i.test(diagnostic.slice(0, 4096));
+                        } catch { /* retain the generic upstream classification */ }
+                    }
                     await response.body?.cancel();
-                    throw fail(response.status === 429 ? 'モデルが混雑しています。少し待ってから再実行してください。' : 'モデルから応答を取得できませんでした。接続設定とモデルの対応形式を確認してください。');
+                    if (contextOverflow) throw fail('入力がモデルの読込上限を超えました。比較対象を減らすか、短い本文で再実行してください。', 502, 'context_overflow');
+                    throw fail(response.status === 429 ? 'モデルが混雑しています。少し待ってから再実行してください。' : 'モデルから応答を取得できませんでした。接続設定とモデルの対応形式を確認してください。', 502, response.status === 429 ? 'provider_busy' : 'upstream_http_error');
                 }
                 if (Number(response.headers.get('content-length')) > MAX_RESPONSE_BYTES) {
                     await response.body?.cancel();
-                    throw fail('モデルの応答が長すぎます。対象を絞って再実行してください。');
+                    throw fail('モデルの応答が長すぎます。対象を絞って再実行してください。', 502, 'response_too_large');
                 }
                 const chunks = []; let bytes = 0;
                 for await (const chunk of response.body) {
                     bytes += chunk.byteLength;
-                    if (bytes > MAX_RESPONSE_BYTES) throw fail('モデルの応答が長すぎます。対象を絞って再実行してください。');
+                    if (bytes > MAX_RESPONSE_BYTES) throw fail('モデルの応答が長すぎます。対象を絞って再実行してください。', 502, 'response_too_large');
                     chunks.push(Buffer.from(chunk));
                 }
                 boundedSignal.throwIfAborted();
-                const envelope = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+                let envelope;
+                try { envelope = JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+                catch { throw fail('モデルの応答形式を読み取れませんでした。対象を絞って再実行してください。', 502, 'invalid_response_json'); }
                 const choice = envelope.choices?.[0];
-                if (nativeOllama && typeof onMetrics === 'function') onMetrics(ollamaMetrics(envelope, outputTokenLimit));
-                if (nativeOllama ? envelope.done_reason === 'length' || envelope.done !== true : choice?.finish_reason === 'length') throw fail('モデルの回答が途中で終了しました。対象を絞って再実行してください。');
+                if (nativeOllama) providerMetrics = ollamaMetrics(envelope, outputTokenLimit);
+                if (nativeOllama ? envelope.done_reason === 'length' || envelope.done !== true : choice?.finish_reason === 'length') throw fail('モデルの回答が途中で終了しました。対象を絞って再実行してください。', 502, 'truncated_output');
                 const content = nativeOllama ? envelope.message?.content : choice?.message?.content;
-                if (typeof content !== 'string' || !content.trim()) throw fail('モデルから有効な参考案が返りませんでした。');
+                if (typeof content !== 'string' || !content.trim()) throw fail('モデルから有効な参考案が返りませんでした。', 502, 'empty_output');
                 // Only JSON content is accepted, never execute model output or tool names.
                 const text = content.trim().replace(/^```(?:json)?\s*\n?([\s\S]*?)\n?```$/, '$1');
-                return JSON.parse(text);
+                outputCharacters = content.length;
+                let parsed;
+                try { parsed = JSON.parse(text); }
+                catch { throw fail('モデルの回答がJSON形式ではありませんでした。対象を絞って再実行してください。', 502, 'invalid_model_json'); }
+                errorCategory = 'none';
+                return parsed;
             } catch (error) {
-                if (boundedSignal.aborted || ['AbortError', 'TimeoutError'].includes(error.name)) throw fail('AI参考案の生成が時間内に完了しませんでした。方法を1つ選び、再実行してください。', 504);
-                if (error.status) throw error;
-                throw fail('モデルの応答を読み取れませんでした。接続先とJSON出力への対応を確認してください。');
-            }
+                if (boundedSignal.aborted || ['AbortError', 'TimeoutError'].includes(error.name)) {
+                    const reasonName = boundedSignal.reason?.name || error.name;
+                    errorCategory = reasonName === 'AbortError' ? 'cancelled' : 'timeout';
+                    throw fail(errorCategory === 'cancelled' ? '要求が取り消されました。必要であれば再実行してください。' : 'AI参考案の生成が時間内に完了しませんでした。方法を1つ選び、再実行してください。', 504, errorCategory);
+                }
+                if (error.status) { errorCategory = error.category || 'provider_error'; throw error; }
+                errorCategory = 'network_or_response_error';
+                throw fail('モデルの応答を読み取れませんでした。接続先とJSON出力への対応を確認してください。', 502, errorCategory);
+            } finally { reportMetrics(); }
         }
     };
 }
