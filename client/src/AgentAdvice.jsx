@@ -110,6 +110,7 @@ function ResultEvidence({ result }) {
 export default function AgentAdvice({
   card, relatedCardIds = [], relatedDirectiveIds = [], draft, request, onAdopt, busy = false,
   initialQuestion = "", onQuestionChange = null, questionEditableWhenUnavailable = false,
+  adviceState = null, onAdviceStateChange = null,
   placement = "editor", adoptDisabled = false, adoptDisabledReason = "",
   generationDisabled = false, generationDisabledReason = "",
   methodSelectionDisabled = false,
@@ -123,12 +124,13 @@ export default function AgentAdvice({
   const [checkingConfig, setCheckingConfig] = useState(true);
   const [connected, setConnected] = useState(false);
   const [connectionFailure, setConnectionFailure] = useState(null);
-  const [selectedMethods, setSelectedMethods] = useState(() => comparison ? DEFAULT_METHODS.map((method) => method.id) : ["direct"]);
+  const [selectedMethods, setSelectedMethods] = useState(() => adviceState?.selectedMethods || (comparison ? DEFAULT_METHODS.map((method) => method.id) : ["direct"]));
   const [question, setQuestion] = useState(initialQuestion);
-  const [runs, setRuns] = useState({});
-  const [previewMethod, setPreviewMethod] = useState(() => comparison ? null : "direct");
+  const [runs, setRuns] = useState(() => adviceState?.runs || {});
+  const runsRef = useRef(adviceState?.runs || {});
+  const [previewMethod, setPreviewMethod] = useState(() => adviceState?.previewMethod ?? (comparison ? null : "direct"));
   const [generating, setGenerating] = useState(false);
-  const [adoptedRunId, setAdoptedRunId] = useState(null);
+  const [adoptedRunId, setAdoptedRunId] = useState(adviceState?.adoptedRunId || null);
   const active = useRef({ sequence: 0, controller: null });
   const mounted = useRef(true);
   const related = [...new Set(relatedCardIds.filter((id) => id !== card.id))].sort();
@@ -144,12 +146,36 @@ export default function AgentAdvice({
   const enabled = Boolean(config?.enabled && request);
   const localPreview = typeof location !== "undefined" && ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
 
+  function updateAdviceState(patch) {
+    onAdviceStateChange?.(patch);
+  }
+  function updateRuns(updater) {
+    const next = typeof updater === "function" ? updater(runsRef.current) : updater;
+    runsRef.current = next;
+    setRuns(next);
+    updateAdviceState({ runs: next });
+  }
+  function updateSelectedMethods(next) {
+    setSelectedMethods(next);
+    updateAdviceState({ selectedMethods: next });
+  }
+  function updatePreviewMethod(next) {
+    setPreviewMethod(next);
+    updateAdviceState({ previewMethod: next });
+  }
+  function updateAdoptedRunId(next) {
+    setAdoptedRunId(next);
+    updateAdviceState({ adoptedRunId: next });
+  }
+
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
       active.current.sequence++;
       active.current.controller?.abort();
+      const cancelledRuns = Object.fromEntries(Object.entries(runsRef.current).map(([method, run]) => [method, ["pending", "queued"].includes(run.status) ? { ...run, status: "cancelled" } : run]));
+      onAdviceStateChange?.({ runs: cancelledRuns });
     };
   }, []);
 
@@ -173,7 +199,7 @@ export default function AgentAdvice({
   }, [request]);
 
   function toggleMethod(id) {
-    setSelectedMethods((values) => values.includes(id) ? values.filter((value) => value !== id) : [...values, id]);
+    updateSelectedMethods(selectedMethods.includes(id) ? selectedMethods.filter((value) => value !== id) : [...selectedMethods, id]);
   }
 
   async function generate(onlyMethod = null) {
@@ -188,16 +214,16 @@ export default function AgentAdvice({
     const snapshotKey = inputKey;
     const common = { version: card.version, draft: structuredClone(draft), question };
     setGenerating(true);
-    setAdoptedRunId(null);
+    updateAdoptedRunId(null);
     setConnectionFailure({ label: "応答を確認中…", detail: "AIモデルの応答を確認しています。" });
-    setPreviewMethod(comparison ? (onlyMethod ? previewMethod : null) : ids[0]);
+    updatePreviewMethod(comparison ? (onlyMethod ? previewMethod : null) : ids[0]);
     const serial = config.executionMode === "serial";
     const requestTimeout = Number.isFinite(config.requestTimeoutMs) ? Math.min(365000, Math.max(95000, config.requestTimeoutMs)) : 95000;
-    setRuns((previous) => ({ ...previous, ...Object.fromEntries(ids.map((method) => [method, { status: serial ? "queued" : "pending", inputKey: snapshotKey }])) }));
+    updateRuns((previous) => ({ ...previous, ...Object.fromEntries(ids.map((method) => [method, { status: serial ? "queued" : "pending", inputKey: snapshotKey }])) }));
     const isCurrent = () => mounted.current && active.current.sequence === sequence && !controller.signal.aborted;
     const runMethod = async (method) => {
       if (!isCurrent()) return;
-      setRuns(previous => ({ ...previous, [method]: { status: "pending", inputKey: snapshotKey } }));
+      updateRuns(previous => ({ ...previous, [method]: { status: "pending", inputKey: snapshotKey } }));
       try {
         const result = await request("/agent-advice", {
           method: "POST",
@@ -220,13 +246,13 @@ export default function AgentAdvice({
         if (!result || result.method !== method || typeof result.summary !== "string" || result.baseVersion !== card.version) throw new Error("参考案の応答形式を確認できませんでした。再実行してください。");
         setConnected(true);
         setConnectionFailure(null);
-        setRuns((previous) => ({ ...previous, [method]: { status: "completed", result, inputKey: snapshotKey } }));
+        updateRuns((previous) => ({ ...previous, [method]: { status: "completed", result, inputKey: snapshotKey } }));
       } catch (error) {
         if (!isCurrent()) return;
         const failure = safeRunError(error);
         setConnectionFailure(failure);
         if (failure.label === "モデルに接続できません") setConnected(false);
-        setRuns((previous) => ({ ...previous, [method]: { status: "error", error: failure.error, inputKey: snapshotKey } }));
+        updateRuns((previous) => ({ ...previous, [method]: { status: "error", error: failure.error, inputKey: snapshotKey } }));
       }
     };
     if (serial) {
@@ -242,7 +268,7 @@ export default function AgentAdvice({
     active.current.sequence++;
     active.current.controller?.abort();
     setGenerating(false);
-    setRuns(previous => Object.fromEntries(Object.entries(previous).map(([method, run]) => [method, ["pending", "queued"].includes(run.status) ? { ...run, status: "cancelled" } : run])));
+    updateRuns(previous => Object.fromEntries(Object.entries(previous).map(([method, run]) => [method, ["pending", "queued"].includes(run.status) ? { ...run, status: "cancelled" } : run])));
   }
 
   const preview = runs[previewMethod];
@@ -259,7 +285,7 @@ export default function AgentAdvice({
 
   function adopt() {
     if (!result || !proposal || !hasChange || busy || adoptDisabled || !onAdopt || preview.inputKey !== latestInputKey.current || adopted) return;
-    setAdoptedRunId(result.runId);
+    updateAdoptedRunId(result.runId);
     onAdopt(proposal, result);
   }
 
@@ -305,7 +331,7 @@ export default function AgentAdvice({
         <input type="checkbox" checked={selectedMethods.includes(method.id)} onChange={() => toggleMethod(method.id)} />
         <span><b>{methodLabel(method.id)}</b><small>{method.description}</small></span>
       </label>)}
-      <button type="button" className="text-button" disabled={!enabled || generationDisabled} onClick={() => setSelectedMethods(methods.map((method) => method.id))}>3方式を選択</button>
+      <button type="button" className="text-button" disabled={!enabled || generationDisabled} onClick={() => updateSelectedMethods(methods.map((method) => method.id))}>3方式を選択</button>
       </fieldset>
       <label className="agent-question" htmlFor={`${fieldId}-question`}>特に確認したいこと（任意）
         <textarea id={`${fieldId}-question`} rows={2} maxLength={1000} value={question} disabled={!enabled || generationDisabled && !questionEditableWhenUnavailable || busy} onChange={(event) => { setQuestion(event.target.value); onQuestionChange?.(event.target.value); }} placeholder="例：適用条件の違いか、後続の更新かを確認" />
@@ -326,7 +352,7 @@ export default function AgentAdvice({
             <p className="agent-result-summary">{run.result.summary}</p>
             {comparison && !run.result.proposal && <p className="agent-no-proposal">本文の修正案はありません。判断と確認事項を参照してください。</p>}
             {run.inputKey !== inputKey && <p className="agent-result-outdated">変更前の条件で作成した参考案です。</p>}
-            <div className="agent-result-actions"><button type="button" className="text-button" aria-pressed={previewMethod === method.id} onClick={() => setPreviewMethod(method.id)}>{methodLabel(method.id)}の詳細・変更案を見る</button>{run.result.cacheHit && <small>同条件の結果を再表示</small>}</div>
+            <div className="agent-result-actions"><button type="button" className="text-button" aria-pressed={previewMethod === method.id} onClick={() => updatePreviewMethod(method.id)}>{methodLabel(method.id)}の詳細・変更案を見る</button>{run.result.cacheHit && <small>同条件の結果を再表示</small>}</div>
           </>}
           {run?.status === "error" && <button type="button" className="text-button agent-retry" disabled={busy || generating || !enabled || generationDisabled} onClick={() => generate(method.id)}>この方式を再試行</button>}
         </article>;
