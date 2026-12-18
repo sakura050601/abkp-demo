@@ -121,7 +121,10 @@ app.post('/api/logout', (req, res) => { sessions.delete((req.headers.authorizati
 app.get('/api/state', async (req, res, next) => { try { const record = await read(req.project); res.json({ ...record, user: req.actor, users: req.users, mode: demo ? 'demo' : 'supabase' }); } catch (e) { next(e); } });
 if (localLedgerPreview) {
     await resolveLocalPreviewAgentSettings({ env: process.env });
-    installLocalLedgerAgentAdvice(app, { ledgerApi: localLedgerPreviewApi });
+    installLocalLedgerAgentAdvice(app, { ledgerApi: localLedgerPreviewApi, resolveWorkspace: async (projectId, workspaceId) => {
+        const record = await queue.then(() => read(projectId));
+        return (record.payload.ledgerWorkspaces || []).find(item => item.id === workspaceId && item.projectId === projectId) || null;
+    } });
 }
 else installAgentAdvice(app, { read });
 app.get('/api/ledger-versions', async (req, res, next) => {

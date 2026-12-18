@@ -36,8 +36,17 @@ const answerSchema = z.object({
 const localLedgerAdviceInputSchema = z.object({
     ledgerVersionId: z.string().regex(/^localpv_[a-f0-9]{64}$/),
     sourceProjectId: z.string().min(1).max(200), directiveId: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/),
+    workspaceId: z.string().min(8).max(128).optional(),
     version: z.number().int().positive(), method: z.enum(['direct', 'memgpt', 'ga']),
     relatedDirectiveIds: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,120}$/)).max(4).default([]),
+    draft: draftSchema, question: z.string().max(1000).default('')
+}).strict();
+// The current browser uses stable source/workspace card IDs. Accept that wire
+// shape in the local preview route, then resolve every identity from the
+// authenticated project's immutable catalog and workspace state.
+const browserLocalAdviceInputSchema = z.object({
+    cardId: z.string().min(1).max(240), version: z.number().int().positive(),
+    method: z.enum(['direct', 'memgpt', 'ga']), relatedCardIds: z.array(z.string().min(1).max(240)).max(4).default([]),
     draft: draftSchema, question: z.string().max(1000).default('')
 }).strict();
 const reflectionSchema = z.object({ observations: z.array(z.object({ text: z.string().max(900), evidenceIds: z.array(z.string().max(180)).min(1).max(6) }).strict()).min(1).max(6), questions: z.array(z.string().max(600)).max(6) }).strict();
@@ -316,14 +325,76 @@ export function installAgentAdvice(app, { read, service = createAgentAdvice() })
 }
 
 // Local catalog advice is deliberately independent of mutable approval state.
-// Its complete scope is supplied explicitly and revalidated against the
+// Its scope is normalized from the request and revalidated against the
 // authenticated project's immutable source snapshot on every request.
-export function createLocalLedgerAgentAdvice({ ledgerApi, env = process.env, fetchImpl = fetch } = {}) {
+export function createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace, env = process.env, fetchImpl = fetch } = {}) {
     const engine = createAgentAdvice({ env, fetchImpl });
+    async function allDirectives(project, ledgerVersionId) {
+        const directives = [];
+        let cursor;
+        do {
+            const page = await ledgerApi.get(project, ledgerVersionId, { limit: 1000, ...(cursor ? { cursor } : {}) });
+            directives.push(...page.directives);
+            cursor = page.nextCursor;
+        } while (cursor);
+        return directives;
+    }
+    async function normalizeInput(project, rawInput) {
+        const canonical = localLedgerAdviceInputSchema.safeParse(rawInput);
+        if (canonical.success) {
+            if (canonical.data.workspaceId) {
+                if (typeof resolveWorkspace !== 'function') fail('修正作業コピーを確認できません。', 503);
+                const workspace = await resolveWorkspace(project, canonical.data.workspaceId);
+                if (!workspace || workspace.id !== canonical.data.workspaceId || workspace.projectId !== project
+                    || workspace.sourceVersionId !== canonical.data.ledgerVersionId || workspace.sourceProjectId !== canonical.data.sourceProjectId
+                    || !(workspace.entries || []).some(entry => entry.directiveId === canonical.data.directiveId)) fail('修正作業コピーの台帳範囲が一致しません。', 404);
+            }
+            return canonical.data;
+        }
+        const browser = browserLocalAdviceInputSchema.safeParse(rawInput);
+        if (!browser.success) return localLedgerAdviceInputSchema.parse(rawInput);
+
+        const { cardId, version, method, relatedCardIds, draft, question } = browser.data;
+        if (version !== 1) fail('台帳の版が更新されました。再読み込みして参考案を作り直してください。', 409);
+        let ledgerVersionId, sourceProjectId, directiveId, workspaceId;
+        const sourceMatch = /^source:(localpv_[a-f0-9]{64}):([A-Za-z0-9._-]{1,120})$/.exec(cardId);
+        const workspaceMatch = /^workspace:([A-Za-z0-9._:-]{8,128}):([A-Za-z0-9._-]{1,120})$/.exec(cardId);
+        if (sourceMatch) {
+            [, ledgerVersionId, directiveId] = sourceMatch;
+        } else if (workspaceMatch) {
+            if (typeof resolveWorkspace !== 'function') fail('修正作業コピーを確認できません。', 503);
+            [, workspaceId, directiveId] = workspaceMatch;
+            const workspace = await resolveWorkspace(project, workspaceId);
+            if (!workspace || workspace.id !== workspaceId || workspace.projectId !== project
+                || !workspace.sourceVersionId || !workspace.sourceProjectId
+                || !(workspace.entries || []).some(entry => entry.directiveId === directiveId)) fail('修正作業コピーが見つかりません。', 404);
+            ledgerVersionId = workspace.sourceVersionId;
+            sourceProjectId = workspace.sourceProjectId;
+        } else fail('対象の台帳知識が見つかりません。', 404);
+
+        const all = await allDirectives(project, ledgerVersionId);
+        const sourceTargets = all.filter(item => item.id === directiveId && item.sourceProjectAttribution === 'source');
+        if (sourceProjectId) {
+            if (sourceTargets.length !== 1 || sourceTargets[0].sourceProjectId !== sourceProjectId) fail('修正作業コピーの台帳範囲が一致しません。', 404);
+        } else {
+            if (sourceTargets.length !== 1) fail('台帳版の対象が一意に確認できません。', 404);
+            sourceProjectId = sourceTargets[0].sourceProjectId;
+        }
+        const sourcePrefix = `source:${ledgerVersionId}:`;
+        const relatedDirectiveIds = relatedCardIds.map(id => {
+            if (!id.startsWith(sourcePrefix)) fail('比較対象は同じ台帳版と来源プロジェクトから選択してください。', 400);
+            const relatedId = id.slice(sourcePrefix.length);
+            if (!/^[A-Za-z0-9._-]{1,120}$/.test(relatedId)) fail('比較対象が正しくありません。', 400);
+            const matches = all.filter(item => item.id === relatedId && item.sourceProjectId === sourceProjectId && item.sourceProjectAttribution === 'source');
+            if (matches.length !== 1) fail('比較対象は同じ台帳版と来源プロジェクトから選択してください。', 400);
+            return relatedId;
+        });
+        return { ledgerVersionId, sourceProjectId, directiveId, version, method, relatedDirectiveIds, draft, question, ...(workspaceId ? { workspaceId } : {}) };
+    }
     return {
         config: engine.config,
         async run({ project, actor, input: rawInput, signal }) {
-            const input = localLedgerAdviceInputSchema.parse(rawInput);
+            const input = await normalizeInput(project, rawInput);
             if (!engine.config().enabled) fail(engine.config().reason, 503);
             const page = await ledgerApi.get(project, input.ledgerVersionId, { limit: 1000, sourceProjectId: input.sourceProjectId });
             const directives = [...page.directives];
@@ -350,13 +421,13 @@ export function createLocalLedgerAgentAdvice({ ledgerApi, env = process.env, fet
             }).sort((a, b) => b.score.total - a.score.total || a.directiveId.localeCompare(b.directiveId));
             const context = { input: { ...input, relatedCardIds: input.relatedDirectiveIds }, card: targetMemory, target: targetMemory,
                 scope: `ledger:${input.ledgerVersionId}:source:${input.sourceProjectId}`, memories, pinned, scored,
-                fingerprint: digest({ input, memories }), localScope: { ledgerVersionId: input.ledgerVersionId, sourceProjectId: input.sourceProjectId, directiveId: input.directiveId } };
+                fingerprint: digest({ project, input, memories }), localScope: { internalProjectId: project, ledgerVersionId: input.ledgerVersionId, sourceProjectId: input.sourceProjectId, directiveId: input.directiveId, ...(input.workspaceId ? { workspaceId: input.workspaceId } : {}) } };
             return engine.executeContext({ context, signal });
         }
     };
 }
 
-export function installLocalLedgerAgentAdvice(app, { ledgerApi, service = createLocalLedgerAgentAdvice({ ledgerApi }) }) {
+export function installLocalLedgerAgentAdvice(app, { ledgerApi, resolveWorkspace, service = createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace }) }) {
     app.get('/api/agent-advice/config', (_, res) => res.set('Cache-Control', 'private, no-store').json(service.config()));
     app.post('/api/agent-advice', async (req, res, next) => {
         const controller = new AbortController();

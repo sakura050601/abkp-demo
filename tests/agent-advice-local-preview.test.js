@@ -42,6 +42,8 @@ async function start(t, responder = null) {
     const identity = { schemaVersion: 1, format: 'abkp-local-preview-catalog', source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'main' }, latestVersionId: version.versionId, versions: [historicalVersion, version] };
     await writeFile(join(dataDir, 'catalog.json'), JSON.stringify({ ...identity, catalogHash: sha(canonical(identity)) }));
     const sourceBefore = structuredClone(rows);
+    const workspaces = [{ id: 'workspace-fixture-1', projectId: 'internal-one', sourceProjectId: 'source-a', sourceVersionId: version.versionId,
+        entries: [{ directiveId: 'dir-0001' }] }];
     let calls = 0;
     const provider = createLocalLedgerPreviewProvider({ catalogPath: join(dataDir, 'catalog.json'), snapshotsDirectory: snapshotsDir, internalProjectId: 'internal-one',
         sourceToInternalProject: [{ sourceProjectId: 'source-a', internalProjectId: 'internal-one' }, { sourceProjectId: 'source-b', internalProjectId: 'internal-one' }] });
@@ -49,7 +51,7 @@ async function start(t, responder = null) {
     const app = express();
     app.use(express.json());
     app.use('/api', (req, _res, next) => { req.project = req.get('x-project') || 'internal-one'; req.actor = { id: 'author', role: 'author' }; next(); });
-    const service = createLocalLedgerAgentAdvice({ ledgerApi, env, fetchImpl: async (_url, options) => {
+    const service = createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace: async (project, workspaceId) => workspaces.find(item => item.id === workspaceId && item.projectId === project) || null, env, fetchImpl: async (_url, options) => {
         calls++;
         const payload = JSON.parse(options.body);
         const context = JSON.parse(payload.messages[1].content);
@@ -86,6 +88,7 @@ test('local preview installs authenticated advice routes and cites only the sele
     assert.equal(result.status, 200);
     assert.equal(result.data.advisory, true);
     assert.equal(result.data.ledgerVersionId, api.selectedVersionId);
+    assert.equal(result.data.internalProjectId, 'internal-one', 'authorization identity comes from the authenticated request project');
     assert.equal(result.data.sourceProjectId, 'source-a');
     assert.deepEqual(result.data.evidence.map(item => item.directiveId), ['dir-0001']);
     assert.equal(api.calls, 1);
@@ -116,6 +119,53 @@ test('local direct advice sends the selected original and comparison records tog
     assert.equal(api.calls, 1);
     assert.ok(result.data.trace.some(step => step.step === 'direct'));
     assert.deepEqual(result.data.evidence.map(item => item.directiveId), ['dir-0001', 'dir-0002']);
+});
+
+test('browser comparison payload resolves source scope and preserves draft and optional question', async t => {
+    const api = await start(t, (_payload, context) => {
+        assert.deepEqual(context.input, {
+            ledgerVersionId: versionId, sourceProjectId: 'source-a', directiveId: 'dir-0001', version: 1,
+            method: 'direct', relatedDirectiveIds: ['dir-0002'], relatedCardIds: ['dir-0002'],
+            draft: { text: 'Synthetic edited draft.', scope: 'Synthetic revised scope', keywords: ['synthetic', 'edited'], reason: 'Synthetic correction reason.' },
+            question: 'Synthetic user question?'
+        });
+        return finalAnswer(['M1', 'M2']);
+    });
+    const result = await api.request('/agent-advice', {
+        cardId: `source:${versionId}:dir-0001`, version: 1, method: 'direct', relatedCardIds: [`source:${versionId}:dir-0002`],
+        draft: { text: 'Synthetic edited draft.', scope: 'Synthetic revised scope', keywords: ['synthetic', 'edited'], reason: 'Synthetic correction reason.' },
+        question: 'Synthetic user question?'
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.ledgerVersionId, versionId);
+    assert.equal(result.data.internalProjectId, 'internal-one');
+    assert.equal(result.data.sourceProjectId, 'source-a');
+    assert.equal(result.data.directiveId, 'dir-0001');
+    assert.equal(result.data.workspaceId, undefined);
+    assert.deepEqual(result.data.evidence.map(item => item.directiveId), ['dir-0001', 'dir-0002']);
+});
+
+test('browser workspace card is resolved against authenticated workspace scope and retains workspace identity', async t => {
+    const api = await start(t, (_payload, context) => {
+        assert.equal(context.input.workspaceId, 'workspace-fixture-1');
+        assert.equal(context.input.ledgerVersionId, versionId);
+        assert.equal(context.input.sourceProjectId, 'source-a');
+        assert.equal(context.input.directiveId, 'dir-0001');
+        assert.equal(context.input.question, 'Synthetic workspace question.');
+        return finalAnswer(['M1']);
+    });
+    const body = { cardId: 'workspace:workspace-fixture-1:dir-0001', version: 1, method: 'direct', relatedCardIds: [],
+        draft: { text: 'Synthetic workspace draft.', scope: 'Synthetic workspace scope', keywords: ['workspace'], reason: 'Synthetic workspace reason.' },
+        question: 'Synthetic workspace question.' };
+    const result = await api.request('/agent-advice', body);
+    assert.equal(result.status, 200);
+    assert.equal(result.data.workspaceId, 'workspace-fixture-1');
+    assert.equal(result.data.internalProjectId, 'internal-one');
+    assert.equal(result.data.ledgerVersionId, versionId);
+    assert.equal(result.data.sourceProjectId, 'source-a');
+    assert.equal(result.data.directiveId, 'dir-0001');
+    assert.equal((await api.request('/agent-advice', { ...body, cardId: 'workspace:workspace-other-1:dir-0001' })).status, 404);
+    assert.equal(api.calls, 1);
 });
 
 test('local advice repairs a missing model proposal reason using a separate validated local call', async t => {
