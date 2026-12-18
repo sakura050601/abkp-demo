@@ -264,7 +264,6 @@ export default function LedgerVersions({
         </section>}
         {loading && <p className="ledger-loading-message" role="status">台帳を読み込んでいます…</p>}
         {graphReady && <KnowledgeGraph
-            key={versionId}
             hideHeading hideBatchFilter={!registered || imports.length < 2}
             toolbarStart={toolbarStart} toolbarEnd={toolbarEnd}
             cards={displayedCards} user={user} readOnly={source}
