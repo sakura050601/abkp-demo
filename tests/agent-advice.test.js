@@ -512,7 +512,7 @@ test('mock: local context overflow retries with bounded excerpts and marks advic
     state.related.directive.text = fields.neighbor;
     state.input.draft.text = fields.target;
     let calls = 0, originalLength = 0, compactLength = 0;
-    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview' }, fetchImpl: async (_url, options) => {
+    const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama' }, fetchImpl: async (_url, options) => {
         calls++;
         const context = JSON.parse(JSON.parse(options.body).messages[1].content);
         if (calls === 1) {
