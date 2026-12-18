@@ -42,7 +42,7 @@ async function start(t, responder = null) {
     const identity = { schemaVersion: 1, format: 'abkp-local-preview-catalog', source: { repository: 'abist-co-ltd/catia-agent-pipeline', path: 'resources/expert_directives.json', ref: 'main' }, latestVersionId: version.versionId, versions: [historicalVersion, version] };
     await writeFile(join(dataDir, 'catalog.json'), JSON.stringify({ ...identity, catalogHash: sha(canonical(identity)) }));
     const sourceBefore = structuredClone(rows);
-    const workspaces = [{ id: 'workspace-fixture-1', projectId: 'internal-one', sourceProjectId: 'source-a', sourceVersionId: version.versionId,
+    const workspaces = [{ id: 'workspace-fixture-1', projectId: 'internal-one', sourceProjectId: 'source-a', sourceVersionId: version.versionId, createdBy: 'author',
         entries: [{ directiveId: 'dir-0001' }] }];
     let calls = 0;
     const provider = createLocalLedgerPreviewProvider({ catalogPath: join(dataDir, 'catalog.json'), snapshotsDirectory: snapshotsDir, internalProjectId: 'internal-one',
@@ -50,7 +50,7 @@ async function start(t, responder = null) {
     const ledgerApi = createLocalLedgerPreviewApi({ provider });
     const app = express();
     app.use(express.json());
-    app.use('/api', (req, _res, next) => { req.project = req.get('x-project') || 'internal-one'; req.actor = { id: 'author', role: 'author' }; next(); });
+    app.use('/api', (req, _res, next) => { req.project = req.get('x-project') || 'internal-one'; req.actor = { id: req.get('x-actor') || 'author', role: req.get('x-role') || 'designer' }; next(); });
     const service = createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace: async (project, workspaceId) => workspaces.find(item => item.id === workspaceId && item.projectId === project) || null, env, fetchImpl: async (_url, options) => {
         calls++;
         const payload = JSON.parse(options.body);
@@ -65,8 +65,8 @@ async function start(t, responder = null) {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await rm(dataDir, { recursive: true, force: true }); });
     const base = `http://127.0.0.1:${server.address().port}/api`;
-    const request = async (path, body, project) => {
-        const response = await fetch(`${base}${path}`, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...(project ? { 'x-project': project } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    const request = async (path, body, project, actor = {}) => {
+        const response = await fetch(`${base}${path}`, { method: body ? 'POST' : 'GET', headers: { 'Content-Type': 'application/json', ...(project ? { 'x-project': project } : {}), ...(actor.id ? { 'x-actor': actor.id } : {}), ...(actor.role ? { 'x-role': actor.role } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) });
         return { status: response.status, data: await response.json() };
     };
     return { request, get calls() { return calls; }, sourceBefore, selectedVersionId: version.versionId,
@@ -166,6 +166,18 @@ test('browser workspace card is resolved against authenticated workspace scope a
     assert.equal(result.data.directiveId, 'dir-0001');
     assert.equal((await api.request('/agent-advice', { ...body, cardId: 'workspace:workspace-other-1:dir-0001' })).status, 404);
     assert.equal(api.calls, 1);
+});
+
+test('local source and workspace advice enforce correction role and workspace ownership before model use', async t => {
+    const api = await start(t);
+    const sourceBody = { ledgerVersionId: versionId, sourceProjectId: 'source-a', directiveId: 'dir-0001', version: 1, method: 'direct',
+        relatedDirectiveIds: [], draft: { text: 'Synthetic draft.', scope: 'Synthetic scope', keywords: ['synthetic'], reason: '' }, question: '' };
+    const workspaceBody = { cardId: 'workspace:workspace-fixture-1:dir-0001', version: 1, method: 'direct', relatedCardIds: [],
+        draft: { text: 'Synthetic workspace draft.', scope: 'Synthetic workspace scope', keywords: ['workspace'], reason: 'Synthetic reason.' }, question: '' };
+    assert.equal((await api.request('/agent-advice', sourceBody, undefined, { id: 'it-user', role: 'it' })).status, 403, 'source advice follows the correction eligible role check');
+    assert.equal((await api.request('/agent-advice', workspaceBody, undefined, { id: 'another-designer', role: 'designer' })).status, 403, 'workspace advice is limited to its creator');
+    assert.equal((await api.request('/agent-advice', workspaceBody, undefined, { id: 'author', role: 'it' })).status, 403, 'workspace advice keeps the correction role check');
+    assert.equal(api.calls, 0, 'unauthorized advice is rejected before provider invocation');
 });
 
 test('local advice repairs a missing model proposal reason using a separate validated local call', async t => {

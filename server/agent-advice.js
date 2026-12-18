@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { createAgentProvider } from './agent-provider.js';
+import { canApprove } from '../shared/domain.js';
 
 export const ADVICE_METHODS = [
     { id: 'direct', label: '直接比較', description: '関連する原文をまとめて読み、1回で参考案を作ります。' },
@@ -339,7 +340,7 @@ export function createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace, env 
         } while (cursor);
         return directives;
     }
-    async function normalizeInput(project, rawInput) {
+    async function normalizeInput(project, actor, rawInput) {
         const canonical = localLedgerAdviceInputSchema.safeParse(rawInput);
         if (canonical.success) {
             if (canonical.data.workspaceId) {
@@ -348,6 +349,7 @@ export function createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace, env 
                 if (!workspace || workspace.id !== canonical.data.workspaceId || workspace.projectId !== project
                     || workspace.sourceVersionId !== canonical.data.ledgerVersionId || workspace.sourceProjectId !== canonical.data.sourceProjectId
                     || !(workspace.entries || []).some(entry => entry.directiveId === canonical.data.directiveId)) fail('修正作業コピーの台帳範囲が一致しません。', 404);
+                if (workspace.createdBy !== actor?.id) fail('作業コピーの作成者のみ参考案を作成できます。', 403);
             }
             return canonical.data;
         }
@@ -368,6 +370,7 @@ export function createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace, env 
             if (!workspace || workspace.id !== workspaceId || workspace.projectId !== project
                 || !workspace.sourceVersionId || !workspace.sourceProjectId
                 || !(workspace.entries || []).some(entry => entry.directiveId === directiveId)) fail('修正作業コピーが見つかりません。', 404);
+            if (workspace.createdBy !== actor?.id) fail('作業コピーの作成者のみ参考案を作成できます。', 403);
             ledgerVersionId = workspace.sourceVersionId;
             sourceProjectId = workspace.sourceProjectId;
         } else fail('対象の台帳知識が見つかりません。', 404);
@@ -394,7 +397,8 @@ export function createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace, env 
     return {
         config: engine.config,
         async run({ project, actor, input: rawInput, signal }) {
-            const input = await normalizeInput(project, rawInput);
+            if (!canApprove(actor?.role)) fail('この操作は許可されていません。', 403);
+            const input = await normalizeInput(project, actor, rawInput);
             if (!engine.config().enabled) fail(engine.config().reason, 503);
             const page = await ledgerApi.get(project, input.ledgerVersionId, { limit: 1000, sourceProjectId: input.sourceProjectId });
             const directives = [...page.directives];
