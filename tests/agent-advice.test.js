@@ -521,7 +521,11 @@ test('mock: local context overflow retries with bounded excerpts and marks advic
         }
         compactLength = context.memories.reduce((sum, memory) => sum + memory.text.length, 0);
         assert.ok(context.memories.some(memory => memory.truncated));
-        return response(answer(context));
+        return new Response(JSON.stringify({
+            message: { role: 'assistant', content: JSON.stringify(answer(context)) },
+            done: true,
+            done_reason: 'stop'
+        }), { headers: { 'content-type': 'application/json' } });
     } });
     const result = await service.run(state);
     assert.equal(calls, 2);
