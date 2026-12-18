@@ -998,7 +998,7 @@ export default function KnowledgeGraph({
             command={command}
             commandError={commandError}
             workspaceMode={workspaceCorrection}
-            localPreviewMode={localPreviewApprovalMode}
+            localPreviewMode={localPreviewCorrection || localPreviewApprovalMode}
             onSave={workspaceCorrection || localPreviewCorrection ? onWorkspaceCorrectionSave : null}
             correctionDraft={correctionDraft}
             onWorkspaceAdopt={localPreviewCorrection ? correction : null}

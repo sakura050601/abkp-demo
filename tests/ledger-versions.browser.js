@@ -259,6 +259,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     const page = await browser.newPage();
     const workspaces = [];
     const workspaceReads = [];
+    const workspaceWrites = [];
     const adviceCalls = [];
     await page.route('**/api/agent-advice/config', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: true, methods: [{ id: 'direct', label: '直接比較', description: 'synthetic fixture' }], executionMode: 'serial' }) }));
     await page.route('**/api/agent-advice', async route => {
@@ -312,6 +313,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
             return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ workspaceId: workspace.id, sourceVersionId, state: 'draft', createdAt: '2026-02-04T00:00:00.000Z' }) });
         }
         if (request.method() === 'PUT') {
+            workspaceWrites.push({ method: request.method(), path: url.pathname });
             const correction = request.postDataJSON(), workspaceId = url.pathname.split('/')[4], directiveId = url.pathname.split('/').at(-1), workspace = workspaces.find(item => item.id === workspaceId), entry = workspace?.entries.find(item => item.directiveId === directiveId);
             assert.ok(entry, 'the correction path is scoped to the selected workspace record');
             entry.pendingCorrection = { directive: { ...entry.directive, text: correction.text, scope: correction.scope, topics: correction.keywords }, reason: correction.reason, actorId: 'fictional-designer' };
@@ -337,6 +339,8 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
     const sourceComparison = page.getByRole('region', { name: '知識の比較', exact: true });
     await sourceComparison.getByRole('button', { name: 'この知識の修正案を作成', exact: true }).first().click();
+    await expect(sourceComparison.locator('.network-comparison-editor')).toHaveCount(0);
+    assert.deepEqual(workspaceWrites, [], 'source comparison cannot save before workspace confirmation');
     await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
     await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
     await expect(page.getByText('作業コピーを編集中', { exact: true })).toBeVisible();
@@ -344,14 +348,7 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await expect(page.getByRole('status').filter({ hasText: '比較する知識 2/2' })).toContainText('fixture-local-latest-a');
     await expect(sourceComparison.locator('.network-comparison-editor')).toBeVisible();
     await expect(page.getByText('Synthetic comparison record for source A.', { exact: true })).toBeVisible();
-    await page.getByLabel('fixture-local-latest-a を比較に追加', { exact: true }).check();
-    await page.getByLabel('fixture-local-latest-a-compare を比較に追加', { exact: true }).check();
-    await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
-    const comparison = page.getByRole('region', { name: '知識の比較', exact: true });
-    await expect(comparison.locator('.network-comparison-workspace')).toBeVisible();
-    await expect(comparison.locator('.network-comparison-editor')).toBeVisible();
     assert.deepEqual(adviceCalls, []);
-    await sourceComparison.locator('details.agent-options > summary').click();
     await sourceComparison.getByLabel('特に確認したいこと（任意）', { exact: true }).fill('synthetic user question');
     await sourceComparison.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
     await expect(sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true })).toBeEnabled();

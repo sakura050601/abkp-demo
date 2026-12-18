@@ -91,7 +91,7 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   assert.ok(Math.abs(advice.y - editor.y) < 12, 'AI advice and the editable correction form share a two-column workspace');
   await expect(comparison.locator('.network-original-text strong')).toHaveText('隙間');
   await expect(comparison.locator('.agent-result')).toHaveCount(0);
-  await expect(comparison.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeHidden();
+  await expect(comparison.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeVisible();
   await expect(comparison.locator('.agent-methods input[type="checkbox"]:checked')).toHaveCount(3);
   await expect(comparison.locator(".correction-form")).toBeVisible();
   assert.equal(calls.length, 0, "opening pair comparison must not invoke an LLM");
@@ -127,7 +127,6 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
   const adopt = page.getByRole("button", { name: "この案で修正フォームを開く", exact: true });
   await expect(adopt).toBeEnabled();
-  await comparison.locator('summary').filter({ hasText: '方法・確認事項' }).click();
   await page.getByLabel("特に確認したいこと（任意）", { exact: true }).fill("寸法を推測せず条件を確認する");
   await expect(adopt).toBeDisabled();
   await expect(page.getByText("入力や比較対象が変わりました。現在の入力で再生成すると、参考案を反映できます。", { exact: true })).toBeVisible();
@@ -217,7 +216,9 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.locator(".network-result > button").filter({ hasText: "dir-0001" }).click();
   await page.getByRole("button", { name: "修正案を作成", exact: true }).click();
   await expect(page.locator('.agent-advice')).toContainText('AI未設定');
-  await expect(generate).toHaveCount(0);
+  await expect(generate).toBeVisible();
+  await expect(generate).toBeDisabled();
+  await expect(page.locator('.agent-permission-note')).toContainText('AI参考案は設定されていません');
   await expect(page.locator('.agent-methods')).toBeVisible();
   await expect(page.locator('.agent-result')).toHaveCount(0);
   await expect(page.getByLabel('特に確認したいこと（任意）', { exact: true })).toBeVisible();

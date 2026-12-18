@@ -259,20 +259,18 @@ export default function AgentAdvice({
     <div className="agent-action-row">
       <h4 id={`${fieldId}-title`}><Lightbulb size={16} />AI参考案</h4>
       <span className="agent-connection-status" role="status" title={connection.detail}>{connection.label}</span>
-      {enabled && <>
-        {targetControl}
-        <button type="button" className="secondary agent-generate" disabled={generationDisabled || generating || busy || !selectedMethods.length} onClick={generate}>
+      {targetControl}
+      <button type="button" className="secondary agent-generate" disabled={!enabled || generationDisabled || generating || busy || !selectedMethods.length} onClick={generate}>
           <RefreshCw size={14} className={generating ? "agent-spinning" : ""} />{generating ? "作成中…" : "AI参考案を作成"}
-        </button>
-        {generating && <button type="button" className="text-button" onClick={cancelGeneration}>生成を中止</button>}
-      </>}
+      </button>
+      {generating && <button type="button" className="text-button" onClick={cancelGeneration}>生成を中止</button>}
       {!enabled && !checkingConfig && <details className="agent-connection-help"><summary>接続方法</summary>
         <p>{connection.detail}</p>
         {localPreview && <><p>本機のOllamaを起動して、プレビューを再起動すると利用できるモデルを確認します。モデルが複数ある場合は、使うモデル名を指定してください。</p><code>npm run preview:ollama -- モデル名 --port {location.port || "3007"}</code><p>モデル名は <code>ollama list</code> で確認できます。会社のモデル接続情報はサーバー側の設定を使用します。</p></>}
       </details>}
     </div>
-    {enabled && generationDisabled && generationDisabledReason && <p className="agent-permission-note" role="status">{generationDisabledReason}</p>}
-      <details className="agent-options" open={!enabled || generationDisabled}><summary>方法・確認事項</summary>
+    {(!enabled || generationDisabled) && <p className="agent-permission-note" role="status">{enabled ? generationDisabledReason || connection.detail : connection.detail}</p>}
+      <details className="agent-options" open={true}><summary>方法・確認事項</summary>
       <p className="agent-method-note">{selectedMethods.length}方式を実行します。MemGPT型・GA型（Generative Agents）は、それぞれの記憶の扱いを取り入れた軽量実装です。</p>
       <fieldset className="agent-methods" disabled={!enabled || generationDisabled || generating || busy}>
       <legend>比較する方法</legend>
