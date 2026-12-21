@@ -102,7 +102,7 @@
   .agent-advice-comparison .agent-methods > .text-button { grid-column: 1 / -1; justify-self: start; }
 }
 @media (max-width: 1200px) { .network-workspace.network-editing { grid-template-columns: 1fr; } }
-@container (min-width: 851px) { .network-comparison-workspace { grid-template-columns: minmax(0, 0.82fr) minmax(0, 1fr); } }
-@container (max-width: 850px) { .network-comparison-workspace { grid-template-columns: 1fr; } }
+@media (min-width: 1201px) { .network-comparison-workspace { grid-template-columns: minmax(0, 0.82fr) minmax(0, 1fr); } }
+@media (max-width: 1200px) { .network-comparison-workspace { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { .agent-spinning { animation: none; } }
 @media (max-width: 480px) { .agent-result { padding: 10px; } .agent-action-row .network-advice-target { margin-left: 0; } .agent-adopt button { width: 100%; justify-content: center; } }

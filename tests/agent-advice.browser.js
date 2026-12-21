@@ -87,7 +87,9 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   const originals = await comparison.locator('.network-comparison-originals').boundingBox();
   const advice = await comparison.locator('.network-comparison-advice').boundingBox();
   const editor = await comparison.locator('.network-comparison-editor').boundingBox();
+  const desktopTracks = await comparison.locator('.network-comparison-workspace').evaluate(element => getComputedStyle(element).gridTemplateColumns.trim().split(/\s+/).length);
   assert.ok(originals && advice && editor && originals.y < advice.y, 'the two original ledger texts must precede the workspace');
+  assert.equal(desktopTracks, 2, 'a 1440px desktop viewport gives AI advice and the correction form separate grid columns');
   assert.ok(advice && editor && Math.abs(advice.y - editor.y) < 12 && advice.x + advice.width <= editor.x, 'AI advice and the editable correction form share a desktop two-column workspace');
   await expect(comparison.locator('.network-original-text strong')).toHaveText('隙間');
   await expect(comparison.locator('.agent-result')).toHaveCount(0);
@@ -211,6 +213,9 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await page.locator(".agent-advice").screenshot({ path: "/tmp/abkp-agent-reference-preview.png" });
   await page.setViewportSize({ width: 390, height: 844 });
   assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "agent editor should fit a mobile viewport");
+  const mobileAdvice = await comparison.locator('.network-comparison-advice').boundingBox();
+  const mobileEditor = await comparison.locator('.network-comparison-editor').boundingBox();
+  assert.ok(mobileAdvice && mobileEditor && mobileEditor.y > mobileAdvice.y && Math.abs(mobileEditor.x - mobileAdvice.x) < 2, 'the narrow layout stacks the editable form below AI advice');
   const cancelledMethod = pauseNextMethod('memgpt');
   const completedCalls = calls.length;
   await generate.click();
