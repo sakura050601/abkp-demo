@@ -163,6 +163,7 @@ function payloadFor(context, stage, memories, extra = {}) {
 function localModelWire(context) {
     const aliases = new Map(context.memories.map((memory, index) => [memory.memoryId, `M${index + 1}`]));
     const originals = new Map([...aliases].map(([original, alias]) => [alias, original]));
+    let availableCatalogIds = new Set();
     const mapIds = (ids, mapping) => {
         if (!Array.isArray(ids)) return ids; // The existing output schema reports malformed shapes.
         return ids.map(id => {
@@ -175,7 +176,7 @@ function localModelWire(context) {
     const mapReflection = (reflection, mapping) => reflection && typeof reflection === 'object' && !Array.isArray(reflection)
         ? { ...reflection, observations: Array.isArray(reflection.observations) ? reflection.observations.map(item => item && typeof item === 'object' && !Array.isArray(item) ? { ...item, evidenceIds: mapIds(item.evidenceIds, mapping) } : item) : reflection.observations } : reflection;
     return {
-        instruction: 'target.memoryIdはmemories内の対象本文への参照です。draft.sameAsTargetMemoryIdを基準に、draft内で省略されたtext・scope・keywordsはその対象本文と同じです。指定された差分だけ草稿として上書きして読みます。M1等は今回だけの根拠IDです。catalogのsummaryは目次の抜粋で、読んだ本文や証拠には数えません。',
+        instruction: 'target.memoryIdはmemories内の対象本文への参照です。draft.sameAsTargetMemoryIdを基準に、draft内で省略されたtext・scope・keywordsはその対象本文と同じです。指定された差分だけ草稿として上書きして読みます。M1等は今回だけの根拠IDです。catalogは関連度順の候補一覧で、コンテキスト容量の都合で一部の場合があります。summaryは目次の抜粋で、読んだ本文や証拠には数えません。',
         payload(stage, memories, extra, inputCharacterBudget = Infinity) {
             const original = context.input.draft, target = context.target;
             const draft = { sameAsTargetMemoryId: aliases.get(target.memoryId), reason: original.reason };
@@ -184,10 +185,16 @@ function localModelWire(context) {
             if (JSON.stringify(original.keywords) !== JSON.stringify(target.keywords)) draft.keywords = original.keywords;
             const compactExtra = { ...extra };
             if (extra.reflection) compactExtra.reflection = mapReflection(extra.reflection, aliases);
-            if (extra.catalog) compactExtra.catalog = context.memories.map(memory => {
+            if (extra.catalog) {
+                const loadedIds = new Set(memories.map(memory => memory.memoryId));
+                const sourceById = new Map(context.memories.map(memory => [memory.memoryId, memory]));
+                const ranked = (context.scored || context.memories).map(memory => sourceById.get(memory.memoryId)).filter(memory => memory && !loadedIds.has(memory.memoryId));
+                compactExtra.catalog = ranked.map(memory => {
                 const summary = `${memory.scope} ${memory.text}`;
                 return { memoryId: aliases.get(memory.memoryId), directiveId: memory.directiveId, summary: evidenceText(summary, 80), summaryTruncated: summary.length > 80 || memory.truncated, kind: memory.kind, version: memory.version, timestamp: memory.timestamp };
-            });
+                });
+                compactExtra.catalogTruncated = false;
+            }
             const dto = memory => ({
                 originalMemoryId: memory.memoryId,
                 memoryId: aliases.get(memory.memoryId), directiveId: memory.directiveId,
@@ -196,6 +203,20 @@ function localModelWire(context) {
                     truncated: memory.truncated, ...(memory.reason ? { reason: memory.reason } : {})
             });
             const result = { stage, target: { memoryId: aliases.get(target.memoryId), directiveId: target.directiveId }, draft, question: context.input.question, memories: memories.map(dto), ...compactExtra };
+            if (Array.isArray(result.catalog) && JSON.stringify(result).length > inputCharacterBudget) {
+                const candidates = result.catalog;
+                const atCount = count => ({ ...result, catalog: candidates.slice(0, count), catalogTruncated: count < candidates.length });
+                if (JSON.stringify(atCount(0)).length <= inputCharacterBudget) {
+                    let low = 0, high = candidates.length;
+                    while (low < high) {
+                        const middle = Math.ceil((low + high) / 2);
+                        if (JSON.stringify(atCount(middle)).length <= inputCharacterBudget) low = middle;
+                        else high = middle - 1;
+                    }
+                    Object.assign(result, atCount(low));
+                }
+            }
+            availableCatalogIds = new Set((result.catalog || []).map(memory => memory.memoryId));
             if (JSON.stringify(result).length <= inputCharacterBudget) {
                 for (const memory of result.memories) delete memory.originalMemoryId;
                 return result;
@@ -276,7 +297,10 @@ function localModelWire(context) {
             }
             if (stage.endsWith('-reason')) return value;
             if (stage === 'memgpt' && value && typeof value === 'object' && !Array.isArray(value)) {
-                if (value.action === 'read_memory') return { ...value, memoryIds: mapIds(value.memoryIds, originals) };
+                if (value.action === 'read_memory') {
+                    if (Array.isArray(value.memoryIds) && value.memoryIds.some(id => !availableCatalogIds.has(id))) fail('モデルが目次にない記憶を要求したため、追加の根拠を読み込めませんでした。', 502, 'invalid_evidence');
+                    return { ...value, memoryIds: [...new Set(mapIds(value.memoryIds, originals))] };
+                }
                 if (value.action === 'answer') return { ...value, answer: mapAnswer(value.answer, originals) };
                 return value;
             }

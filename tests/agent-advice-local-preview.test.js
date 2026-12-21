@@ -22,7 +22,7 @@ const canonical = value => Array.isArray(value) ? `[${value.map(canonical).join(
     ? `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}` : JSON.stringify(value);
 const sha = value => createHash('sha256').update(value).digest('hex');
 
-async function start(t, responder = null, { realInference = false, records = rows } = {}) {
+async function start(t, responder = null, { realInference = false, nativeOllama = realInference, records = rows } = {}) {
     const dataDir = await mkdtemp(join(tmpdir(), 'agent-advice-local-preview-'));
     const snapshotsDir = join(dataDir, 'snapshots');
     await mkdir(snapshotsDir);
@@ -53,7 +53,7 @@ async function start(t, responder = null, { realInference = false, records = row
     const app = express();
     app.use(express.json());
     app.use('/api', (req, _res, next) => { req.project = req.get('x-project') || 'internal-one'; req.actor = { id: req.get('x-actor') || 'author', role: req.get('x-role') || 'designer' }; next(); });
-    const modelEnv = realInference ? { ...env, AGENT_PROVIDER: 'ollama', AGENT_MODEL: 'qwen2.5:3b' } : env;
+    const modelEnv = nativeOllama ? { ...env, AGENT_PROVIDER: 'ollama', AGENT_MODEL: 'qwen2.5:3b' } : env;
     const fetchImpl = realInference ? async (url, options) => {
         const response = await fetch(url, options);
         if (process.env.ABK_REAL_OLLAMA_TRACE === '1') {
@@ -78,7 +78,9 @@ async function start(t, responder = null, { realInference = false, records = row
         const context = JSON.parse(payload.messages[1].content);
         const answer = responder ? await responder(payload, context, calls, JSON.parse(options.body).messages[0].content) : { classification: 'insufficient', summary: 'Synthetic evidence is insufficient.', proposal: null,
             evidenceIds: [context.memories[0].memoryId], uncertainties: ['Synthetic uncertainty.'], checks: ['Synthetic check.'] };
-        return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        return new Response(JSON.stringify(nativeOllama
+            ? { message: { role: 'assistant', content: JSON.stringify(answer) }, done: true, done_reason: 'stop', prompt_eval_count: 500, eval_count: 100 }
+            : { choices: [{ message: { content: JSON.stringify(answer) } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
     };
     const service = createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace: async (project, workspaceId) => workspaces.find(item => item.id === workspaceId && item.projectId === project) || null, env: modelEnv, fetchImpl });
     installLocalLedgerAgentAdvice(app, { ledgerApi, service });
@@ -129,7 +131,8 @@ test('real local qwen long-input V2 advice runs each method serially with bounde
         assert.ok(result.data.evidence.length > 0);
         assert.ok(result.data.evidence.every(item => ['dir-0001', 'dir-0002', 'dir-0003', 'dir-0004', 'dir-0005', 'dir-0006'].includes(item.directiveId)));
         assert.ok(result.data.usage.modelSteps.every(step => step.contextWindow === 8192));
-        assert.ok(result.data.trace.some(step => step.step === (method === 'direct' ? 'direct' : method === 'ga' ? 'reflection' : 'read_memory')));
+        if (method === 'memgpt') assert.equal(result.data.usage.modelSteps[0].stage, 'memgpt', 'MemGPT may answer from its initially loaded working memory without an unnecessary read');
+        else assert.ok(result.data.trace.some(step => step.step === (method === 'direct' ? 'direct' : 'reflection')));
         summaries.push({ method, model: result.data.model, calls: result.data.usage.calls, elapsedMs: result.data.usage.elapsedMs,
             stages: result.data.usage.modelSteps.map(step => ({ stage: step.stage, inputCharacters: step.inputCharacters, outputCharacters: step.outputCharacters,
                 promptTokens: step.promptTokens, completionTokens: step.completionTokens, outputTokenLimit: step.outputTokenLimit, contextWindow: step.contextWindow,
@@ -296,6 +299,64 @@ test('local MemGPT reads a cited same-scope source memory before answering', asy
     assert.equal(api.calls, 2);
     assert.ok(result.data.trace.some(step => step.step === 'read_memory' && step.ids.includes('source:dir-0004')));
     assert.deepEqual(result.data.evidence.map(item => item.directiveId), ['dir-0001', 'dir-0004']);
+});
+
+test('native local MemGPT fits 517 synthetic candidates to context budget and only reads listed unloaded evidence', async t => {
+    const manyRecords = [rows[0], rows[1], ...Array.from({ length: 515 }, (_, index) => ({
+        id: `dir-${String(index + 3).padStart(4, '0')}`, kind: 'require',
+        text: `Synthetic long catalog record ${index + 3}. ${'fictional scope and process detail '.repeat(12)}`,
+        scope: `Synthetic scope ${index + 3}`, topics: ['synthetic', 'fixture'], source: 'Synthetic catalog fixture', project_id: 'source-a'
+    }))];
+    let selectedId, selectedDirectiveId;
+    const observed = [];
+    const api = await start(t, (_payload, context, call) => {
+        observed.push({ stage: context.stage, catalogCount: context.catalog?.length, catalogTruncated: context.catalogTruncated,
+            loadedTarget: context.memories.some(memory => memory.directiveId === 'dir-0001'),
+            loadedComparison: context.memories.some(memory => memory.directiveId === 'dir-0002'),
+            loadedOverlap: context.catalog?.some(memory => context.memories.some(loaded => loaded.memoryId === memory.memoryId)) || false });
+        if (call === 1) {
+            selectedId = context.catalog?.[0]?.memoryId;
+            selectedDirectiveId = context.catalog?.[0]?.directiveId;
+            if (!selectedId) return finalAnswer(['M1']);
+            return { action: 'read_memory', memoryIds: [selectedId] };
+        }
+        if (context.stage === 'memgpt-final') return finalAnswer(['M1']);
+        return { action: 'answer', answer: finalAnswer(['M1', selectedId]) };
+    }, { records: manyRecords, nativeOllama: true });
+    const result = await api.request('/agent-advice', input(api.selectedVersionId, { method: 'memgpt', relatedDirectiveIds: ['dir-0002'] }));
+    assert.equal(result.status, 200, JSON.stringify(observed));
+    assert.ok(observed.every(item => item.stage === 'memgpt' && item.loadedTarget && item.loadedComparison && !item.loadedOverlap), JSON.stringify(observed));
+    assert.ok(observed[0].catalogCount > 0 && observed[0].catalogCount < 517);
+    assert.equal(observed[0].catalogTruncated, true);
+    if (observed.length > 1) assert.equal(observed[1].catalogTruncated, true);
+    assert.equal(result.data.usage.calls, 2);
+    assert.equal(result.data.trace.filter(step => step.step === 'read_memory').length, 1);
+    assert.ok(result.data.evidence.some(item => item.directiveId === 'dir-0001'));
+    assert.ok(result.data.evidence.some(item => item.directiveId === selectedDirectiveId));
+    assert.deepEqual(manyRecords, api.sourceBefore, 'bounded retrieval must not change the synthetic immutable ledger');
+    assert.deepEqual(await readFile(api.sourcePath), api.sourceBytes);
+});
+
+test('native local MemGPT does not reread a memory already loaded into its working set', async t => {
+    let selectedId;
+    const api = await start(t, (_payload, context, call) => {
+        if (context.stage === 'memgpt' && call === 1) {
+            selectedId = context.catalog[0].memoryId;
+            return { action: 'read_memory', memoryIds: [selectedId] };
+        }
+        if (context.stage === 'memgpt' && call === 2) {
+            assert.ok(context.memories.some(memory => memory.memoryId === selectedId));
+            assert.ok(!context.catalog.some(memory => memory.memoryId === selectedId));
+            return { action: 'read_memory', memoryIds: [selectedId] };
+        }
+        assert.equal(context.stage, 'memgpt-final');
+        return finalAnswer(['M1', selectedId]);
+    }, { nativeOllama: true });
+    const result = await api.request('/agent-advice', input(api.selectedVersionId, { method: 'memgpt' }));
+    assert.equal(result.status, 200);
+    assert.equal(result.data.usage.calls, 3);
+    assert.equal(result.data.trace.filter(step => step.step === 'read_memory').length, 1);
+    assert.ok(result.data.trace.some(step => step.step === 'retrieval_unavailable'));
 });
 
 test('local GA ranks same-scope evidence, reflects with citations, then generates a final answer', async t => {
