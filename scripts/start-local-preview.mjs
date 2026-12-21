@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { prepareLocalLedgerData } from './local-preview-data.mjs';
 import { resolvePreviewModel } from './local-preview-model.mjs';
+import { createExistingCatalogLaunchConfig } from './local-preview-launch.mjs';
 
 const help = `
 ABKP 本地预览
@@ -22,6 +23,10 @@ ABKP 本地预览
 默认              读取已同步台账；没有版本目录时读取 docs/expert_directives.json。
 --ledger 文件     读取指定的完整台账 JSON。
 --catalog 目录    读取指定的台账版本目录。
+--local-preview-catalog 文件  只读使用 snapshots/.local-preview/catalog.json；须同时指定 --state-dir、--internal-project 和至少一个 --source-map。
+--state-dir 目录  --local-preview-catalog 专用的持久应用状态目录，与原本 snapshots 分离。
+--internal-project ID  本机预览的内部项目 ID。
+--source-map SOURCE=INTERNAL  显式来源到内部项目映射；可重复指定多个来源。
 --ollama 模型名   用上述真实台账连接本机 Ollama；先用 ollama list 查看模型名。
 --no-ai           仅浏览台账，不读取模型配置或检测 Ollama。
 --demo            仅演示：3 条架空知识与固定模型响应；不能与真实文件选项混用。
@@ -31,9 +36,10 @@ ABKP 本地预览
 例如：
   npm run preview:local -- --ledger "$HOME/Downloads/expert_directives.json"
   npm run preview:ollama -- 你的实际模型名
+  npm run preview:local -- --ollama qwen2.5:3b --local-preview-catalog "$HOME/path/snapshots/.local-preview/catalog.json" --state-dir "$HOME/.local/state/abkp-preview" --internal-project local-design --source-map source-a=local-design
   npm run preview:sample
 
-会完整读取选中的台账，创建独立的本地工作副本，并构建前端。
+普通 --ledger / --catalog 模式会读取所选台账并创建独立的本地工作副本；--local-preview-catalog 模式直接只读服务已有 catalog，并将应用状态写入 --state-dir。两种模式都会构建前端。
 默认读取已有 AGENT 模型设置，否则检测本机 Ollama；点击生成时才调用模型。
 仅读取 .env 中的 AGENT_MODEL_URL / AGENT_MODEL / AGENT_API_KEY，不加载其他配置。
 只有 --demo 使用固定测试响应。保留现有 .env、项目数据和 Git 状态；构建会更新 dist。
@@ -45,8 +51,8 @@ let mockServer;
 let tempDirectory;
 let stopping = false;
 
-function optionsFrom(argv) {
-    const options = { mode: 'local', model: '', noAI: false, port: 3007 };
+export function optionsFrom(argv) {
+    const options = { mode: 'local', model: '', noAI: false, port: 3007, sourceMappings: [] };
     for (let i = 0; i < argv.length; i++) {
         if (argv[i] === '--help' || argv[i] === '-h') return { help: true };
         if (argv[i] === '--demo') {
@@ -59,8 +65,21 @@ function optionsFrom(argv) {
             if (options.mode !== 'local') throw new Error('--no-ai 不能与 --demo 或 --ollama 混用。');
             options.noAI = true;
         } else if (argv[i] === '--ledger' || argv[i] === '--catalog') {
-            if (options.ledgerPath || options.catalogDir || !argv[i + 1] || argv[i + 1].startsWith('--')) throw new Error('请选择 --ledger 文件 或 --catalog 目录其中一种，并提供路径。');
+            if (options.ledgerPath || options.catalogDir || options.localPreviewCatalog || !argv[i + 1] || argv[i + 1].startsWith('--')) throw new Error('请选择 --ledger 文件 或 --catalog 目录其中一种，并提供路径。');
             options[argv[i] === '--ledger' ? 'ledgerPath' : 'catalogDir'] = argv[++i];
+        } else if (argv[i] === '--local-preview-catalog') {
+            if (options.ledgerPath || options.catalogDir || options.localPreviewCatalog || !argv[i + 1] || argv[i + 1].startsWith('--')) throw new Error('请为 --local-preview-catalog 提供唯一的既有 catalog.json 路径。');
+            options.localPreviewCatalog = argv[++i];
+        } else if (argv[i] === '--state-dir' || argv[i] === '--internal-project' || argv[i] === '--source-map') {
+            const value = argv[++i];
+            if (!value || value.startsWith('--')) throw new Error(`${argv[i - 1]} 需要一个值。`);
+            if (argv[i - 1] === '--state-dir') options.stateDir = value;
+            else if (argv[i - 1] === '--internal-project') options.internalProjectId = value;
+            else {
+                const match = /^([A-Za-z0-9._-]{1,120})=([A-Za-z0-9._-]{1,120})$/.exec(value);
+                if (!match || options.sourceMappings.some(([sourceId]) => sourceId === match[1])) throw new Error('--source-map 格式必须是唯一的 SOURCE=INTERNAL。');
+                options.sourceMappings.push([match[1], match[2]]);
+            }
         } else if (argv[i] === '--port') {
             const value = argv[++i];
             if (!value || !/^\d+$/.test(value) || Number(value) < 1024 || Number(value) > 65535) throw new Error('--port 需要是 1024～65535 的整数。');
@@ -68,6 +87,10 @@ function optionsFrom(argv) {
         } else throw new Error(`无法识别参数：${argv[i]}。使用 --help 查看用法。`);
     }
     if (options.mode === 'demo' && (options.ledgerPath || options.catalogDir)) throw new Error('--demo 仅用于架空示例。真实台账请使用默认模式或 --ollama。');
+    if (options.localPreviewCatalog) {
+        if (options.mode !== 'ollama' || options.noAI || !options.stateDir || !options.internalProjectId || !options.sourceMappings.length) throw new Error('--local-preview-catalog 需要 --ollama、--state-dir、--internal-project 和至少一个 --source-map。');
+        if (options.sourceMappings.some(([, internalId]) => internalId !== options.internalProjectId)) throw new Error('每个 --source-map 的 INTERNAL 必须与 --internal-project 相同。');
+    } else if (options.stateDir || options.internalProjectId || options.sourceMappings.length) throw new Error('--state-dir、--internal-project 和 --source-map 仅能与 --local-preview-catalog 一起使用。');
     return options;
 }
 
@@ -288,35 +311,52 @@ async function main() {
     console.log(options.mode === 'demo' ? '\n示例模式：3 条架空知识；AI 区域返回固定「テスト応答」，不调用真实 LLM。'
         : `\n完整台账本地预览：${modelConfig.message}`);
     if (modelConfig?.commands.length) for (const command of modelConfig.commands) console.log(`  ${command}`);
-    const data = options.mode === 'demo' ? await prepareSampleData(root) : await prepareLocalLedgerData(root, options);
-    tempDirectory = data.directory;
-    if (stopping) { console.log(`\n本次预览数据保留在：${tempDirectory}`); return; }
+    const existingCatalog = options.localPreviewCatalog ? createExistingCatalogLaunchConfig({
+        catalogPath: resolve(root, options.localPreviewCatalog), stateDirectory: resolve(root, options.stateDir),
+        internalProjectId: options.internalProjectId, sourceMappings: options.sourceMappings.map(([sourceId]) => sourceId),
+        modelEnv: modelConfig.env, port: options.port
+    }) : null;
+    const data = options.mode === 'demo' ? await prepareSampleData(root) : existingCatalog
+        ? { directory: existingCatalog.stateDirectory, sourceLabel: 'existing immutable local preview catalog', catalogDir: null, directiveCount: null, versionCount: null }
+        : await prepareLocalLedgerData(root, options);
+    if (!existingCatalog) tempDirectory = data.directory;
+    if (stopping) { if (tempDirectory) console.log(`\n本次预览数据保留在：${tempDirectory}`); return; }
     console.log(`数据来源：${data.sourceLabel}`);
-    console.log(`已完整载入 ${data.directiveCount} 条知识，${data.versionCount} 个来源版本。`);
+    if (data.directiveCount !== null) console.log(`已完整载入 ${data.directiveCount} 条知识，${data.versionCount} 个来源版本。`);
+    else console.log('既有不可变本地 catalog 将由服务端读取，默认版本由 catalog 的 latestVersionId 决定。');
     console.log('预览工作副本位于独立目录。不会连接 AWS、GitHub 或生产数据库。');
     await build(root, env);
     if (stopping) return;
-    Object.assign(env, { DATA_DIR: data.directory, LEDGER_CATALOG_DIR: data.catalogDir, LEDGER_PROJECT_ID: 'demo', PORT: String(options.port), CLIENT_ORIGIN: `http://127.0.0.1:${options.port}` });
+    Object.assign(env, { DATA_DIR: data.directory, ...(data.catalogDir ? { LEDGER_CATALOG_DIR: data.catalogDir, LEDGER_PROJECT_ID: 'demo' } : {}), PORT: String(options.port), CLIENT_ORIGIN: `http://127.0.0.1:${options.port}` });
     if (options.mode === 'demo') { env.AGENT_MODEL_URL = await startMock(); env.AGENT_MODEL = 'local-ui-fixture (LLM未使用)'; }
     else {
         Object.assign(env, modelConfig.env);
         if (modelConfig.source === 'ollama') env.AGENT_PROVIDER = 'ollama';
     }
+    if (existingCatalog) Object.assign(env, existingCatalog.env);
     await assertFreePort(options.port);
     await startApp(root, env);
     if (stopping) return;
     console.log(`\n页面已启动：http://127.0.0.1:${options.port}`);
     console.log('登录页保留默认账号「藤井 美咲」和默认密码 knowledge-demo，点击「ログイン」。');
-    console.log(`1. 默认「知識ネットワーク」显示完整的 ${data.directiveCount} 条知识，顶部可切换版本。`);
+    console.log(data.directiveCount === null
+        ? '1. 默认「知識ネットワーク」从既有 catalog 的最新有效版本加载全部知识，顶部可切换版本。'
+        : `1. 默认「知識ネットワーク」显示完整的 ${data.directiveCount} 条知识，顶部可切换版本。`);
     console.log('2. 选择两条知识 →「食い違いを比較」；先核对原文，再按需生成 Agent 参考案。');
     console.log(options.mode === 'demo' || modelConfig?.enabled
         ? '3. 点击生成后才运行三种方法；查看差异后，可将一案带入原有修正表单。'
         : `3. 真实 Agent 结果尚不可用：${modelConfig.message}`);
     console.log('图的总览显示关键词，最多绘制 100 个节点；完整知识可通过右侧列表与搜索访问。');
-    console.log('已在本次隔离预览中准备最新版本的工作副本，没有预设批准历史。');
-    console.log('来源原本只读；「承認・修正用コピー」可按既有权限修改。版本切换不会替换审批基线。');
-    console.log(`独立演示数据：${data.directory}`);
+    if (existingCatalog) console.log('服务端默认读取 catalog 指定的最新版本；来源快照保持只读，应用工作状态与快照分离。');
+    else {
+        console.log('已在本次隔离预览中准备最新版本的工作副本，没有预设批准历史。');
+        console.log('来源原本只读；「承認・修正用コピー」可按既有权限修改。版本切换不会替换审批基线。');
+    }
+    if (existingCatalog) console.log('应用状态保存在显式指定的独立持久目录；不可变 catalog 与 snapshots 保持只读。');
+    else console.log(`独立演示数据：${data.directory}`);
     console.log('预览只监听本机 127.0.0.1；按 Ctrl+C 停止。\n');
 }
 
-main().catch(error => { if (!stopping) console.error(`\n启动失败：${error.message}`); void stop(1); });
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+    main().catch(error => { if (!stopping) console.error(`\n启动失败：${error.message}`); void stop(1); });
+}
