@@ -9,10 +9,11 @@ import { resolve, join, sep } from 'node:path';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import { z } from 'zod';
 import { apply, demoUsers, seed, emptyState, finalizeLedgerVersion } from '../shared/domain.js';
-import { authDatabaseError, installAuth } from './auth.js';
+import { installAuth } from './auth.js';
 import { assertLedgerProject, createLedgerCatalog, createLedgerV2Api, createLocalLedgerV2Provider, createLocalLedgerPreviewApi, createLocalLedgerPreviewProvider, createMockLedgerV2Provider } from './ledger-catalog.js';
 import { installAgentAdvice, installLocalLedgerAgentAdvice } from './agent-advice.js';
 import { resolveLocalPreviewAgentSettings } from './agent-provider.js';
+import { createDatabaseHealth, databaseFailureCategory, installDatabaseHealthRoutes } from './database-health.js';
 const demo = process.env.DEMO_MODE === 'true';
 const demoAuthBypass = process.env.DEMO_AUTH_BYPASS === 'true';
 const localV2Preview = process.env.ABKP_LOCAL_V2_PREVIEW === 'true';
@@ -70,6 +71,13 @@ if (demoAuthBypass && !demoUser) throw new Error(`DEMO_USER_ID is invalid: ${pro
 const url = process.env.SUPABASE_URL, key = process.env.SUPABASE_SERVICE_ROLE_KEY;
 if (!demo && (!url || !key)) throw new Error('Configure Supabase or explicitly set DEMO_MODE=true in .env');
 const db = demo ? null : createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } });
+const databaseHealth = createDatabaseHealth({
+    db,
+    demo,
+    onEvent: event => event.type === 'failure'
+        ? console.warn('database_health', event)
+        : console.info('database_health', event)
+});
 const app = express(), sessions = new Map();
 // In local v2 mode, keep the legacy reader pointed at an empty private path so
 // the preview cannot accidentally discover a repository v1 catalog.
@@ -79,6 +87,7 @@ app.set('trust proxy', 1);
 app.use(helmet({ referrerPolicy: { policy: 'no-referrer' } })); app.use(cors({ origin: demo ? (process.env.CLIENT_ORIGIN || 'http://127.0.0.1:5173').split(',').map(s => s.trim()) : process.env.AUTH_ORIGIN, credentials: true }));
 app.use('/api/auth', express.json({ limit: '32kb' })); app.use(express.json({ limit: '8mb' })); app.use('/api', rateLimit({ windowMs: 60000, limit: 180, standardHeaders: 'draft-8', legacyHeaders: false }));
 app.get('/api/health', (_, res) => res.json({ ok: true, mode: demo ? 'demo' : 'supabase' }));
+installDatabaseHealthRoutes(app, databaseHealth);
 app.get('/api/config', (_, res) => res.json({ demo, authMode: demoAuthBypass ? 'local-bypass' : demo ? 'demo' : 'passkey', localAuthBypass: demoAuthBypass, hostingProvider: process.env.DEPLOYMENT_PROVIDER || 'other' }));
 if (!demo) installAuth(app, db);
 function createSession(session) {
@@ -326,12 +335,20 @@ app.post('/api/commands', async (req, res, next) => {
 installTeams(app, {db,demo,mutate: async (req,fn) => {
  const work=queue.then(async()=>{const record=await read(req.project);const result=fn(record);record.revision++;await save(req.project,record);return result;});queue=work.catch(()=>{});return work;
 }});
-if (!demo) {
-    const { error, status } = await db.from('auth_sessions').select('token_hash').limit(1);
-    if (error) throw authDatabaseError(error, status);
-}
 const clientDir = resolve('dist');
 app.use(express.static(clientDir));
 app.get(/^(?!\/api(?:\/|$)).*/, (_, res) => res.sendFile(join(clientDir, 'index.html')));
-app.use((e, req, res, next) => { if (e instanceof z.ZodError) return res.status(400).json({ error: '入力形式またはファイルサイズが正しくありません。' }); const status = e.status || 500; if (status === 500) console.error('Request failed:', e.message); const code = ['SESSION_EXPIRED', 'CSRF_MISMATCH'].includes(e.code) ? e.code : undefined; res.status(status).json({ error: status === 500 ? '保存処理に失敗しました。設定を確認してください。' : e.message, ...(code ? { code } : {}) }); });
+app.use((e, req, res, next) => {
+    if (e instanceof z.ZodError) return res.status(400).json({ error: '入力形式またはファイルサイズが正しくありません。' });
+    const databaseCategory = databaseFailureCategory(e);
+    if (databaseCategory) {
+        console.warn('database_request_unavailable', { category: databaseCategory });
+        return res.status(503).json({ error: 'データベースを一時的に利用できません。時間をおいて再度お試しください。', code: 'DATABASE_UNAVAILABLE' });
+    }
+    const status = e.status || 500;
+    if (status === 500) console.error('Request failed:', e.message);
+    const code = ['SESSION_EXPIRED', 'CSRF_MISMATCH'].includes(e.code) ? e.code : undefined;
+    res.status(status).json({ error: status === 500 ? '保存処理に失敗しました。設定を確認してください。' : e.message, ...(code ? { code } : {}) });
+});
+databaseHealth.start();
 app.listen(Number(process.env.PORT) || 3001, process.env.ABKP_BIND_HOST || '0.0.0.0', () => console.log('API ready: http://127.0.0.1:' + (process.env.PORT || 3001)));
