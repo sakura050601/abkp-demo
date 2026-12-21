@@ -50,6 +50,9 @@ if (localLedgerPreview) {
     try { mapping = JSON.parse(process.env.LEDGER_LOCAL_PREVIEW_PROJECT_MAP); }
     catch { throw new Error('LEDGER_LOCAL_PREVIEW_PROJECT_MAP must be a JSON array of explicit sourceProjectId/internalProjectId pairs'); }
     if (!Array.isArray(mapping) || !mapping.some(item => item?.internalProjectId === process.env.DEMO_PROJECT_ID)) throw new Error('DEMO_PROJECT_ID must have an explicit local source mapping');
+    process.env.DEPLOYMENT_PROVIDER = 'local-preview';
+    if (process.env.AGENT_PROVIDER && process.env.AGENT_PROVIDER !== 'ollama') throw new Error('Local catalog preview requires the native local Ollama provider');
+    await resolveLocalPreviewAgentSettings({ env: process.env });
     const resolvedState = resolve(process.env.DATA_DIR), resolvedSnapshots = resolve(process.env.LEDGER_LOCAL_PREVIEW_SNAPSHOTS_DIR);
     const resolvedCatalog = resolve(process.env.LEDGER_LOCAL_PREVIEW_CATALOG);
     const overlaps = (left, right) => left === right || left.startsWith(`${right}${sep}`) || right.startsWith(`${left}${sep}`);
