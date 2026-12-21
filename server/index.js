@@ -39,7 +39,6 @@ if (localV2Preview) {
     process.env.DEPLOYMENT_PROVIDER = 'local-preview';
     if (process.env.AGENT_PROVIDER && process.env.AGENT_PROVIDER !== 'ollama') throw new Error('Local v2 preview requires the native local Ollama provider');
     await resolveLocalPreviewAgentSettings({ env: process.env });
-    if (process.env.AGENT_PROVIDER !== 'ollama' || !process.env.AGENT_MODEL || !process.env.AGENT_MODEL_URL) throw new Error('Local v2 preview requires an explicitly detected local Ollama model');
 }
 if (localLedgerPreview) {
     if (process.env.NODE_ENV !== 'development' || !demo || demoAuthBypass || process.env.ABKP_BIND_HOST !== '127.0.0.1'
