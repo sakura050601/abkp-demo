@@ -174,6 +174,22 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(comparison.locator('.agent-selected-preview')).toContainText(proposedDirect);
   await comparison.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
   await expect(comparison.locator('.agent-connection-status')).toHaveText('接続済み');
+  const cardMetrics = await comparison.locator('.agent-result-button').evaluateAll(buttons => buttons.map(button => {
+    const title = button.querySelector('.agent-result-title'), rect = element => { const r = element.getBoundingClientRect(); return { left: r.left, width: r.width }; };
+    const style = getComputedStyle(button);
+    return { button: rect(button), title: rect(title), justifyContent: style.justifyContent, justifyItems: style.justifyItems };
+  }));
+  assert.equal(cardMetrics.length, 3, 'all three successful method cards are present');
+  assert.ok(cardMetrics.every(item => Math.abs(item.title.left - cardMetrics[0].title.left) < 0.5), `method headers share one left edge: ${JSON.stringify(cardMetrics)}`);
+  const cardParts = await comparison.locator('.agent-result-button').evaluateAll(buttons => buttons.map(button => {
+    const selectors = ['.agent-result-title', '.agent-result-summary', '.agent-elapsed', '.agent-result-hint'];
+    return selectors.map(selector => button.querySelector(selector)?.getBoundingClientRect().left ?? null);
+  }));
+  assert.ok(cardParts.every(parts => parts.every(left => left !== null && Math.abs(left - parts[0]) < 0.5)), 'method, summary, elapsed time and detail link align inside each clickable card');
+  if (process.env.ABKP_UI_SCREENSHOT_PATH) {
+    console.log(`ABKP_CARD_TITLE_LEFTS=${cardMetrics.map(item => item.title.left.toFixed(2)).join(',')}`);
+    await page.screenshot({ path: process.env.ABKP_UI_SCREENSHOT_PATH, fullPage: true });
+  }
 
   // Keep the comparison mounted while exercising synthetic method failures.
   for (const [failure, status] of [
