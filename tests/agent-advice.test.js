@@ -150,6 +150,20 @@ test('malformed model output is rejected instead of rendering arbitrary text as 
     await assert.rejects(service.run(fixture()), error => error.status === 502);
 });
 
+test('a malformed direct answer gets one strict format retry and still validates evidence', async () => {
+    const provider = scriptedProvider((context, index) => {
+        if (index === 0) return { classification: 'conflict' };
+        assert.equal(context.stage, 'direct-format-repair');
+        return answer(context);
+    });
+    const result = await createAgentAdvice({ env, fetchImpl: provider.fetchImpl }).run(fixture());
+    assert.equal(provider.calls.length, 2);
+    assert.equal(result.method, 'direct');
+    assert.equal(result.classification, 'scope_difference');
+    assert.ok(result.evidence.length > 0);
+    assert.ok(result.trace.some(step => step.step === 'format_retry'));
+});
+
 test('GA performs cited reflection before proposal and ignores unapproved version snapshots', async () => {
     const state = fixture();
     state.input.method = 'ga';
@@ -756,7 +770,7 @@ test('local MemGPT keeps real memory loading and replacement with compact catalo
     });
 });
 
-test('local wire rejects invalid final evidence and degrades invalid retrieval identifiers safely', async t => {
+test('local wire never accepts invalid final evidence and degrades invalid retrieval identifiers safely', async t => {
     for (const method of ['direct', 'ga', 'memgpt']) await t.test(method, async () => {
         const state = fixture();
         state.input.method = method;

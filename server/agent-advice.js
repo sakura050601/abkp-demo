@@ -391,12 +391,30 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
             uncertainties: ['モデルの回答形式を検証できませんでした。内容の判断は未完了です。'],
             checks: ['対象と比較根拠の原文を確認してから再実行してください。']
         }, memories);
-        const finishOrUnavailable = async (loadValue, stage, memories, extra = {}) => {
+        const finishOrUnavailable = async (loadValue, stage, memories, extra = {}, { retrySchema = false, strictEvidence = false } = {}) => {
             try { return await finishGeneratedAnswer(await loadValue(), stage, memories, extra); }
             catch (error) {
-                if (!['invalid_model_schema', 'invalid_evidence'].includes(error.category)) throw error;
-                trace.push({ step: 'answer_unavailable', label: '回答形式を検証できず', detail: '修正案を破棄し、確認が必要な状態を返します。', ids: [context.target.memoryId] });
-                return unavailableAnswer(memories);
+                if (error.category === 'invalid_evidence' && strictEvidence) throw error;
+                if (error.category === 'invalid_evidence') {
+                    trace.push({ step: 'answer_unavailable', label: '回答形式を検証できず', detail: '修正案を破棄し、確認が必要な状態を返します。', ids: [context.target.memoryId] });
+                    return unavailableAnswer(memories);
+                }
+                if (error.category !== 'invalid_model_schema') throw error;
+                if (!retrySchema) {
+                    trace.push({ step: 'answer_unavailable', label: '回答形式を検証できず', detail: '修正案を破棄し、確認が必要な状態を返します。', ids: [context.target.memoryId] });
+                    return unavailableAnswer(memories);
+                }
+                trace.push({ step: 'format_retry', label: '回答形式を再確認', detail: '指定形式と根拠IDを再確認します。', ids: [context.target.memoryId] });
+                try {
+                    const repaired = await ask('前回の回答形式または根拠IDを検証できませんでした。台帳の事実を追加・削除・要約せず、loaded memoriesだけを使って、指定されたJSON Schemaの全項目をもう一度作成してください。根拠IDはloaded memories内に実在するIDだけを使い、根拠が足りなければclassificationをinsufficient、proposalをnullにしてください。' + finalFormat,
+                        `${stage}-format-repair`, memories, extra);
+                    return await finishGeneratedAnswer(repaired, `${stage}-format-repair`, memories, extra);
+                } catch (repairError) {
+                    if (repairError.category === 'invalid_evidence' && strictEvidence) throw repairError;
+                    if (!['invalid_model_schema', 'invalid_evidence'].includes(repairError.category)) throw repairError;
+                    trace.push({ step: 'answer_unavailable', label: '回答形式を検証できず', detail: '再確認後も形式を検証できないため、修正案を破棄しました。', ids: [context.target.memoryId] });
+                    return unavailableAnswer(memories);
+                }
             }
         };
         trace.push({ step: 'context', label: '対象と根拠の範囲', detail: `同じ台帳版の候補 ${context.memories.filter(memory => memory.kind === 'current').length} 件、承認済み履歴 ${context.memories.filter(memory => memory.kind === 'approved').length} 件。本文の長い周辺資料は抜粋です。`, ids: context.pinned.map(memory => memory.memoryId) });
@@ -405,7 +423,7 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
         if (input.method === 'direct') {
             loaded = windowWith(context.pinned, context.memories.filter(memory => memory.kind === 'current'), 7);
             trace.push({ step: 'direct', label: '原文を直接比較', detail: `${loaded.length} 件を同じ入力にまとめます。`, ids: loaded.map(memory => memory.memoryId) });
-            answer = await finishGeneratedAnswer(await ask(finalFormat, 'direct', loaded), 'direct', loaded);
+            answer = await finishOrUnavailable(() => ask(finalFormat, 'direct', loaded), 'direct', loaded, {}, { retrySchema: true, strictEvidence: true });
         } else if (input.method === 'ga') {
             // Keep the target and explicitly selected comparisons pinned, then
             // include only the two best remaining neighbors in the reflection
