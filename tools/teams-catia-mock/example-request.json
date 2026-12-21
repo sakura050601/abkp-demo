@@ -1,0 +1,18 @@
+{
+  "requestId": "req-fixture-bracket-001",
+  "projectId": "fictional-project-cobalt",
+  "drawingType": "part",
+  "partName": "Fixture Bracket Sample",
+  "dimensions": { "length": 82, "width": 36, "thickness": 4.5, "holePitch": 24 },
+  "units": "mm",
+  "material": "Fictional Alloy Z",
+  "tolerances": { "length": 0.2, "holePitch": 0.1 },
+  "constraints": ["Two holes share a centerline", "Keep edges rounded"],
+  "referenceKnowledgeIds": ["fixture-knowledge-017"],
+  "ledgerVersion": "fictional-ledger-v3",
+  "outputFormat": "step",
+  "requestedBy": "fictional-user-sora",
+  "approvalStatus": "pending_approval",
+  "executionStatus": "awaiting_approval",
+  "resultReference": null
+}
