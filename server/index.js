@@ -36,6 +36,25 @@ if (localV2Preview) {
     demoProjectId = process.env.DEMO_PROJECT_ID;
     ledgerV2Api = createLedgerV2Api({ provider: createLocalLedgerV2Provider({ directory: process.env.LEDGER_V2_DATA_DIR, sourceToInternalProject: mapping }) });
 }
+const productionLedgerDirectory = process.env.LEDGER_V2_DATA_DIR;
+const productionProjectMapJson = process.env.LEDGER_V2_PROJECT_MAP;
+if (!demo && (productionLedgerDirectory || productionProjectMapJson)) {
+    if (process.env.NODE_ENV !== 'production' || process.env.DEPLOYMENT_PROVIDER !== 'aws'
+        || !productionLedgerDirectory || !productionProjectMapJson) {
+        throw new Error('Production v2 ledger requires the AWS production runtime and both explicit data-directory and project-map settings');
+    }
+    const stateDirectory = resolve(process.env.DATA_DIR || '.data');
+    const ledgerDirectory = resolve(productionLedgerDirectory);
+    const overlaps = (left, right) => left === right || left.startsWith(`${right}${sep}`) || right.startsWith(`${left}${sep}`);
+    if (overlaps(stateDirectory, ledgerDirectory)) throw new Error('Persistent application state and immutable ledger files must be separate');
+    let mapping;
+    try { mapping = JSON.parse(productionProjectMapJson); }
+    catch { throw new Error('Production ledger project mapping must be valid JSON'); }
+    ledgerV2Api = createLedgerV2Api({ provider: createLocalLedgerV2Provider({ directory: ledgerDirectory, sourceToInternalProject: mapping }) });
+}
+if (!demo && process.env.LEDGER_V2_REQUIRED === 'true' && !ledgerV2Api) {
+    throw new Error('Production configuration requires the immutable v2 ledger provider');
+}
 if (localV2Preview) {
     process.env.DEPLOYMENT_PROVIDER = 'local-preview';
     if (process.env.AGENT_PROVIDER && process.env.AGENT_PROVIDER !== 'ollama') throw new Error('Local v2 preview requires the native local Ollama provider');

@@ -12,6 +12,10 @@
 !resources/
 !resources/ledgers/
 !resources/ledgers/README.md
+!resources/ledgers/index.json
+!resources/ledgers/snapshots/
+!resources/ledgers/snapshots/*.json
+!resources/ledgers/snapshots/**/*.json
 **/.env
 **/.env.*
 **/*.pem
