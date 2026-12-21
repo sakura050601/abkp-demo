@@ -175,6 +175,27 @@ test('GA performs cited reflection before proposal and ignores unapproved versio
     assert.ok(result.trace.length >= 2);
 });
 
+test('local GA relocates only a single observation with top-level citations and validates those IDs', async () => {
+    const state = fixture(); state.input.method = 'ga';
+    const provider = nativeScriptedProvider(context => context.stage === 'ga-reflect'
+        ? { observations: [{ text: '合成条件の確認が必要。' }], evidenceIds: [context.memories[0].memoryId], questions: [] }
+        : answer(context));
+    const result = await createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama' }, fetchImpl: provider.fetchImpl }).run(state);
+    assert.ok(result.trace.some(step => step.step === 'reflection'));
+    assert.ok(result.trace.find(step => step.step === 'reflection').ids.length > 0);
+    assert.ok(result.evidence.length > 0);
+});
+
+test('local GA does not relocate or accept top-level citations that are outside loaded memory', async () => {
+    const state = fixture(); state.input.method = 'ga';
+    const provider = nativeScriptedProvider(context => context.stage === 'ga-final' ? answer(context)
+        : { observations: [{ text: '検証不能な引用。' }], evidenceIds: ['M999'], questions: [] });
+    const result = await createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview', AGENT_PROVIDER: 'ollama' }, fetchImpl: provider.fetchImpl }).run(state);
+    assert.ok(!result.trace.some(step => step.step === 'reflection'));
+    assert.ok(result.trace.some(step => step.step === 'reflection_unavailable'));
+    assert.ok(!result.evidence.some(item => item.memoryId === 'M999'));
+});
+
 test('mock: GA retries one malformed reflection schema, then validates IDs before final generation', async () => {
     const state = fixture();
     state.input.method = 'ga';

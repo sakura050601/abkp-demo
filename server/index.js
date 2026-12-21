@@ -35,6 +35,12 @@ if (localV2Preview) {
     demoProjectId = process.env.DEMO_PROJECT_ID;
     ledgerV2Api = createLedgerV2Api({ provider: createLocalLedgerV2Provider({ directory: process.env.LEDGER_V2_DATA_DIR, sourceToInternalProject: mapping }) });
 }
+if (localV2Preview) {
+    process.env.DEPLOYMENT_PROVIDER = 'local-preview';
+    if (process.env.AGENT_PROVIDER && process.env.AGENT_PROVIDER !== 'ollama') throw new Error('Local v2 preview requires the native local Ollama provider');
+    await resolveLocalPreviewAgentSettings({ env: process.env });
+    if (process.env.AGENT_PROVIDER !== 'ollama' || !process.env.AGENT_MODEL || !process.env.AGENT_MODEL_URL) throw new Error('Local v2 preview requires an explicitly detected local Ollama model');
+}
 if (localLedgerPreview) {
     if (process.env.NODE_ENV !== 'development' || !demo || demoAuthBypass || process.env.ABKP_BIND_HOST !== '127.0.0.1'
         || !process.env.DEMO_PROJECT_ID || !process.env.DEMO_PASSWORD || !process.env.DATA_DIR
@@ -126,7 +132,10 @@ if (localLedgerPreview) {
         return (record.payload.ledgerWorkspaces || []).find(item => item.id === workspaceId && item.projectId === projectId) || null;
     } });
 }
-else installAgentAdvice(app, { read });
+else installAgentAdvice(app, { read, sourceLedgerApi: ledgerV2Api, resolveSourceWorkspace: ledgerV2Api ? async (projectId, workspaceId) => {
+    const record = await queue.then(() => read(projectId));
+    return (record.payload.ledgerWorkspaces || []).find(item => item.id === workspaceId && item.projectId === projectId) || null;
+} : undefined });
 app.get('/api/ledger-versions', async (req, res, next) => {
     try {
         assertLedgerProject(req.project, { demo });

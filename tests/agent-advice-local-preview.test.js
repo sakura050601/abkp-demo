@@ -54,7 +54,25 @@ async function start(t, responder = null, { realInference = false, records = row
     app.use(express.json());
     app.use('/api', (req, _res, next) => { req.project = req.get('x-project') || 'internal-one'; req.actor = { id: req.get('x-actor') || 'author', role: req.get('x-role') || 'designer' }; next(); });
     const modelEnv = realInference ? { ...env, AGENT_PROVIDER: 'ollama', AGENT_MODEL: 'qwen2.5:3b' } : env;
-    const fetchImpl = realInference ? fetch : async (_url, options) => {
+    const fetchImpl = realInference ? async (url, options) => {
+        const response = await fetch(url, options);
+        if (process.env.ABK_REAL_OLLAMA_TRACE === '1') {
+            try {
+                const requestBody = JSON.parse(options.body), requestContext = JSON.parse(requestBody.messages[1].content);
+                const envelope = await response.clone().json();
+                const content = JSON.parse(envelope.message?.content || '{}');
+                const observations = Array.isArray(content.observations) ? content.observations : [];
+                console.log('synthetic_ollama_shape', JSON.stringify({ stage: requestContext.stage, topKeys: Object.keys(content).sort(),
+                    questionsType: Array.isArray(content.questions) ? 'array' : typeof content.questions, questionsCount: Array.isArray(content.questions) ? content.questions.length : null,
+                    observations: observations.map(item => ({ keys: Object.keys(item || {}).sort(), textType: typeof item?.text, textLength: typeof item?.text === 'string' ? item.text.length : null,
+                        evidenceCount: Array.isArray(item?.evidenceIds) ? item.evidenceIds.length : null,
+                        evidenceItemTypes: Array.isArray(item?.evidenceIds) ? item.evidenceIds.map(id => typeof id) : null,
+                        evidenceIdsKnown: Array.isArray(item?.evidenceIds) ? item.evidenceIds.every(id => requestContext.memories.some(memory => memory.memoryId === id)) : null })),
+                    doneReason: envelope.done_reason, outputChars: envelope.message?.content?.length || 0 }));
+            } catch { console.log('synthetic_ollama_shape', 'unparseable response'); }
+        }
+        return response;
+    } : async (_url, options) => {
         calls++;
         const payload = JSON.parse(options.body);
         const context = JSON.parse(payload.messages[1].content);
@@ -111,7 +129,7 @@ test('real local qwen long-input V2 advice runs each method serially with bounde
         assert.ok(result.data.evidence.length > 0);
         assert.ok(result.data.evidence.every(item => ['dir-0001', 'dir-0002', 'dir-0003', 'dir-0004', 'dir-0005', 'dir-0006'].includes(item.directiveId)));
         assert.ok(result.data.usage.modelSteps.every(step => step.contextWindow === 8192));
-        assert.ok(result.data.trace.some(step => step.step === (method === 'direct' ? 'direct' : method === 'ga' ? 'reflection' : 'read_memory')) || method === 'memgpt');
+        assert.ok(result.data.trace.some(step => step.step === (method === 'direct' ? 'direct' : method === 'ga' ? 'reflection' : 'read_memory')));
         summaries.push({ method, model: result.data.model, calls: result.data.usage.calls, elapsedMs: result.data.usage.elapsedMs,
             stages: result.data.usage.modelSteps.map(step => ({ stage: step.stage, inputCharacters: step.inputCharacters, outputCharacters: step.outputCharacters,
                 promptTokens: step.promptTokens, completionTokens: step.completionTokens, outputTokenLimit: step.outputTokenLimit, contextWindow: step.contextWindow,
@@ -140,6 +158,22 @@ test('local preview installs authenticated advice routes and cites only the sele
     assert.deepEqual(rows, api.sourceBefore, 'advice must not mutate source ledger records');
     assert.deepEqual(await readFile(api.sourcePath), api.sourceBytes, 'advice must preserve the stored immutable snapshot');
     assert.deepEqual(JSON.parse(await readFile(join(api.dataDir, 'state.json'), 'utf8')), { revision: 0, payload: { ledgerWorkspaces: [], approvals: [] } }, 'advice must not touch app approval state');
+});
+
+test('nested sourceContext works against the immutable local-preview catalog without creating a workspace', async t => {
+    const api = await start(t);
+    const result = await api.request('/agent-advice', {
+        method: 'direct',
+        sourceContext: { ledgerVersionId: api.selectedVersionId, sourceProjectId: 'source-a', directiveId: 'dir-0001', relatedDirectiveIds: [] },
+        draft: { text: rows[0].text, scope: rows[0].scope, keywords: ['synthetic'], reason: '' }, question: 'Synthetic-only review.'
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.data.ledgerVersionId, api.selectedVersionId);
+    assert.equal(result.data.directiveId, 'dir-0001');
+    assert.equal(api.calls, 1);
+    assert.deepEqual(rows, api.sourceBefore);
+    assert.deepEqual(await readFile(api.sourcePath), api.sourceBytes);
+    assert.deepEqual(JSON.parse(await readFile(join(api.dataDir, 'state.json'), 'utf8')), { revision: 0, payload: { ledgerWorkspaces: [], approvals: [] } });
 });
 
 test('local preview advice fails closed on internal project, source project, version, directive, and evidence scope', async t => {

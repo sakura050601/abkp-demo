@@ -35,12 +35,23 @@ const answerSchema = z.object({
     uncertainties: z.array(z.string().max(600)).max(8), checks: z.array(z.string().max(600)).max(8)
 }).strict();
 const localLedgerAdviceInputSchema = z.object({
-    ledgerVersionId: z.string().regex(/^localpv_[a-f0-9]{64}$/),
+    ledgerVersionId: z.string().regex(/^(?:localpv_[a-f0-9]{64}|lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16})$/),
     sourceProjectId: z.string().min(1).max(200), directiveId: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/),
     workspaceId: z.string().min(8).max(128).optional(),
     version: z.number().int().positive(), method: z.enum(['direct', 'memgpt', 'ga']),
     relatedDirectiveIds: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,120}$/)).max(4).default([]),
     draft: draftSchema, question: z.string().max(1000).default('')
+}).strict();
+const sourceContextAdviceInputSchema = z.object({
+    method: z.enum(['direct', 'memgpt', 'ga']),
+    cardId: z.string().min(1).max(240).optional(), version: z.number().int().positive().optional(),
+    relatedCardIds: z.array(z.string().min(1).max(240)).max(4).optional(),
+    sourceContext: z.object({
+        ledgerVersionId: z.string().regex(/^(?:localpv_[a-f0-9]{64}|lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16})$/),
+        sourceProjectId: z.string().min(1).max(200), directiveId: z.string().regex(/^[A-Za-z0-9._-]{1,120}$/),
+        relatedDirectiveIds: z.array(z.string().regex(/^[A-Za-z0-9._-]{1,120}$/)).max(4).default([]),
+        workspaceId: z.string().min(8).max(128).optional()
+    }).strict(), draft: draftSchema, question: z.string().max(1000).default('')
 }).strict();
 // The current browser uses stable source/workspace card IDs. Accept that wire
 // shape in the local preview route, then resolve every identity from the
@@ -251,7 +262,18 @@ function localModelWire(context) {
             return result;
         },
         decode(stage, value) {
-            if (stage === 'ga-reflect' || stage === 'ga-reflect-repair') return mapReflection(value, originals);
+            if (stage === 'ga-reflect' || stage === 'ga-reflect-repair') {
+                // Qwen sometimes returns citations beside the observation rather
+                // than inside it. Relocate only this exact one-observation shape;
+                // the strict reflection schema and ID checks still run afterward.
+                if (value && typeof value === 'object' && !Array.isArray(value) && Array.isArray(value.observations) && value.observations.length === 1
+                    && Array.isArray(value.evidenceIds) && Object.keys(value).every(key => ['observations', 'questions', 'evidenceIds'].includes(key))
+                    && value.observations[0] && typeof value.observations[0] === 'object' && !Array.isArray(value.observations[0])
+                    && typeof value.observations[0].text === 'string' && Object.keys(value.observations[0]).every(key => key === 'text')) {
+                    value = { observations: [{ text: value.observations[0].text, evidenceIds: value.evidenceIds }], questions: value.questions };
+                }
+                return mapReflection(value, originals);
+            }
             if (stage.endsWith('-reason')) return value;
             if (stage === 'memgpt' && value && typeof value === 'object' && !Array.isArray(value)) {
                 if (value.action === 'read_memory') return { ...value, memoryIds: mapIds(value.memoryIds, originals) };
@@ -361,7 +383,10 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
             trace.push({ step: 'direct', label: '原文を直接比較', detail: `${loaded.length} 件を同じ入力にまとめます。`, ids: loaded.map(memory => memory.memoryId) });
             answer = await finishGeneratedAnswer(await ask(finalFormat, 'direct', loaded), 'direct', loaded);
         } else if (input.method === 'ga') {
-            loaded = windowWith(context.pinned, context.scored, 7);
+            // Keep the target and explicitly selected comparisons pinned, then
+            // include only the two best remaining neighbors in the reflection
+            // context so small local models can satisfy its cited JSON schema.
+            loaded = windowWith(context.pinned, context.scored, 4);
             trace.push({ step: 'retrieval', label: '記憶の順位付け', detail: '関連性0.65＋重要度0.20＋記録の新しさ0.15。順位は検索用で、正しさや優先規則の判定ではありません。', ids: loaded.map(memory => memory.memoryId), scores: loaded.map(memory => ({ memoryId: memory.memoryId, ...context.scored.find(item => item.memoryId === memory.memoryId).score })) });
             let reflection, reflectionUnavailable = false;
             let reflectionValue;
@@ -460,13 +485,20 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
     };
 }
 
-export function installAgentAdvice(app, { read, service = createAgentAdvice() }) {
+export function installAgentAdvice(app, { read, service = createAgentAdvice(), sourceLedgerApi, resolveSourceWorkspace,
+    sourceService = sourceLedgerApi ? createLocalLedgerAgentAdvice({ ledgerApi: sourceLedgerApi, resolveWorkspace: resolveSourceWorkspace }) : null }) {
     app.get('/api/agent-advice/config', (_, res) => res.set('Cache-Control', 'private, no-store').json(service.config()));
     app.post('/api/agent-advice', async (req, res, next) => {
         const controller = new AbortController();
         const disconnected = () => { if (!res.writableEnded) controller.abort(); };
         res.once('close', disconnected);
         try {
+            if (req.body?.sourceContext !== undefined) {
+                if (!sourceService) fail('原本台帳の参考案が利用できません。', 503);
+                const result = await sourceService.run({ project: req.project, actor: req.actor, input: req.body, signal: controller.signal });
+                res.set('Cache-Control', 'private, no-store').json(result);
+                return;
+            }
             const input = adviceInputSchema.parse(req.body);
             const result = await service.run({ project: req.project, actor: req.actor, record: await read(req.project), input, signal: controller.signal });
             // Detect edits/approvals that completed while the model was working.
@@ -494,14 +526,38 @@ export function createLocalLedgerAgentAdvice({ ledgerApi, resolveWorkspace, env 
         return directives;
     }
     async function normalizeInput(project, actor, rawInput) {
+        const sourceContext = sourceContextAdviceInputSchema.safeParse(rawInput);
+        if (rawInput?.sourceContext !== undefined && !sourceContext.success) fail('原本台帳コンテキストが正しくありません。', 400);
+        if (sourceContext.success) {
+            const { ledgerVersionId, sourceProjectId, directiveId, relatedDirectiveIds, workspaceId } = sourceContext.data.sourceContext;
+            const expectedCardId = `source:${ledgerVersionId}:${directiveId}`;
+            if ((sourceContext.data.cardId && sourceContext.data.cardId !== expectedCardId) || (sourceContext.data.version !== undefined && sourceContext.data.version !== 1)
+                || relatedDirectiveIds.includes(directiveId) || new Set(relatedDirectiveIds).size !== relatedDirectiveIds.length
+                || (sourceContext.data.relatedCardIds && (sourceContext.data.relatedCardIds.length !== relatedDirectiveIds.length
+                    || sourceContext.data.relatedCardIds.some((id, index) => id !== `source:${ledgerVersionId}:${relatedDirectiveIds[index]}`)))) fail('対象カードと原本台帳の範囲が一致しません。', 400);
+            if (workspaceId) {
+                if (typeof resolveWorkspace !== 'function') fail('修正作業コピーを確認できません。', 503);
+                const workspace = await resolveWorkspace(project, workspaceId);
+                const entry = workspace?.entries?.find(item => item.directiveId === directiveId);
+                const workspaceSourceProjectId = workspace?.sourceProjectId ?? entry?.directive?.sourceProjectId;
+                if (!workspace || workspace.id !== workspaceId || workspace.projectId !== project
+                    || workspace.sourceVersionId !== ledgerVersionId || workspaceSourceProjectId !== sourceProjectId
+                    || !entry || (entry.directive?.sourceProjectAttribution && entry.directive.sourceProjectAttribution !== 'source')) fail('修正作業コピーの台帳範囲が一致しません。', 404);
+                if (workspace.createdBy !== actor?.id) fail('作業コピーの作成者のみ参考案を作成できます。', 403);
+            }
+            return { ledgerVersionId, sourceProjectId, directiveId, version: 1, method: sourceContext.data.method,
+                relatedDirectiveIds, draft: sourceContext.data.draft, question: sourceContext.data.question, ...(workspaceId ? { workspaceId } : {}) };
+        }
         const canonical = localLedgerAdviceInputSchema.safeParse(rawInput);
         if (canonical.success) {
             if (canonical.data.workspaceId) {
                 if (typeof resolveWorkspace !== 'function') fail('修正作業コピーを確認できません。', 503);
                 const workspace = await resolveWorkspace(project, canonical.data.workspaceId);
+                const entry = workspace?.entries?.find(item => item.directiveId === canonical.data.directiveId);
+                const workspaceSourceProjectId = workspace?.sourceProjectId ?? entry?.directive?.sourceProjectId;
                 if (!workspace || workspace.id !== canonical.data.workspaceId || workspace.projectId !== project
-                    || workspace.sourceVersionId !== canonical.data.ledgerVersionId || workspace.sourceProjectId !== canonical.data.sourceProjectId
-                    || !(workspace.entries || []).some(entry => entry.directiveId === canonical.data.directiveId)) fail('修正作業コピーの台帳範囲が一致しません。', 404);
+                    || workspace.sourceVersionId !== canonical.data.ledgerVersionId || workspaceSourceProjectId !== canonical.data.sourceProjectId
+                    || !entry || (entry.directive?.sourceProjectAttribution && entry.directive.sourceProjectAttribution !== 'source')) fail('修正作業コピーの台帳範囲が一致しません。', 404);
                 if (workspace.createdBy !== actor?.id) fail('作業コピーの作成者のみ参考案を作成できます。', 403);
             }
             return canonical.data;
