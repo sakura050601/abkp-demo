@@ -317,7 +317,7 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
                 return provider.json(systemPrompt, modelPayload, { signal, stage, ...(outputTokenLimit ? { outputTokenLimit } : {}), onMetrics: metrics => modelSteps.push(metrics) });
             };
             let value;
-            try { value = await invoke(0); }
+            try { value = await invoke(0); return wire ? wire.decode(stage, value) : value; }
             catch (error) {
                 if (!wire || !['context_overflow', 'truncated_output'].includes(error.category)) throw error;
                 value = error.category === 'truncated_output'
@@ -337,6 +337,22 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
             }
             return finishAnswer(answer, memories);
         };
+        const unavailableAnswer = memories => finishAnswer({
+            classification: 'insufficient',
+            summary: 'モデルの回答形式を検証できなかったため、修正案を提示しません。根拠本文を確認して再実行してください。',
+            proposal: null,
+            evidenceIds: [context.target.memoryId],
+            uncertainties: ['モデルの回答形式を検証できませんでした。内容の判断は未完了です。'],
+            checks: ['対象と比較根拠の原文を確認してから再実行してください。']
+        }, memories);
+        const finishOrUnavailable = async (loadValue, stage, memories, extra = {}) => {
+            try { return await finishGeneratedAnswer(await loadValue(), stage, memories, extra); }
+            catch (error) {
+                if (!['invalid_model_schema', 'invalid_evidence'].includes(error.category)) throw error;
+                trace.push({ step: 'answer_unavailable', label: '回答形式を検証できず', detail: '修正案を破棄し、確認が必要な状態を返します。', ids: [context.target.memoryId] });
+                return unavailableAnswer(memories);
+            }
+        };
         trace.push({ step: 'context', label: '対象と根拠の範囲', detail: `同じ台帳版の候補 ${context.memories.filter(memory => memory.kind === 'current').length} 件、承認済み履歴 ${context.memories.filter(memory => memory.kind === 'approved').length} 件。本文の長い周辺資料は抜粋です。`, ids: context.pinned.map(memory => memory.memoryId) });
         let loaded, answer;
         try {
@@ -347,31 +363,58 @@ export function createAgentAdvice({ env = process.env, fetchImpl = fetch, logger
         } else if (input.method === 'ga') {
             loaded = windowWith(context.pinned, context.scored, 7);
             trace.push({ step: 'retrieval', label: '記憶の順位付け', detail: '関連性0.65＋重要度0.20＋記録の新しさ0.15。順位は検索用で、正しさや優先規則の判定ではありません。', ids: loaded.map(memory => memory.memoryId), scores: loaded.map(memory => ({ memoryId: memory.memoryId, ...context.scored.find(item => item.memoryId === memory.memoryId).score })) });
-            let reflectionValue = await ask('根拠間の条件・時期・未確認点を短く振り返ります。次のJSONの全キーを必ず出力してください。observationsは根拠付きで1件、evidenceIdsは実際に読んだmemoryIdを1件、questionsは不明点がなければ空配列です。例: {"observations":[{"text":"根拠に基づく観察","evidenceIds":["M1"]}],"questions":[]}。JSON以外は返しません。修正や承認は行いません。', 'ga-reflect', loaded);
-            let reflection;
-            try { reflection = parseModel(reflectionSchema, reflectionValue); }
-            catch (error) {
-                if (error.category !== 'invalid_model_schema') throw error;
-                reflectionValue = await ask('前回の振り返りは形式が不足していました。loaded memoriesだけを根拠に、次のJSON全キーを必ず出力してください。observationsは根拠付きで1件、evidenceIdsはloaded memories内のmemoryIdを1件、questionsは不明点がなければ空配列です。例: {"observations":[{"text":"条件を区別する","evidenceIds":["M1"]}],"questions":[]}。未読情報を追加せず、JSON以外は返しません。', 'ga-reflect-repair', loaded);
+            let reflection, reflectionUnavailable = false;
+            let reflectionValue;
+            try {
+                reflectionValue = await ask('根拠間の条件・時期・未確認点を短く振り返ります。次のJSONの全キーを必ず出力してください。observationsは根拠付きで1件、evidenceIdsは実際に読んだmemoryIdを1件、questionsは不明点がなければ空配列です。例: {"observations":[{"text":"根拠に基づく観察","evidenceIds":["M1"]}],"questions":[]}。JSON以外は返しません。修正や承認は行いません。', 'ga-reflect', loaded);
                 reflection = parseModel(reflectionSchema, reflectionValue);
             }
-            reflection.observations.forEach(observation => verifyIds(observation.evidenceIds, loaded));
-            trace.push({ step: 'reflection', label: '根拠付きの振り返り', detail: reflection.observations.map(observation => observation.text).join('\n'), ids: [...new Set(reflection.observations.flatMap(observation => observation.evidenceIds))] });
-            answer = await finishGeneratedAnswer(await ask('reflectionはこの実行で生成した参考意見で、原文の代わりではありません。原文に照らして修正案と確認手順をまとめてください。' + finalFormat, 'ga-final', loaded, { reflection }), 'ga-final', loaded, { reflection });
+            catch (error) {
+                if (!['invalid_model_schema', 'invalid_evidence'].includes(error.category)) throw error;
+                try {
+                    reflectionValue = await ask('前回の振り返りは形式が不足していました。loaded memoriesだけを根拠に、次のJSON全キーを必ず出力してください。observationsは根拠付きで1件、evidenceIdsはloaded memories内のmemoryIdを1件、questionsは不明点がなければ空配列です。例: {"observations":[{"text":"条件を区別する","evidenceIds":["M1"]}],"questions":[]}。未読情報を追加せず、JSON以外は返しません。', 'ga-reflect-repair', loaded);
+                    reflection = parseModel(reflectionSchema, reflectionValue);
+                } catch (repairError) {
+                    if (!['invalid_model_schema', 'invalid_evidence'].includes(repairError.category)) throw repairError;
+                    // A small local model can repeatedly miss this auxiliary schema. Do not
+                    // turn an unvalidated reflection into evidence; continue with the
+                    // strict, cited final answer and disclose the degraded path.
+                    reflectionUnavailable = true;
+                }
+            }
+            if (reflectionUnavailable) {
+                trace.push({ step: 'reflection_unavailable', label: '振り返り形式を検証できず', detail: '振り返りは根拠として使わず、原文だけで最終回答を作成します。' });
+            } else {
+                reflection.observations.forEach(observation => verifyIds(observation.evidenceIds, loaded));
+                trace.push({ step: 'reflection', label: '根拠付きの振り返り', detail: reflection.observations.map(observation => observation.text).join('\n'), ids: [...new Set(reflection.observations.flatMap(observation => observation.evidenceIds))] });
+            }
+            const finalInstruction = reflectionUnavailable
+                ? '振り返り形式を検証できませんでした。生成した振り返りを使わず、現在読み込んだ原文だけを根拠に回答してください。不足があればinsufficientとし、proposalはnullにして未確認点を示してください。' + finalFormat
+                : 'reflectionはこの実行で生成した参考意見で、原文の代わりではありません。原文に照らして修正案と確認手順をまとめてください。' + finalFormat;
+            const finalExtra = reflectionUnavailable ? {} : { reflection };
+            answer = await finishOrUnavailable(() => ask(finalInstruction, 'ga-final', loaded, finalExtra), 'ga-final', loaded, finalExtra);
         } else {
             loaded = [...context.pinned];
             const catalog = context.memories.map(({ memoryId, directiveId, scope, text, kind, version, timestamp }) => ({ memoryId, directiveId, summary: short(scope + ' ' + text, 180), kind, version, timestamp }));
             const allowed = new Map(context.memories.map(memory => [memory.memoryId, memory]));
             for (let round = 0; round < 2; round++) {
                 const actionPrompt = 'この段階は必ず次のどちらかのJSONラッパーを出力します。裸の回答JSONは無効です: {"action":"read_memory","memoryIds":["memoryId"]} または {"action":"answer","answer":{"classification":"conflict|scope_difference|updated|consistent|insufficient","summary":"必須の要点","proposal":{"text":"修正後の全文","scope":"適用範囲","keywords":["語"],"reason":"空でない理由"} または null,"evidenceIds":["実際に読んだmemoryId"],"uncertainties":["不明点"],"checks":["確認手順"]}}。作業記憶memoriesには本文、catalogには目次だけがあります。質問が目次で省略された詳細を求める場合、そのcatalog IDをread_memoryで必ず選択してください。catalog summaryは根拠ではなく、読んだ本文にも数えません。一度に4件まで、最大2回読めます。対象と比較指定の本文は保持し、追加の作業記憶は次の読み込みで置き換わります。';
-                const action = parseModel(actionSchema, await ask(actionPrompt, 'memgpt', loaded, { catalog, remainingReads: 2 - round }));
-                if (action.action === 'answer') { answer = await finishGeneratedAnswer(action.answer, 'memgpt', loaded); break; }
+                let action;
+                try { action = parseModel(actionSchema, await ask(actionPrompt, 'memgpt', loaded, { catalog, remainingReads: 2 - round })); }
+                catch (error) {
+                    if (!['invalid_model_schema', 'invalid_evidence'].includes(error.category)) throw error;
+                    // Fall back to a strict final answer over memories already loaded;
+                    // malformed retrieval instructions never select or cite new memory.
+                    trace.push({ step: 'retrieval_unavailable', label: '記憶選択形式を検証できず', detail: '未検証の読み込み指示は実行せず、現在の根拠だけで回答します。', ids: loaded.map(memory => memory.memoryId) });
+                    break;
+                }
+                if (action.action === 'answer') { answer = await finishOrUnavailable(async () => action.answer, 'memgpt', loaded); break; }
                 verifyIds(action.memoryIds, context.memories);
                 const previousIds = new Set(loaded.map(memory => memory.memoryId));
                 loaded = windowWith(context.pinned, action.memoryIds.map(id => allowed.get(id)), 9);
                 trace.push({ step: 'read_memory', label: `記憶を読み込む（${round + 1}回目）`, detail: `モデルが選んだ ${action.memoryIds.length} 件を実際に取得。前の追加記憶 ${[...previousIds].filter(id => !loaded.some(memory => memory.memoryId === id)).length} 件を作業欄から外しました。`, ids: action.memoryIds });
             }
-            if (!answer) answer = await finishGeneratedAnswer(await ask('読み込み回数の上限です。現在の作業記憶だけで回答し、不足があれば明示してください。' + finalFormat, 'memgpt-final', loaded), 'memgpt-final', loaded);
+            if (!answer) answer = await finishOrUnavailable(() => ask('読み込み回数の上限です。現在の作業記憶だけで回答し、不足があれば明示してください。' + finalFormat, 'memgpt-final', loaded), 'memgpt-final', loaded);
         }
         trace.push({ step: 'proposal', label: '参考案を作成', detail: '表示だけでは台帳・草稿・承認状態は変わりません。', ids: answer.evidenceIds });
         const evidence = [...new Set(answer.evidenceIds)].map(id => {

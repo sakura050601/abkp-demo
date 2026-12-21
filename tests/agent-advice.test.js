@@ -191,6 +191,54 @@ test('mock: GA retries one malformed reflection schema, then validates IDs befor
     assert.ok(result.evidence.length);
 });
 
+test('mock: GA uses strict cited final answer when reflection and its single repair remain malformed', async () => {
+    const state = fixture();
+    state.input.method = 'ga';
+    const provider = scriptedProvider(context => {
+        if (context.stage === 'ga-reflect' || context.stage === 'ga-reflect-repair') return { observations: [{ text: '欠けた振り返り' }], questions: [] };
+        assert.equal(context.stage, 'ga-final');
+        assert.equal(Object.hasOwn(context, 'reflection'), false);
+        return answer(context, { classification: 'insufficient', proposal: null, summary: '振り返りを検証できず、最終確認が必要です。' });
+    });
+    const result = await createAgentAdvice({ env, fetchImpl: provider.fetchImpl }).run(state);
+    assert.deepEqual(provider.calls.map(call => call.context.stage), ['ga-reflect', 'ga-reflect-repair', 'ga-final']);
+    assert.equal(result.classification, 'insufficient');
+    assert.equal(result.proposal, null);
+    assert.ok(result.trace.some(step => step.step === 'reflection_unavailable'));
+    assert.ok(result.evidence.length > 0);
+});
+
+test('mock: MemGPT skips malformed retrieval actions and returns only a strict answer over loaded evidence', async () => {
+    const state = fixture();
+    state.input.method = 'memgpt';
+    const provider = scriptedProvider(context => {
+        if (context.stage === 'memgpt') return { action: 'read_memory', memoryIds: 'not-an-array' };
+        assert.equal(context.stage, 'memgpt-final');
+        return answer(context, { classification: 'insufficient', proposal: null, summary: '読み込み指示の形式を確認できず、追加確認が必要です。' });
+    });
+    const result = await createAgentAdvice({ env, fetchImpl: provider.fetchImpl }).run(state);
+    assert.deepEqual(provider.calls.map(call => call.context.stage), ['memgpt', 'memgpt-final']);
+    assert.equal(result.classification, 'insufficient');
+    assert.equal(result.proposal, null);
+    assert.ok(result.trace.some(step => step.step === 'retrieval_unavailable'));
+    assert.ok(result.evidence.every(item => provider.calls[0].context.memories.some(memory => memory.memoryId === item.memoryId)));
+});
+
+test('mock: invalid final schemas degrade to a cited insufficient answer without accepting model fields', async t => {
+    for (const method of ['memgpt', 'ga']) await t.test(method, async () => {
+        const state = fixture();
+        state.input.method = method;
+        const provider = scriptedProvider(context => method === 'ga'
+            ? { observations: [{ text: 'malformed reflection' }], questions: [] }
+            : { action: 'read_memory', memoryIds: 'malformed retrieval' });
+        const result = await createAgentAdvice({ env, fetchImpl: provider.fetchImpl }).run(state);
+        assert.equal(result.classification, 'insufficient');
+        assert.equal(result.proposal, null);
+        assert.deepEqual(result.evidence.map(item => item.memoryId), [provider.calls[0].context.target.memoryId]);
+        assert.ok(result.trace.some(step => step.step === 'answer_unavailable'));
+    });
+});
+
 test('MemGPT actually reads selected archival memory before answering', async () => {
     const state = fixture();
     state.input.method = 'memgpt';
@@ -687,18 +735,29 @@ test('local MemGPT keeps real memory loading and replacement with compact catalo
     });
 });
 
-test('local wire rejects unknown aliases and known-but-unread evidence before producing usable advice', async t => {
+test('local wire rejects invalid final evidence and degrades invalid retrieval identifiers safely', async t => {
     for (const method of ['direct', 'ga', 'memgpt']) await t.test(method, async () => {
         const state = fixture();
         state.input.method = method;
         const provider = scriptedProvider(context => method === 'ga' ? { observations: [{ text: '不正な参照', evidenceIds: ['M999'] }], questions: [] }
             : method === 'memgpt' ? { action: 'read_memory', memoryIds: ['M999'] } : answer(context, { evidenceIds: ['M999'] }));
-        await assert.rejects(createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview' }, fetchImpl: provider.fetchImpl }).run(state), error => error.status === 502);
-        assert.equal(provider.calls.length, 1);
+        const service = createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview' }, fetchImpl: provider.fetchImpl });
+        if (method === 'direct') {
+            await assert.rejects(service.run(state), error => error.category === 'invalid_evidence');
+        } else {
+            const result = await service.run(state);
+            assert.equal(result.classification, 'insufficient');
+            assert.equal(result.proposal, null);
+            assert.ok(result.evidence.length);
+            assert.ok(result.trace.some(step => step.step === 'retrieval_unavailable' || step.step === 'reflection_unavailable'));
+        }
     });
     const state = fixture();
     addApprovedHistory(state, state.related);
     state.input.method = 'memgpt';
     const provider = scriptedProvider(context => ({ action: 'answer', answer: answer(context, { evidenceIds: [context.catalog.find(item => item.kind === 'approved').memoryId] }) }));
-    await assert.rejects(createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview' }, fetchImpl: provider.fetchImpl }).run(state), error => error.status === 502);
+    const unreadResult = await createAgentAdvice({ env: { ...env, DEPLOYMENT_PROVIDER: 'local-preview' }, fetchImpl: provider.fetchImpl }).run(state);
+    assert.equal(unreadResult.classification, 'insufficient');
+    assert.equal(unreadResult.proposal, null);
+    assert.equal(unreadResult.evidence.length, 1);
 });
