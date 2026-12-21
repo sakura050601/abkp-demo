@@ -30,3 +30,13 @@
 - [ECS task role](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/task-iam-roles.html) 授权容器中的应用代码访问 AWS 服务，应最小化到实际调用。
 - [ECS deployment circuit breaker](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/deployment-circuit-breaker.html) 可按启动/健康失败判定并自动回到最近完成的部署；实际启用情况未查证。
 - [ECS Secrets Manager 注入](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/secrets-envvar-secrets-manager.html) 仍需保护 task definition、容器环境和日志访问。
+
+## 补充：当前分支证据、Spot 与恢复范围
+
+当前发布准备分支 `sakura050601/release-prep-v2` 在 `3cad08111c5063e6299cf2f8d33b6492c171a5fc`；与 `9855f8e98f41ec8b0f7e29f420f738bcdcf4e599` 相比只有 D 文档提交。主 worktree 仍在 `39799de098d1bf830d14c4bdbc97c1270d8966de`，有应用/Docker 修改与多个未跟踪文件，不能把它们当成候选 commit。主 worktree 未提交 Dockerfile 添加了 `COPY resources/ledgers`，但 ECS-specific ignore 只放行 `resources/ledgers/README.md`；这是源码规则推断，尚无 build context 或 image inspection 结果。release worktree 的 `package-lock.json` dirty 会触发发布脚本在 Docker 之前拒绝。
+
+`.gitignore` 与已跟踪文件清单表明当前真实 ledger 文件未被 Git 跟踪；空白 `runtime.env.example` 不是 secret。未跟踪文件存在于主 worktree，所以不能宣称其全树无数据或凭据。当前 ECS task definition 和镜像 digest/revision 无本地证据，历史 README 不能作为 live AWS 状态。
+
+正式应用使用 Supabase `project_states` 等持久化业务状态；sessions 在进程内存。ledger local provider依赖显式文件目录，当前没有 ECS ledger durable mount/store 证据。Fargate Spot 可用作可中断任务容量，但需接受约两分钟中断告警及 Spot 无容量时不回退 on-demand 的行为；实际服务 strategy 未核验。只在 durable data、SIGTERM、重试幂等与人工恢复均经批准验收后考虑。
+
+发布阻塞和 owner gates 已列在 [release plan](release-plan.md) 的“当前候选基线与阻塞核对”章节；核心项是批准唯一代码 commit、审查主 worktree dirty/untracked 文件、处理锁文件、隔离 ledger/secret context、批准 ledger 持久化、读核实际 task revision/digest/capacity/network/secret/log settings，再进行单独授权的 push/deploy。旧 revision/digest 只有读取得到并记录后才能写回滚步骤；源码 health check 本身不证明 Supabase、身份授权或审批历史完整。

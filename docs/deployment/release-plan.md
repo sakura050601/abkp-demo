@@ -43,3 +43,39 @@
 ## 本次验证
 
 只进行文件与 Git 静态检查，以及 AWS 官方文档/价格页面只读研究；未执行测试脚本、Docker、GitHub、AWS、Supabase、推送或部署。AWS 当前资源状态与完整成本报价仍待资源所有者在后续批准阶段确认。
+
+## 本轮候选基线与阻塞核对
+
+### Git / publish candidate（本地证据）
+
+- 当前 release Worktree 为 `sakura050601/release-prep-v2`，HEAD `3cad08111c5063e6299cf2f8d33b6492c171a5fc`；相对集成基准 `9855f8e98f41ec8b0f7e29f420f738bcdcf4e599` 只有两个 D 文档 commit（`5a9ff92`、`3cad081`）。因此它是文档候选，不是含后续主 Worktree 本地改动的应用候选。
+- 主 Worktree（`feat/knowledge-platform-integration`）HEAD 为 `39799de098d1bf830d14c4bdbc97c1270d8966de`，且 `git status` 显示已修改 Dockerfile、ECS Dockerfile、运行环境模板和其他产品文件，并有未跟踪同步脚本、测试、schedule 模板、workflow、patch/报告等。它们没有可审阅的提交 SHA；未迁移、未暂存、未覆盖。其工作副本在 Dockerfile 中新增 `COPY resources/ledgers`，是未提交改动。
+- 现阶段没有经负责人批准的唯一应用 publish commit。若仅评审当前 release HEAD，`deploy/build-and-push.sh` 会因为其显式检查到未提交 `package-lock.json` 而在 Docker 之前退出；此锁文件修改必须由其所有者处理并进入明确候选或保持阻塞，Worker D 未改动它。
+
+### 数据、Secrets 和 Docker context
+
+- 当前已提交 `.gitignore` 忽略 `resources/ledgers/index.json`、ledger 其他内容及 `.data`；`git ls-files resources/ledgers` 只列 README。当前已提交 ECS 专用 ignore 是默认拒绝后仅 allowlist README；对应 ECS Dockerfile没有 ledger `COPY`。所以当前 committed context 规则不包含 ledger JSON，且已提交 ECS image 规则没有复制 ledger。
+- 主 Worktree 的未提交 Dockerfile 变更新增 ledger `COPY`，但其 ECS 专用 ignore 仍只重新放行 README；若仍用 `-f deploy/Dockerfile.ecs` 和根 context，静态规则显示 JSON 不在 context。不能把这一点当作已运行的 context/image 扫描证明。若 context 改为 root Dockerfile/其他 ignore 组合，规则会不同，发布前须对隔离虚构 sentinel 逐项验证。
+- Git worktree 没有跟踪真实 ledger 文件或 `.env`；当前发布模板是空值。主 Worktree 仍有大量未跟踪文件，故不能笼统声明“整个主 Worktree 无秘密/真实数据”。未读取或输出凭据，也未扫描忽略文件内容。只允许在已审阅候选与隔离 mock context 上作无敏感数据验证。
+
+### 运行数据、Spot 与恢复
+
+- 已提交 ECS Dockerfile 默认 `DEMO_MODE=false`；`server/index.js` 在正式模式要求 Supabase 配置，正式 `project_states`/成员/认证路径落在 Supabase。ECS 容器进程内 sessions 是内存状态，task 替换会让其过期/丢失；应用业务数据按 Supabase 版本控制，不应落在容器层。
+- ledger v2/local preview provider 读取配置的本机文件目录；规范要求 immutable snapshots 与 manifest 放在持久目录。现有 ECS task definition、卷挂载、ledger 存储适配均未取得，因此不能证明 ECS 能读取持久 ledger。若把 snapshots 仅放镜像或容器层，更新不独立、容器替换也不保证保存；ledger 工作副本/审批沿既有工作空间规则，不能靠回滚旧镜像恢复数据。新旧 ledger 与审批记录需单独核对/恢复。
+- ECS/Fargate Spot 技术上可运行可中断容忍的服务任务；官方文档说明中断预警约 2 分钟，Spot 无容量时不会自动转成按需 Fargate，单任务服务可能在替代容量到来前中断。当前无 service capacity-provider strategy 证据。若以后使用 Spot，只能在负责人批准且应用对 SIGTERM/无状态重试、Supabase durable writes 和 ledger 不写临时层的设计验收后考虑；不能将中断后重发未知结果的 AI/同步请求视为无成本。
+
+### Prior deployment evidence and exact release blockers
+
+- 当前仓库和已检查 Worktree 没有可确认的既有 ECR image digest、已部署 task definition revision 或 service 状态。过往 `deploy/README.zh-CN.md` 的历史描述不构成当前 AWS 证据；本次没有 AWS API/控制台访问，不能断言服务、仓库、tag immutability、Spot、回滚开关或网络配置现状。
+- 阻塞：选定并提交完整应用候选；处理 lockfile dirty；单独审查主 Worktree 未提交/未跟踪改动，尤其任何 Docker ledger COPY、schedule/workflow、sync-and-deploy 与 patch；确认批准的 build context/image 纯代码边界；确认实际 task definition/service、旧 revision/digest、capacity provider、VPC、secrets、Supabase 出站和 CloudWatch 设置；批准 ledger persistent store/备份恢复；核验 tag immutability 与任务回滚机制。
+- 发布后的健康门槛分层：Docker `HEALTHCHECK` 调 `/api/health` 只验证端点响应。另需 service/ALB target healthy、部署稳定、`/api/config` 显示生产模式、未授权 state 请求拒绝、批准的测试用户认证、Supabase 状态读写/版本 CAS、项目授权、工作副本及审批历史持久化人工验收。失败即停止流量扩大，记录旧 task definition 和 image digest，恢复已批准旧 revision 并确认服务稳定；不要覆盖/回滚 ledger 原始版本或 Supabase 历史。
+
+### 负责人明确批准门
+
+1. **代码候选/发布范围：**确认唯一 commit、目标仓库/分支、准确文件清单、锁文件归属与构建平台；审查上面主 Worktree未提交和未跟踪内容，决定逐文件纳入或排除。
+2. **数据安全：**批准是否由 ECS 读取 ledger、持久存储、目录权限、KMS/IAM、备份/恢复负责人；真实正文不得随镜像或发送模型。
+3. **云目标与容量：**获批操作者只读核对 AWS 账号/区域、目标 service/task definition、现有 revision/digest、VPC/入口、execution/task role、Spot/on-demand strategy、ECR tag immutability 与日志/secret 引用；此后仍需当次批准 push/deploy 写入。
+4. **运行和恢复：**批准 TLS/域名、Supabase 连接、Secrets、日志字段/保留/告警、健康门槛、人工验收账号、rollback owner 与旧 revision 恢复步骤。
+5. **计划：**另行批准唯一 Orca Automation 的 owner、时区、单例锁/重试/告警与数据目录；在那之前不得启用 schedule 或其他定时入口。
+
+以上是静态证据与待批准项；未执行 build、mock、网络、AWS/GitHub、ECR/ECS、数据库或发布动作。
