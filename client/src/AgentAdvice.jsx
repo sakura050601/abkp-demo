@@ -354,7 +354,7 @@ export default function AgentAdvice({
       {methods.filter((method) => runs[method.id]).map((method) => {
         const run = runs[method.id];
         return <article key={method.id} className={`agent-result ${run && previewMethod === method.id ? "selected" : ""}`} aria-label={`${methodLabel(method.id)}の結果`}>
-          <div className="agent-result-title"><h5>{methodLabel(method.id)}</h5>{run?.status === "completed" && <span>{JUDGMENTS[run.result.classification] || "確認が必要"}</span>}</div>
+          {run?.status !== "completed" && <div className="agent-result-title"><h5>{methodLabel(method.id)}</h5></div>}
           {run?.status === "queued" && <p role="status">実行待ち</p>}
           {run?.status === "pending" && <p role="status">作成中…（{Math.max(0, (clockNow - (run.startedAt || clockNow)) / 1000).toFixed(1)}秒）</p>}
           {run?.status === "cancelled" && <p>中止しました。</p>}
@@ -363,13 +363,15 @@ export default function AgentAdvice({
             <p className="agent-result-retained">前回の成功結果を保持中：{run.result.summary}</p>
             <div className="agent-result-actions"><button type="button" className="text-button" aria-pressed={previewMethod === method.id} onClick={() => updatePreviewMethod(method.id)}>{methodLabel(method.id)}の前回結果を見る</button></div>
           </>}
-          {run?.status === "completed" && <>
-            <p className="agent-result-summary">{run.result.summary}</p>
-            {comparison && !run.result.proposal && <p className="agent-no-proposal">本文の修正案はありません。判断と確認事項を参照してください。</p>}
-            {run.inputKey !== inputKey && <p className="agent-result-outdated">変更前の条件で作成した参考案です。</p>}
+          {run?.status === "completed" && <button type="button" className="agent-result-button" aria-label={`${methodLabel(method.id)}の詳細・変更案を見る`} aria-pressed={previewMethod === method.id} onClick={() => updatePreviewMethod(method.id)}>
+            <span className="agent-result-title"><span className="agent-result-method">{methodLabel(method.id)}</span><span>{JUDGMENTS[run.result.classification] || "確認が必要"}</span></span>
+            <span className="agent-result-summary">{run.result.summary}</span>
+            {comparison && !run.result.proposal && <span className="agent-no-proposal">本文の修正案はありません。判断と確認事項を参照してください。</span>}
+            {run.inputKey !== inputKey && <span className="agent-result-outdated">変更前の条件で作成した参考案です。</span>}
             {Number.isFinite(run.elapsedMs) && <small className="agent-elapsed">今回の処理時間：{(run.elapsedMs / 1000).toFixed(1)}秒</small>}
-            <div className="agent-result-actions"><button type="button" className="text-button" aria-pressed={previewMethod === method.id} onClick={() => updatePreviewMethod(method.id)}>{methodLabel(method.id)}の詳細・変更案を見る</button>{run.result.cacheHit && <small>同条件の結果を再表示</small>}</div>
-          </>}
+            <span className="agent-result-hint">詳細・変更案を表示</span>
+            {run.result.cacheHit && <small>同条件の結果を再表示</small>}
+          </button>}
           {run?.status === "error" && <button type="button" className="text-button agent-retry" disabled={busy || generating || !enabled || generationDisabled} onClick={() => generate(method.id)}>この方式を再試行</button>}
         </article>;
       })}

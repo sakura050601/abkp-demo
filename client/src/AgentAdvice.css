@@ -43,6 +43,13 @@
 .agent-results { display: grid; gap: 6px; margin-top: 12px; }
 .agent-result { padding: 9px 11px; border: 1px solid #d9e4e2; border-radius: 6px; background: #fff; }
 .agent-result.selected { border-color: #4e918a; box-shadow: inset 3px 0 #4e918a; }
+.agent-result-button { display: grid; width: calc(100% + 22px); gap: 5px; margin: -9px -11px; padding: 9px 11px; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.agent-result-button:hover { color: #1f5f58; background: #f7fbfa; }
+.agent-result-button:focus-visible { outline: 2px solid #267e79; outline-offset: 4px; border-radius: 3px; }
+.agent-result-button .agent-result-title { margin-bottom: 1px; }
+.agent-result-button .agent-result-method { font-size: 13px; font-weight: 700; }
+.agent-result-button .agent-result-summary { margin: 0; }
+.agent-result-button .agent-result-hint { color: #267e79; font-size: 10px; }
 .agent-result-title { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; justify-content: space-between; }
 .agent-result-title h5 { font-size: 13px; }
 .agent-result-title span { padding: 2px 6px; border-radius: 4px; background: #eef3f5; font-size: 10px; }
