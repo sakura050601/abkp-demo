@@ -2,16 +2,36 @@
 
 状态：仅架构与成本规划，不包含实现、AWS 调用、模型开通或供应商批准。ABKP 基础 ledger 同步、版本浏览、修正和审批不依赖 AI；AI 只能给人工复核建议，不能改原始 ledger 或形成审批结果。真实 ledger 正文未获批准前不得发送外部模型。
 
+## 月度成本情景：Bedrock 东京按需调用
+
+**价格核对日期：2026-12-21。** AWS Bedrock 价目表当前将 Kimi K2 Thinking 的东京列价为每 1M input tokens **$0.73**、每 1M output tokens **$3.03**；该模型在东京可用性由价目区域列表确认。此处选用它作为可复算的 Tokio-listed 例子，不代表 ABKP 已选型或已确认日语设计知识准确度。Bedrock Claude Haiku 4.5 的 model card 显示东京 `bedrock-runtime` 支持 Japan Geo profile、无 in-region runtime；没有在公开 AWS 价目页核实到对应 Haiku 东京单价，因此不拿它计算。
+
+**代码调用结构（源码事实）：** Direct 为 1 次调用；MemGPT 每轮一次 action/read 调用、最多 2 轮，若未提前回答则再调用 final，预算上限 3 次；GA 一次 reflection + 一次 final，reflection schema 无效时可能再调用一次 repair，因此通常 2 次、异常修复路径 3 次。GA 本地排名不调用模型。代码为各 stage 设置 output token 上限/模式限制，但没有固定 input-token 数或固定平均 output-token 数；因此下表的 tokens 是估算模型，不是从当前运行 telemetry 得出的承诺。
+
+预算假设（每分析一次）：Direct 8,000 input / 1,200 output；MemGPT 三个阶段预算为 action/read-1 3,000 / 100、action/read-2 10,000 / 100、final 10,000 / 900，合计 3 calls、23,000 / 1,100；GA reflection 9,000 / 400 加 final 10,000 / 1,000，合计常见 2 calls、19,000 / 1,400。All-three 是三个方法各执行一次：6 常见 calls、50,000 / 3,700 tokens；若 GA schema repair 触发，则最多 7 calls，另加 repair 的实际 input/output tokens（下列费用未计 repair）。这些 prompt/token 预算取自发布估算假设；生产决策应以 provider usage 计数校准。30 天/月，不计 cache、失败重试、税费或折扣。公式：`USD = analyses/day × 30 × (input_tokens × 0.73 + output_tokens × 3.03) / 1,000,000`。
+
+JPY 按日本银行 2026-12-18 17:00 JST USD/JPY 买卖中间价区间 161.13–161.15 的中点 **¥161.14 / $1** 换算；取值日是最近发布的工作日。数字四舍五入到美分及日元整数。
+
+| 分析/天 | Direct calls/分析 | Direct tokens/分析 (in/out) | Direct 月 tokens (in/out) | USD/月 | JPY/月 | All-three calls/分析 | All-three tokens/分析 (in/out) | All-three 月 tokens (in/out) | USD/月 | JPY/月 |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10 | 1 | 8,000 / 1,200 | 2.4M / 0.36M | $2.84 | ¥458 | 6 typical | 50,000 / 3,700 | 15M / 1.11M | $14.31 | ¥2,306 |
+| 50 | 1 | 8,000 / 1,200 | 12M / 1.8M | $14.21 | ¥2,290 | 6 typical | 50,000 / 3,700 | 75M / 5.55M | $71.57 | ¥11,532 |
+| 100 | 1 | 8,000 / 1,200 | 24M / 3.6M | $28.43 | ¥4,581 | 6 typical | 50,000 / 3,700 | 150M / 11.1M | $143.13 | ¥23,064 |
+
+### 固定/外围费用（不含在上表）
+
+- **PrivateLink interface endpoint：** 按 endpoint ENI × AZ 数 × 730 小时/月 × Tokyo 当前每 AZ-hour 价 + GB data processing 计费。此任务没有核验东京当日单价、现有 endpoint 或流量，故金额记为未知；若要给情景，可在后续批准前从 [AWS PrivateLink pricing](https://aws.amazon.com/privatelink/pricing/) 录入实际 Region 费率。Bedrock runtime、Secrets Manager、CloudWatch Logs endpoint 如都需要私网访问，应分别计数，不假定已经存在。
+- **Bedrock invocation content logging：** 设计默认关闭；因此本文该项估算为 $0 增量。CloudTrail / 应用日志的事件量、CloudWatch ingestion/storage/retention 单价及预算尚未确认，成本为未知且独立于模型 token 费用。
+- **ECS/Fargate、ALB、NAT、Supabase、互联网/跨 AZ 数据传输、存储与备份：** 非 AI inference 固定运行费，不在表内；不得将其误算为 $0。
+
 ## 方案比较
 
-| 方案 | 适用条件与数据路径 | 成本规划（非报价） | 当前建议 |
+| 方案 | 适用条件与数据路径 | 成本规划 | 当前建议 |
 |---|---|---|---|
-| A. Amazon Bedrock 托管推理 | ECS 后端在已有批准网络中以 task role 调用 Bedrock Runtime；仅发送经授权、最小化的当前记录与必要证据。日本区域模型/推理 profile 按具体模型核对。 | 按模型输入/输出每百万 token 单价分别计费。示例假设每次 10k input + 1k output、每天 10–100 次、30 天，则月用量 3.3M–33M input 与 0.33M–3.3M output tokens；月费用 = 各 token 数 × 当前东京价格。另加 endpoint、日志、网络、重试费用。需在批准前用 AWS 定价页核实具体模型当前价格。 | 最少运维负担，优先评估；真实数据处理需数据负责人批准。日本 profile 可能跨东京/大阪，不等同单 AZ/单 Region。 |
-| B. EC2 自托管 CPU/GPU | ECS/应用通过私有服务端点连接公司 VPC 内推理节点；模型权重、磁盘、补丁、扩缩、监控由公司负责。GPU SKU 和模型未定，需先测吞吐与内存。 | 规划式比较：常驻 CPU 小节点按约 $0.05–$0.30/小时假设，即 730 小时约 $37–$219/月；GPU 按 $0.7–$3/小时假设，即约 $511–$2,190/月。以上仅用于预算量级，不是东京报价；还需 EBS、网络、负载均衡、日志、备份、运维。SKU、区域容量和折扣需计算器核验。 | 只有数据不得离开公司批准边界且有运维能力时再评估。GPU 现货/Spot 中断会丢失在途请求。 |
-| C. 公司内部推理服务 | ECS 后端走公司网络到内部 gateway；需确认 endpoint、认证、租户隔离、可用性、数据驻留、供应商子处理方和日志政策。 | 合同/内部 chargeback、网络、SRE、容量及支持成本未知；取得内部报价后才能比较。 | 需公司服务 owner 与数据治理负责人书面批准。 |
-| D. AI-disabled ECS | 不配置 AI provider，不做模型请求；保留现有手动流程与核心 ledger 功能。 | 增量推理与推理网络成本为 $0；ECS、Supabase、入口与日志等既有应用成本继续存在。 | 当前安全默认值。 |
-
-数字是情景输入，不代表 AWS/公司资源已存在。Bedrock 费用按实际模型、区域/profile、缓存、重试和合同价变化；EC2 费用按 SKU、操作系统、按需/承诺/Spot、区域和运行时变化。比较前记录实际吞吐、上下文大小、延迟、并发与日调用量；不得用假设代替测量。
+| A. Amazon Bedrock 托管推理 | ECS 后端以 task role 调用 Bedrock Runtime；仅发送经授权、最小化的当前记录与必要证据。东京 Kimi K2 Thinking 是上述公开价格示例；其它模型价格和路由要另查。 | 上表为 tokyo-listed Kimi K2 Thinking token 情景。PrivateLink、CloudWatch、流量及重试另计。 | 托管运维较少，但模型和真实数据处理需单独批准与日语合成评测。 |
+| B. EC2 自托管 CPU/GPU | VPC 内推理节点；模型权重、磁盘、补丁、扩缩与监控由公司负责。 | SKU 未定，按需费用公式为 `instance hourly price × running hours`，另加 EBS、网络、日志和运维。先以东京 EC2 计算器报价和吞吐实测，不沿用无 SKU 的价格猜测。 | 仅在数据边界和运维能力满足时评估。 |
+| C. 公司内部推理服务 | ECS 后端经公司网络到内部 gateway；需确认租户隔离、可用性、驻留、子处理方和日志政策。 | 合同/chargeback、网络与支持成本未提供，保持未知。 | 需公司服务 owner 与数据治理批准。 |
+| D. AI-disabled ECS | 不配置 provider、不调用模型，保留现有人工流程。 | 增量推理和推理网络费用为 $0；既有 ECS、Supabase、入口和日志费用仍发生。 | 当前安全默认值。 |
 
 ## 数据流、安全与控制
 
@@ -25,7 +45,7 @@
 
 ## 日文能力与地理限制
 
-Bedrock 模型选择必须以 AWS 当前 model card 与 Regional availability 表为准，并用虚构日文设计知识做准确度、证据引用、拒答、prompt injection 与项目边界评估。日语输入输出支持不代表能可靠理解 ABKP 特有术语，也不替代负责人验收。东京的具体 model/profile、价格、配额和目的地区域在本任务中未通过账户查询核验；不要推断所有模型都支持东京 in-region。AWS 文档显示模型支持矩阵按 endpoint/profile 划分，Japan 地理 profile 会限制在 Japan geography，但可能路由到东京/大阪。
+Bedrock 模型选择必须以 AWS 当前 model card 与 Regional availability 表为准，并用虚构日文设计知识做准确度、证据引用、拒答、prompt injection 与项目边界评估。日语输入输出支持不代表能可靠理解 ABKP 特有术语，也不替代负责人验收。东京 Kimi K2 Thinking 的公开列价及 Haiku 4.5 的公开 Japan Geo profile 可用性已按上文页面核对；账户级 model access、配额与路由仍未查询。不要推断所有模型都支持东京 in-region。AWS 文档显示模型支持矩阵按 endpoint/profile 划分，Japan 地理 profile 会限制在 Japan geography，但可能路由到东京/大阪。
 
 ## 审批项
 
@@ -36,7 +56,9 @@ Bedrock 模型选择必须以 AWS 当前 model card 与 Regional availability �
 
 ## 官方参考
 
-- [Amazon Bedrock pricing](https://aws.amazon.com/bedrock/pricing/)
+- [Amazon Bedrock pricing](https://aws.amazon.com/bedrock/pricing/) (Tokyo Kimi K2 Thinking rates checked 2026-12-21)
+- [Claude Haiku 4.5 model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-haiku-4-5.html) (endpoint/profile facts checked 2026-12-21)
+- [Bank of Japan Foreign Exchange Rates, Dec. 18, 2026](https://www.boj.or.jp/en/statistics/market/forex/fxdaily/fxlist/fx261218.pdf) (17:00 JST midpoint used: USD 1 = JPY 161.14)
 - [Bedrock model and Region compatibility](https://docs.aws.amazon.com/bedrock/latest/userguide/models-region-compatibility.html)
 - [Inference profile supported Regions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-profiles-support.html)
 - [Bedrock data protection](https://docs.aws.amazon.com/bedrock/latest/userguide/data-protection.html)
