@@ -130,6 +130,7 @@ export default function AgentAdvice({
   const runsRef = useRef(adviceState?.runs || {});
   const [previewMethod, setPreviewMethod] = useState(() => adviceState?.previewMethod ?? (comparison ? null : "direct"));
   const [generating, setGenerating] = useState(false);
+  const [clockNow, setClockNow] = useState(() => Date.now());
   const [adoptedRunId, setAdoptedRunId] = useState(adviceState?.adoptedRunId || null);
   const active = useRef({ sequence: 0, controller: null });
   const mounted = useRef(true);
@@ -180,6 +181,12 @@ export default function AgentAdvice({
   }, []);
 
   useEffect(() => {
+    if (!generating) return undefined;
+    const timer = setInterval(() => setClockNow(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [generating]);
+
+  useEffect(() => {
     const controller = new AbortController();
     let current = true;
     setConfig(null);
@@ -219,11 +226,12 @@ export default function AgentAdvice({
     updatePreviewMethod(comparison ? (onlyMethod ? previewMethod : null) : ids[0]);
     const serial = config.executionMode === "serial";
     const requestTimeout = Number.isFinite(config.requestTimeoutMs) ? Math.min(365000, Math.max(95000, config.requestTimeoutMs)) : 95000;
-    updateRuns((previous) => ({ ...previous, ...Object.fromEntries(ids.map((method) => [method, { status: serial ? "queued" : "pending", inputKey: snapshotKey }])) }));
+    updateRuns((previous) => ({ ...previous, ...Object.fromEntries(ids.map((method) => [method, { ...previous[method], status: serial ? "queued" : "pending", inputKey: snapshotKey, startedAt: null }])) }));
     const isCurrent = () => mounted.current && active.current.sequence === sequence && !controller.signal.aborted;
     const runMethod = async (method) => {
       if (!isCurrent()) return;
-      updateRuns(previous => ({ ...previous, [method]: { status: "pending", inputKey: snapshotKey } }));
+      const startedAt = Date.now();
+      updateRuns(previous => ({ ...previous, [method]: { ...previous[method], status: "pending", inputKey: snapshotKey, startedAt } }));
       try {
         const result = await request("/agent-advice", {
           method: "POST",
@@ -246,13 +254,13 @@ export default function AgentAdvice({
         if (!result || result.method !== method || typeof result.summary !== "string" || result.baseVersion !== card.version) throw new Error("参考案の応答形式を確認できませんでした。再実行してください。");
         setConnected(true);
         setConnectionFailure(null);
-        updateRuns((previous) => ({ ...previous, [method]: { status: "completed", result, inputKey: snapshotKey } }));
+        updateRuns((previous) => ({ ...previous, [method]: { status: "completed", result, inputKey: snapshotKey, startedAt, elapsedMs: Date.now() - startedAt } }));
       } catch (error) {
         if (!isCurrent()) return;
         const failure = safeRunError(error);
         setConnectionFailure(failure);
         if (failure.label === "モデルに接続できません") setConnected(false);
-        updateRuns((previous) => ({ ...previous, [method]: { status: "error", error: failure.error, inputKey: snapshotKey } }));
+        updateRuns((previous) => ({ ...previous, [method]: { ...previous[method], status: "error", error: failure.error, inputKey: snapshotKey, startedAt, elapsedMs: Date.now() - startedAt } }));
       }
     };
     if (serial) {
@@ -345,13 +353,18 @@ export default function AgentAdvice({
         return <article key={method.id} className={`agent-result ${run && previewMethod === method.id ? "selected" : ""}`} aria-label={`${methodLabel(method.id)}の結果`}>
           <div className="agent-result-title"><h5>{methodLabel(method.id)}</h5>{run?.status === "completed" && <span>{JUDGMENTS[run.result.classification] || "確認が必要"}</span>}</div>
           {run?.status === "queued" && <p role="status">実行待ち</p>}
-          {run?.status === "pending" && <p role="status">作成中…</p>}
+          {run?.status === "pending" && <p role="status">作成中…（{Math.max(0, (clockNow - (run.startedAt || clockNow)) / 1000).toFixed(1)}秒）</p>}
           {run?.status === "cancelled" && <p>中止しました。</p>}
           {run?.status === "error" && <p className="agent-error" role="alert">{run.error}</p>}
+          {run?.status !== "completed" && run?.result && <>
+            <p className="agent-result-retained">前回の成功結果を保持中：{run.result.summary}</p>
+            <div className="agent-result-actions"><button type="button" className="text-button" aria-pressed={previewMethod === method.id} onClick={() => updatePreviewMethod(method.id)}>{methodLabel(method.id)}の前回結果を見る</button></div>
+          </>}
           {run?.status === "completed" && <>
             <p className="agent-result-summary">{run.result.summary}</p>
             {comparison && !run.result.proposal && <p className="agent-no-proposal">本文の修正案はありません。判断と確認事項を参照してください。</p>}
             {run.inputKey !== inputKey && <p className="agent-result-outdated">変更前の条件で作成した参考案です。</p>}
+            {Number.isFinite(run.elapsedMs) && <small className="agent-elapsed">今回の処理時間：{(run.elapsedMs / 1000).toFixed(1)}秒</small>}
             <div className="agent-result-actions"><button type="button" className="text-button" aria-pressed={previewMethod === method.id} onClick={() => updatePreviewMethod(method.id)}>{methodLabel(method.id)}の詳細・変更案を見る</button>{run.result.cacheHit && <small>同条件の結果を再表示</small>}</div>
           </>}
           {run?.status === "error" && <button type="button" className="text-button agent-retry" disabled={busy || generating || !enabled || generationDisabled} onClick={() => generate(method.id)}>この方式を再試行</button>}

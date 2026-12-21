@@ -56,6 +56,8 @@
 .agent-result-actions { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px; align-items: center; margin-top: 6px; }
 .agent-result-actions .text-button { padding: 2px 0; }
 .agent-result .agent-result-summary { margin-top: 4px; color: #536d72; }
+.agent-result .agent-result-retained { padding: 6px 8px; border-left: 2px solid #91b8aa; background: #f4f8f6; color: #536d72; }
+.agent-result .agent-elapsed { display: block; margin-top: 5px; color: #71868b; font-size: 10px; }
 .agent-result .agent-retry { margin-top: 6px; color: #9e4634; }
 .agent-result-actions small { font-size: 10px; color: #76898e; }
 .agent-selected-preview { margin-top: 16px; padding-top: 15px; border-top: 1px solid #d2e1de; }

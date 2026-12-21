@@ -150,7 +150,12 @@ test("compact comparison UI serializes methods, cancels queued work, and preserv
   await expect(adopt).toBeDisabled();
   await expect(page.getByText("入力や比較対象が変わりました。現在の入力で再生成すると、参考案を反映できます。", { exact: true })).toBeVisible();
   memgptUnavailable = false;
+  const retainedDirect = pauseNextMethod('direct');
   await generate.click();
+  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText("作成中…");
+  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText("前回の成功結果を保持中：対象条件を追記する案です");
+  await expect(page.getByRole("article", { name: "直接比較の結果" })).toContainText(/秒/);
+  retainedDirect.resume();
   await expect(generate).toBeEnabled();
   await expect(comparison.locator('.agent-selected-preview')).toHaveCount(0);
   await page.getByRole("button", { name: "直接比較の詳細・変更案を見る", exact: true }).click();
