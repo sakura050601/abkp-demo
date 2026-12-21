@@ -1,0 +1,38 @@
+{
+  "request": {
+    "requestId": "req-fixture-bracket-001",
+    "projectId": "fictional-project-cobalt",
+    "drawingType": "part",
+    "partName": "Fixture Bracket Sample",
+    "dimensions": { "length": 82, "width": 36, "thickness": 4.5, "holePitch": 24 },
+    "units": "mm",
+    "material": "Fictional Alloy Z",
+    "tolerances": { "length": 0.2, "holePitch": 0.1 },
+    "constraints": ["Two holes share a centerline", "Keep edges rounded"],
+    "referenceKnowledgeIds": ["fixture-knowledge-017"],
+    "ledgerVersion": "fictional-ledger-v3",
+    "outputFormat": "step",
+    "requestedBy": "fictional-user-sora",
+    "approvalStatus": "approved",
+    "dispatchConfirmationStatus": "confirmed",
+    "executionStatus": "succeeded",
+    "resultReference": "mock-result://fictional-project-cobalt/result-001"
+  },
+  "events": [
+    { "type": "submitted", "by": "fictional-user-sora", "at": "2026-12-21T01:00:00.000Z" },
+    { "type": "approved-awaiting-dispatch-confirmation", "by": "fictional-approver-ken", "at": "2026-12-21T01:01:00.000Z" },
+    { "type": "dispatch-confirmed-local-mock-queue-only", "by": "fictional-dispatcher-yui", "at": "2026-12-21T01:02:00.000Z" },
+    { "type": "mock-job-succeeded", "by": "synthetic-catia-adapter", "at": "2026-12-21T01:03:00.000Z" }
+  ],
+  "job": {
+    "jobId": "job-fixture-bracket-001",
+    "requestId": "req-fixture-bracket-001",
+    "status": "succeeded",
+    "createdAt": "2026-12-21T01:02:00.000Z",
+    "result": {
+      "resultReference": "mock-result://fictional-project-cobalt/result-001",
+      "mediaType": "application/octet-stream",
+      "fictional": true
+    }
+  }
+}

@@ -1,0 +1,122 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "ABKP Teams-CATIA local mock API",
+    "version": "0.2.0",
+    "description": "Loopback-only synthetic prototype. It implements no Teams, Graph, webhook, or CATIA connectivity and is not a production security or authorization boundary."
+  },
+  "servers": [{ "url": "http://127.0.0.1:4317", "description": "Local synthetic mock only" }],
+  "paths": {
+    "/health": {
+      "get": {
+        "operationId": "health",
+        "responses": {
+          "200": { "description": "Confirms local mock mode and disabled adapters.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" } } } }
+        }
+      }
+    },
+    "/requests": {
+      "post": {
+        "operationId": "submitSyntheticRequest",
+        "summary": "Store a synthetic request for mock approval",
+        "description": "Requires Idempotency-Key. A new request must have pending_approval, not_requested dispatch confirmation, awaiting_approval execution status, and a null resultReference.",
+        "parameters": [{ "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "./request.schema.json" } } } },
+        "responses": {
+          "201": { "description": "Request stored in memory.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RequestEnvelope" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "409": { "$ref": "#/components/responses/Conflict" },
+          "413": { "$ref": "#/components/responses/TooLarge" }
+        }
+      }
+    },
+    "/requests/{requestId}": {
+      "get": {
+        "operationId": "getSyntheticRequest",
+        "parameters": [{ "$ref": "#/components/parameters/RequestId" }],
+        "responses": {
+          "200": { "description": "Current mock request state and event list.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RequestEnvelope" } } } },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/requests/{requestId}/approval": {
+      "post": {
+        "operationId": "recordSyntheticApprovalDecision",
+        "parameters": [{ "$ref": "#/components/parameters/RequestId" }, { "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ApprovalDecision" } } } },
+        "responses": {
+          "200": { "description": "Approval/rejection recorded by the mock; approval moves to awaiting_dispatch_confirmation.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RequestEnvelope" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/requests/{requestId}/dispatch-confirmation": {
+      "post": {
+        "operationId": "confirmSyntheticDispatch",
+        "summary": "Record the explicit human dispatch confirmation",
+        "description": "This is a separate human action after approval. confirm=true only enqueues an in-memory mock job; it never calls CATIA or Teams. A decline ends the request as cancelled.",
+        "parameters": [{ "$ref": "#/components/parameters/RequestId" }, { "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/DispatchConfirmation" } } } },
+        "responses": {
+          "202": { "description": "Human confirmed; local mock job is queued only.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RequestEnvelope" } } } },
+          "200": { "description": "Human declined dispatch.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RequestEnvelope" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    },
+    "/jobs/{jobId}": {
+      "get": {
+        "operationId": "getSyntheticJob",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }],
+        "responses": {
+          "200": { "description": "Current in-memory mock job.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Job" } } } },
+          "404": { "$ref": "#/components/responses/NotFound" }
+        }
+      }
+    },
+    "/jobs/{jobId}/mock-result": {
+      "post": {
+        "operationId": "injectSyntheticMockResult",
+        "summary": "Complete a mock job using a fictional result or error",
+        "description": "Local test hook only. It is not an adapter callback and does not generate or retrieve CAD data.",
+        "parameters": [{ "$ref": "#/components/parameters/JobId" }, { "$ref": "#/components/parameters/IdempotencyKey" }],
+        "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/MockResultInput" } } } },
+        "responses": {
+          "200": { "description": "Mock job reached a terminal state.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RequestEnvelope" } } } },
+          "400": { "$ref": "#/components/responses/BadRequest" },
+          "404": { "$ref": "#/components/responses/NotFound" },
+          "409": { "$ref": "#/components/responses/Conflict" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "IdempotencyKey": { "name": "Idempotency-Key", "in": "header", "required": true, "description": "8–100 ASCII letters, digits, period, underscore, colon, or hyphen. Scoped to method and path. Same key/body replays the original response; same key/different canonical JSON returns 409. In-memory only and lost on restart.", "schema": { "type": "string", "minLength": 8, "maxLength": 100, "pattern": "^[A-Za-z0-9._:-]+$" } },
+      "RequestId": { "name": "requestId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^req-[a-z0-9-]{3,60}$" } },
+      "JobId": { "name": "jobId", "in": "path", "required": true, "schema": { "type": "string", "pattern": "^job-[a-z0-9-]{3,60}$" } }
+    },
+    "schemas": {
+      "Health": { "type": "object", "additionalProperties": false, "required": ["status", "mode", "teamsAdapter", "catiaAdapter"], "properties": { "status": { "const": "ok" }, "mode": { "const": "synthetic-local-mock" }, "teamsAdapter": { "const": "disabled" }, "catiaAdapter": { "const": "disabled" } } },
+      "ApprovalDecision": { "type": "object", "additionalProperties": false, "required": ["decision", "actorId"], "properties": { "decision": { "enum": ["approve", "reject"] }, "actorId": { "type": "string", "pattern": "^fictional-approver-[a-z0-9-]+$" } } },
+      "DispatchConfirmation": { "type": "object", "additionalProperties": false, "required": ["confirm", "actorId"], "properties": { "confirm": { "type": "boolean" }, "actorId": { "type": "string", "pattern": "^fictional-dispatcher-[a-z0-9-]+$" } } },
+      "MockResultInput": { "oneOf": [{ "type": "object", "additionalProperties": false, "required": ["outcome", "resultReference"], "properties": { "outcome": { "const": "succeeded" }, "resultReference": { "type": "string", "pattern": "^mock-result://[a-z0-9-]+/[a-z0-9-]+$" } } }, { "type": "object", "additionalProperties": false, "required": ["outcome", "errorCode"], "properties": { "outcome": { "const": "failed" }, "errorCode": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{2,39}$" } } }] },
+      "Event": { "type": "object", "additionalProperties": false, "required": ["type", "by", "at"], "properties": { "type": { "type": "string" }, "by": { "type": "string" }, "at": { "type": "string", "format": "date-time" } } },
+      "JobResult": { "oneOf": [{ "type": "object", "additionalProperties": false, "required": ["resultReference", "mediaType", "fictional"], "properties": { "resultReference": { "type": "string", "pattern": "^mock-result://[a-z0-9-]+/[a-z0-9-]+$" }, "mediaType": { "const": "application/octet-stream" }, "fictional": { "const": true } } }, { "type": "object", "additionalProperties": false, "required": ["errorCode"], "properties": { "errorCode": { "type": "string", "pattern": "^[A-Z][A-Z0-9_]{2,39}$" } } }] },
+      "Job": { "type": "object", "additionalProperties": false, "required": ["jobId", "requestId", "status", "createdAt", "result"], "properties": { "jobId": { "type": "string" }, "requestId": { "type": "string" }, "status": { "enum": ["queued", "succeeded", "failed"] }, "createdAt": { "type": "string", "format": "date-time" }, "result": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/JobResult" }] } } },
+      "RequestEnvelope": { "type": "object", "additionalProperties": false, "required": ["request", "events", "job"], "properties": { "request": { "$ref": "./request.schema.json" }, "events": { "type": "array", "items": { "$ref": "#/components/schemas/Event" } }, "job": { "oneOf": [{ "type": "null" }, { "$ref": "#/components/schemas/Job" }] }, "idempotentReplay": { "type": "boolean" } } },
+      "Error": { "type": "object", "additionalProperties": false, "required": ["error"], "properties": { "error": { "type": "object", "required": ["code", "message"], "properties": { "code": { "type": "string" }, "message": { "type": "string" } } } } }
+    },
+    "responses": {
+      "BadRequest": { "description": "Invalid JSON, missing key, or malformed command.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "Conflict": { "description": "Invalid state transition or idempotency conflict.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "NotFound": { "description": "Request or job does not exist in this process.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } },
+      "TooLarge": { "description": "JSON body exceeded the local 64 KiB transport guard.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Error" } } } }
+    }
+  }
+}

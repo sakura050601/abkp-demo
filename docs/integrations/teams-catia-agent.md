@@ -1,10 +1,10 @@
 # Teams ↔ CATIA Agent 连携调查（草案）
 
-状态：公开资料研究与本地合成数据 mock。尚未联系 Teams 或 CATIA Agent；本文中的 CATIA Agent 能力和接口全部是**未确认假设**，不构成产品或权限决定。
+状态：公开资料研究与本地合成数据 mock。Teams adapter 与 CATIA adapter 均未实现且保持 disabled；没有发起公司权限申请、Teams app 安装、webhook 创建或 CAD 调用。尚未联系 Teams 或 CATIA Agent；本文中的 CATIA Agent 能力和接口全部是**未确认假设**，不构成产品或权限决定。任何真实 adapter 都须等待公司授权、CATIA 对接方授权和接口确认。
 
 ## 调查结论
 
-建议先把 Teams 当作用户交互和通知入口，把 ABKP 服务端作为请求记录、授权、审批、状态机和结果引用的权威端。第一阶段采用“用户提交结构化请求 → ABKP 服务端验证并保存草稿 → 现有授权角色人工审批 → 执行状态由已确认的 CATIA Agent 适配器回报 → Teams 只显示状态/安全引用”的边界。不要把 Teams 消息或卡片回调视为审批凭证，也不要把卡片中的 `projectId` 当授权依据。
+建议先把 Teams 当作用户交互和通知入口，把 ABKP 服务端作为请求记录、授权、审批、状态机和结果引用的权威端。候选流程为“用户提交结构化请求 → ABKP 服务端验证并保存草稿 → 现有授权角色人工审批 → 人工再次确认是否派发 → 已批准且确认的工作才交给未来获批的 CATIA 适配器 → Teams 只显示状态/安全引用”。不要把 Teams 消息或卡片回调视为审批凭证，也不要把卡片中的 `projectId` 当授权依据。Mock 中的 dispatcher 身份只是虚构演示字段；正式允许哪些角色执行最后确认，仍须由负责人确定且不得替代既有审批路由。
 
 Teams Agent/Bot 与 CATIA Agent 是否能互发活动、CATIA Agent 是否有可调用 API、是否接受 CAD 参数、返回物格式、运行位置、身份模型、超时/取消语义均未知。公开 Microsoft 文档明确指出 Teams 不会把其他 agent/bot（包括 Workflows/Power Automate bot）编写的消息投递给当前 agent，即使配置 RSC；因此不能依赖 bot-to-bot 对话作为集成总线。用户或服务端的显式转交通道需要另行确认。
 
@@ -38,9 +38,60 @@ Teams Agent/Bot 与 CATIA Agent 是否能互发活动、CATIA Agent 是否有可
 
 以上是建议设计，不代表已经存在上述 Entra app、服务端权限、审批角色配置或 CATIA API。
 
-## 请求契约
+## 请求、结果与 Job 契约
 
-Schema 在 [`../../tools/teams-catia-mock/request.schema.json`](../../tools/teams-catia-mock/request.schema.json)，纯合成示例在 [`../../tools/teams-catia-mock/example-request.json`](../../tools/teams-catia-mock/example-request.json)。必填字段包括 `requestId`, `projectId`, `drawingType`, `partName`, `dimensions`, `units`, `material`, `tolerances`, `constraints`, `referenceKnowledgeIds`, `ledgerVersion`, `outputFormat`, `requestedBy`, `approvalStatus`, `executionStatus`, `resultReference`。范围和单位目录是 mock 级占位值，须与负责人/CATIA Agent 确认后再冻结契约。
+JSON Schema 在 [`../../tools/teams-catia-mock/request.schema.json`](../../tools/teams-catia-mock/request.schema.json)，OpenAPI 3.1 契约在 [`../../tools/teams-catia-mock/openapi.json`](../../tools/teams-catia-mock/openapi.json)，纯合成请求与完整响应示例分别在 [`../../tools/teams-catia-mock/example-request.json`](../../tools/teams-catia-mock/example-request.json) 和 [`../../tools/teams-catia-mock/example-response.json`](../../tools/teams-catia-mock/example-response.json)。字段包括 `requestId`, `projectId`, `drawingType`, `partName`, `dimensions`, `units`, `material`, `tolerances`, `constraints`, `referenceKnowledgeIds`, `ledgerVersion`, `outputFormat`, `requestedBy`, `approvalStatus`, `dispatchConfirmationStatus`, `executionStatus`, `resultReference`。`jobId`, Job 状态、结果对象与事件历史在 API envelope 内表达。范围、单位目录、drawingType 和 outputFormat 都是 mock 占位值，须由负责人和 CATIA Agent 对接方确认后才能冻结。
+
+### 生命周期与人工派发确认
+
+| 动作 | `approvalStatus` | `dispatchConfirmationStatus` | `executionStatus` | 后果 |
+| --- | --- | --- | --- | --- |
+| 新请求 | `pending_approval` | `not_requested` | `awaiting_approval` | 只存草稿；不创建 Job，不调用任何外部系统。 |
+| 现有审批角色批准 | `approved` | `awaiting_confirmation` | `awaiting_dispatch_confirmation` | 批准不是派发。等候单独的人类派发确认。 |
+| 审批拒绝 | `rejected` | `not_requested` | `cancelled` | 不可派发。 |
+| 人类派发确认 | `approved` | `confirmed` | `queued` | 仅在本地 mock 创建内存 Job；不是 CATIA 调用。 |
+| 人类拒绝派发 | `approved` | `declined` | `cancelled` | 保留批准事件与拒绝派发事件；不创建 Job。 |
+| Mock 结果注入 | `approved` | `confirmed` | `succeeded` / `failed` | 只通过本地 test hook 注入虚构 resultReference 或错误码。 |
+
+请求变更应以新 requestId 产生新记录并重新走既有审批。`resultReference` 是授权后的内部引用占位符，不是下载 URL。Job 状态、结果引用和所有事件在 mock 进程重启时丢失。`running` 为未来协议保留状态；当前 mock 只在确认后创建 queued Job，随后由明确的 mock-only endpoint 结束。
+
+### Mock API 与幂等
+
+Mock API 仅绑定 `127.0.0.1`，没有真实登录、项目授权或身份认证，不可作为产品 API 发布或在非本机暴露。所有 POST 都需要 `Idempotency-Key`；key 按 method + path + key 隔离，8–100 个 ASCII 字母/数字/点/下划线/冒号/连字符。同 key + 规范化 JSON 相同，重放原 HTTP 状态和结果并附 `idempotentReplay: true`；同 key + 不同 body 返回 409。记录只在内存，服务重启后清空。requestId 仍用于业务关联，不代替幂等 key；换 key 后重复 requestId 但内容不同会冲突。
+
+| 方法和路径 | 用途 |
+| --- | --- |
+| `GET /health` | 返回 synthetic-local-mock，并确认 Teams/CATIA adapter 均 disabled。 |
+| `POST /requests` | 校验合成请求并存入内存。 |
+| `GET /requests/{requestId}` | 读取 request 状态、事件和可能存在的 Job。 |
+| `POST /requests/{requestId}/approval` | Mock 演示 approve/reject；生产必须复用现有人工审批角色和路由。 |
+| `POST /requests/{requestId}/dispatch-confirmation` | 单独的人类派发确认；仅 confirm=true 会创建本地队列 Job。 |
+| `GET /jobs/{jobId}` | 读取 mock Job。 |
+| `POST /jobs/{jobId}/mock-result` | 本地测试注入虚构成功/失败结果；不是 CATIA 回调或结果读取端点。 |
+
+### 本机启动和 curl 演示
+
+无需安装依赖。终端一启动服务，固定绑定本机回环地址；另开终端按顺序运行 curl。端口可用 `TEAMS_CATIA_MOCK_PORT` 改为 1024–65535 之间的值。这里的确认与“结果”都是合成数据，仅用于验证 API 状态迁移。
+
+```sh
+node tools/teams-catia-mock/server.mjs
+curl -sS http://127.0.0.1:4317/health
+curl -i -X POST http://127.0.0.1:4317/requests \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: fixture-submit-001' \
+  --data-binary @tools/teams-catia-mock/example-request.json
+curl -i -X POST http://127.0.0.1:4317/requests/req-fixture-bracket-001/approval \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: fixture-approve-001' \
+  -d '{"decision":"approve","actorId":"fictional-approver-ken"}'
+curl -i -X POST http://127.0.0.1:4317/requests/req-fixture-bracket-001/dispatch-confirmation \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: fixture-dispatch-001' \
+  -d '{"confirm":true,"actorId":"fictional-dispatcher-yui"}'
+curl -i -X POST http://127.0.0.1:4317/jobs/fixture-bracket-001/mock-result \
+  -H 'Content-Type: application/json' -H 'Idempotency-Key: fixture-result-001' \
+  -d '{"outcome":"succeeded","resultReference":"mock-result://fictional-project-cobalt/result-001"}'
+curl -sS http://127.0.0.1:4317/requests/req-fixture-bracket-001
+```
+
+`node --test tools/teams-catia-mock/mock.test.mjs` exercises the same transitions over loopback HTTP and checks key replay/conflict. Stop the service with Ctrl-C. No product service, external endpoint, Teams tenant, Graph API, or CAD runtime is involved.
 
 ### Mermaid sequence
 
@@ -58,8 +109,14 @@ sequenceDiagram
     A->>H: 创建审批候选（复用现有审批路由）
     H->>A: 批准或拒绝并留下审计事件
     alt 已批准
-        A->>C: 仅经认证适配器提交已批准请求
-        C-->>A: executionStatus / resultReference
+        U->>A: 另行确认是否派发
+        alt 人类确认派发
+            Note over A,C: 生产 CATIA adapter 未实现且 disabled
+            A->>C: 未来仅向经授权且认证的 adapter 提交
+            C-->>A: executionStatus / resultReference（契约待确认）
+        else 人类拒绝派发
+            A->>A: 标记 cancelled，保留事件
+        end
         A-->>T: 授权后的状态摘要
     else 被拒绝
         A-->>T: rejected 状态摘要
@@ -113,6 +170,26 @@ Teams と CATIA Agent の連携可能性を調査しています。現時点で�
 
 この文案は送信していません。回答をいただくまでは、連携方式・権限・本番動作を確定しません。
 
+### 日本語：画面・カード表示案（すべて未送信）
+
+**申請受付**
+
+> 申請 `{{requestId}}` を受け付けました。状態は「承認待ち」です。承認されるまで CATIA Agent への派遣は行われません。
+
+**承認後の派遣確認**
+
+> 申請 `{{requestId}}` は承認済みです。派遣先・図面種別・出力形式を確認してください。「派遣を確定」を選ぶと、承認済み内容を変更せず実行依頼に進みます。内容を変更する場合は、申請を差し戻して再承認してください。
+
+**派遣確認後**
+
+> 申請 `{{requestId}}` の派遣を `{{confirmedBy}}` が `{{confirmedAt}}` に確定しました。現在は「実行待ち」です。これは状態通知であり、完了結果ではありません。
+
+**完了通知**
+
+> 申請 `{{requestId}}` が完了しました。結果参照: `{{authorizedResultReference}}`。参照先は ABKP のプロジェクト権限確認後に表示してください。
+
+これらの文案は承認 UI・メッセージ送信を実装したものではありません。どの Teams scope、送信者、受信者、Adaptive Card action を使うかは、社内承認と Teams/CATIA 対向確認の後に決めます。
+
 ## 公式資料
 
 - [Configure an agent to receive all messages in group chats and channels](https://learn.microsoft.com/en-us/microsoftteams/platform/bots/how-to/conversations/channel-messages-for-bots-and-agents) — RSC と bot/agent 間メッセージ非配信。
@@ -131,3 +208,5 @@ Teams と CATIA Agent の連携可能性を調査しています。現時点で�
 ## 実施範囲と制約
 
 調査は公開資料のみ。Teams の channel/chat/API、CATIA Agent、実データ、外部 AI にはアクセスしていません。mock は `tools/teams-catia-mock/` に隔離し、Node.js 組み込み機能だけで動きます。製品 client/server/shared、認証、manifest、dependency は変更していません。
+
+Mock の人間 actor ID はテスト専用の固定プレフィックスで、認証を実装していません。メモリ内保存、イベント時刻、仮の寸法/材料/出力形式、成功結果 URI はすべてデモ用です。OpenAPI の local mock 契約と将来の製品契約を混同しないでください。

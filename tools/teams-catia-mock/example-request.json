@@ -13,6 +13,7 @@
   "outputFormat": "step",
   "requestedBy": "fictional-user-sora",
   "approvalStatus": "pending_approval",
+  "dispatchConfirmationStatus": "not_requested",
   "executionStatus": "awaiting_approval",
   "resultReference": null
 }

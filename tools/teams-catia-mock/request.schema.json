@@ -8,7 +8,7 @@
   "required": [
     "requestId", "projectId", "drawingType", "partName", "dimensions", "units",
     "material", "tolerances", "constraints", "referenceKnowledgeIds", "ledgerVersion",
-    "outputFormat", "requestedBy", "approvalStatus", "executionStatus", "resultReference"
+    "outputFormat", "requestedBy", "approvalStatus", "dispatchConfirmationStatus", "executionStatus", "resultReference"
   ],
   "properties": {
     "requestId": { "type": "string", "pattern": "^req-[a-z0-9-]{3,60}$" },
@@ -33,7 +33,8 @@
     "outputFormat": { "type": "string", "enum": ["step", "iges", "stl", "native", "drawing-pdf"] },
     "requestedBy": { "type": "string", "pattern": "^fictional-user-[a-z0-9-]+$", "description": "Synthetic actor only in this fixture; a production actor must come from authenticated server context." },
     "approvalStatus": { "type": "string", "enum": ["pending_approval", "approved", "rejected"] },
-    "executionStatus": { "type": "string", "enum": ["awaiting_approval", "queued", "running", "succeeded", "failed", "cancelled"] },
+    "dispatchConfirmationStatus": { "type": "string", "enum": ["not_requested", "awaiting_confirmation", "confirmed", "declined"] },
+    "executionStatus": { "type": "string", "enum": ["awaiting_approval", "awaiting_dispatch_confirmation", "queued", "running", "succeeded", "failed", "cancelled"] },
     "resultReference": { "oneOf": [{ "type": "null" }, { "type": "string", "pattern": "^mock-result://[a-z0-9-]+/[a-z0-9-]+$" }] }
   },
   "$defs": {}
