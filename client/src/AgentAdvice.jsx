@@ -114,6 +114,7 @@ export default function AgentAdvice({
   placement = "editor", adoptDisabled = false, adoptDisabledReason = "",
   generationDisabled = false, generationDisabledReason = "",
   methodSelectionDisabled = false,
+  sourceContext = null,
   targetControl = null,
   previewHost = null,
 }) {
@@ -233,21 +234,23 @@ export default function AgentAdvice({
       const startedAt = Date.now();
       updateRuns(previous => ({ ...previous, [method]: { ...previous[method], status: "pending", inputKey: snapshotKey, startedAt } }));
       try {
+        const body = versionScopedAdvice
+          ? {
+              ledgerVersionId: card.ledgerVersionId,
+              sourceProjectId: card.sourceProjectId,
+              directiveId: card.directive.id,
+              ...(card.workspaceId ? { workspaceId: card.workspaceId } : {}),
+              version: card.version,
+              method,
+              relatedDirectiveIds: scopedRelatedDirectives,
+              draft: common.draft,
+              question,
+            }
+          : { cardId: card.id, relatedCardIds: related, ...common, method };
+        if (sourceContext) body.sourceContext = sourceContext;
         const result = await request("/agent-advice", {
           method: "POST",
-          body: JSON.stringify(versionScopedAdvice
-            ? {
-                ledgerVersionId: card.ledgerVersionId,
-                sourceProjectId: card.sourceProjectId,
-                directiveId: card.directive.id,
-                ...(card.workspaceId ? { workspaceId: card.workspaceId } : {}),
-                version: card.version,
-                method,
-                relatedDirectiveIds: scopedRelatedDirectives,
-                draft: common.draft,
-                question,
-              }
-            : { cardId: card.id, relatedCardIds: related, ...common, method }),
+          body: JSON.stringify(body),
           signal: AbortSignal.any([controller.signal, AbortSignal.timeout(requestTimeout)]),
         });
         if (!isCurrent()) return;

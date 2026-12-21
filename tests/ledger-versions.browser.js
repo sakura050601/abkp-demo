@@ -105,6 +105,19 @@ test('v2 mock browser switches versions, displays diff, and creates an isolated 
     await page.route('**/api/agent-advice/config', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: true, model: 'synthetic-fixture', executionMode: 'serial', methods: [
         { id: 'direct', label: '直接比較', description: 'synthetic fixture' }, { id: 'memgpt', label: 'MemGPT型', description: 'synthetic fixture' }, { id: 'ga', label: 'GA型', description: 'synthetic fixture' }
     ] }) }));
+    const adviceCalls = [];
+    await page.route('**/api/agent-advice', async route => {
+        const body = route.request().postDataJSON();
+        adviceCalls.push(body);
+        const method = body.method;
+        return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+            runId: `synthetic-v2-${method}-${adviceCalls.length}`, method, model: 'synthetic-fixture', generatedAt: new Date().toISOString(),
+            baseVersion: body.version, contextHash: 'synthetic-v2-context', cacheHit: false, advisory: true, implementation: 'synthetic',
+            classification: 'scope_difference', summary: `合成 V2 参考案 ${method}`, proposal: {
+                text: 'Synthetic proposed V2 source text.', scope: 'Synthetic proposed V2 scope', keywords: ['source-fixture'], reason: 'Synthetic V2 source rationale.'
+            }, evidence: [], uncertainties: [], checks: [], trace: [], usage: { calls: 1, elapsedMs: 12 }
+        }) });
+    });
     const errors = [];
     page.on('pageerror', error => errors.push(String(error)));
     const before = await (await fetch(`${origin}/api/state`)).json();
@@ -155,8 +168,8 @@ test('v2 mock browser switches versions, displays diff, and creates an isolated 
     await expect(methodCheckboxes.nth(0)).toBeEnabled();
     await expect(methodCheckboxes.nth(1)).toBeEnabled();
     await expect(methodCheckboxes.nth(2)).toBeEnabled();
-    await expect(sourceComparison.getByRole('button', { name: 'AI参考案を作成', exact: true })).toBeDisabled();
-    await expect(sourceComparison.getByRole('status').filter({ hasText: '現在の v2 API は原本だけを対象とする AI 参考案に未対応です。' })).toBeVisible();
+    const generateSourceAdvice = sourceComparison.getByRole('button', { name: 'AI参考案を作成', exact: true });
+    await expect(generateSourceAdvice).toBeEnabled();
     await sourceComparison.getByLabel('修正後の指示').fill('Synthetic unsaved v2 source draft.');
     await sourceComparison.getByLabel('適用範囲').fill('Synthetic source scope draft.');
     await sourceComparison.getByLabel('キーワード').fill('source, fixture');
@@ -166,6 +179,31 @@ test('v2 mock browser switches versions, displays diff, and creates an isolated 
     await sourceComparison.locator('.agent-methods input[type="checkbox"]').nth(1).check();
     await expect(sourceComparison.getByRole('button', { name: '作業コピーに保存', exact: true })).toHaveCount(0);
     await expect(sourceComparison.getByLabel('修正後の指示')).toHaveValue('Synthetic unsaved v2 source draft.');
+    await generateSourceAdvice.click();
+    await expect(sourceComparison.locator('.agent-result')).toHaveCount(3);
+    await expect(sourceComparison.locator('.agent-result').filter({ hasText: '合成 V2 参考案 direct' })).toBeVisible();
+    assert.deepEqual(adviceCalls.map(call => call.method), ['direct', 'memgpt', 'ga']);
+    assert.ok(adviceCalls.every(call => {
+        const scope = call.sourceContext;
+        return scope?.ledgerVersionId === originalVersionId && scope.sourceProjectId === 'fictional-source-a'
+            && scope.directiveId === 'fixture-stable' && scope.relatedDirectiveIds.length === 1
+            && scope.relatedDirectiveIds[0] === 'fixture-capacity-0003' && scope.workspaceId === undefined
+            && call.question === 'Synthetic source-specific question.' && call.draft.text === 'Synthetic unsaved v2 source draft.'
+            && call.draft.scope === 'Synthetic source scope draft.' && call.draft.keywords.join(', ') === 'source, fixture'
+            && call.draft.reason === 'Synthetic source reason draft.';
+    }), 'raw source advice carries the selected version, source project, target, comparison IDs, and unsaved form draft');
+    await sourceComparison.getByRole('button', { name: '直接比較の詳細・変更案を見る', exact: true }).click();
+    await expect(sourceComparison.getByRole('region', { name: '直接比較の変更プレビュー' })).toContainText('Synthetic proposed V2 source text.');
+    await expect(sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true })).toBeEnabled();
+    await sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true }).click();
+    await expect(sourceComparison.getByLabel('修正後の指示')).toHaveValue('Synthetic proposed V2 source text.');
+    await expect(sourceComparison.getByLabel('適用範囲')).toHaveValue('Synthetic proposed V2 scope');
+    await expect(sourceComparison.getByLabel('修正理由')).toHaveValue(/Synthetic V2 source rationale/);
+    await expect(sourceComparison.getByRole('button', { name: '作業コピーに保存', exact: true })).toHaveCount(0);
+    assert.equal((await (await fetch(`${origin}/api/state`)).json()).revision, revisionBeforeDraft, 'AI generation and form adoption do not create or write a workspace');
+    await sourceComparison.getByLabel('修正後の指示').fill('Synthetic unsaved v2 source draft.');
+    await sourceComparison.getByLabel('適用範囲').fill('Synthetic source scope draft.');
+    await sourceComparison.getByLabel('修正理由').fill('Synthetic source reason draft.');
     await sourceComparison.getByLabel('参考案を作る対象').selectOption(`source:${originalVersionId}:fixture-capacity-0003`);
     await expect(sourceComparison.getByLabel('修正後の指示')).toHaveValue('架空の容量試験指示 3。');
     await expect(sourceComparison.getByLabel('特に確認したいこと（任意）')).toHaveValue('');
@@ -180,13 +218,17 @@ test('v2 mock browser switches versions, displays diff, and creates an isolated 
     await page.getByLabel('fixture-capacity-0003 を比較に追加', { exact: true }).check();
     await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
     const restoredComparison = page.getByRole('region', { name: '知識の比較', exact: true });
+    await restoredComparison.getByLabel('参考案を作る対象').selectOption(`source:${originalVersionId}:fixture-stable`);
     await expect(restoredComparison.getByLabel('修正後の指示')).toHaveValue('Synthetic unsaved v2 source draft.');
     await expect(restoredComparison.getByLabel('特に確認したいこと（任意）')).toHaveValue('Synthetic source-specific question.');
     assert.equal((await (await fetch(`${origin}/api/state`)).json()).revision, revisionBeforeDraft, 'editing the original source creates no workspace or approval data');
     const originalHashAfter = await (await fetch(`${origin}/api/v2/ledger-versions/${originalVersionId}?sourceProjectId=fictional-source-a`)).json();
     assert.deepEqual(originalHashAfter.version, originalHashBefore.version, 'source version hashes remain unchanged by comparison and draft edits');
     assert.deepEqual(originalHashAfter.directives, originalHashBefore.directives, 'source snapshot records remain unchanged by comparison and draft edits');
-    await expect(restoredComparison.getByRole('button', { name: 'AI参考案を作成', exact: true })).toBeDisabled();
+    await expect(restoredComparison.getByRole('button', { name: 'AI参考案を作成', exact: true })).toBeEnabled();
+    await expect(restoredComparison.locator('.agent-result')).toHaveCount(3);
+    await expect(restoredComparison.getByRole('button', { name: 'この版から新しい作業コピーを作成することを確認しました。', exact: true })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '作業コピーを作成する', exact: true })).toHaveCount(0);
     await page.getByRole('button', { name: 'この版の作業コピーを作成', exact: true }).click();
     await page.getByLabel('この版から新しい作業コピーを作成することを確認しました。').check();
     await page.getByRole('button', { name: '作業コピーを作成する', exact: true }).click();
@@ -389,22 +431,24 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     await page.getByRole('button', { name: '食い違いを比較', exact: true }).click();
     const sourceComparison = page.getByRole('region', { name: '知識の比較', exact: true });
     await sourceComparison.getByRole('button', { name: 'この知識の修正案を作成', exact: true }).first().click();
-    await expect(sourceComparison.getByRole('region', { name: '修正作業の案内', exact: true })).toBeVisible();
-    await expect(sourceComparison.locator('.network-comparison-guide')).toContainText('修正フォームはこの指示の所有者が利用できます。');
+    const workspaceConfirmation = page.getByRole('region', { name: '修正作業コピーの確認', exact: true });
+    await expect(workspaceConfirmation).toBeVisible();
+    await expect(workspaceConfirmation).toContainText('fixture-local-latest-a');
+    await expect(workspaceConfirmation).toContainText('原本は変更されません');
+    await expect(workspaceConfirmation.getByRole('button', { name: '確認して修正フォームを開く', exact: true })).toBeDisabled();
+    await expect(sourceComparison.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toHaveCount(0);
     assert.equal(workspaces.length, 0, 'the read-only guide does not create a workspace');
     assert.deepEqual(workspaceWrites, [], 'source comparison cannot save before workspace confirmation');
     await page.getByLabel('この指示の修正作業コピーを作成または再利用することを確認しました。').check();
     await page.getByRole('button', { name: '確認して修正フォームを開く', exact: true }).click();
     await expect(page.getByText('作業コピーを編集中', { exact: true })).toBeVisible();
-    await expect(sourceComparison).toBeVisible();
-    await expect(page.getByRole('status').filter({ hasText: '比較する知識 2/2' })).toContainText('fixture-local-latest-a');
-    await expect(sourceComparison.locator('.network-comparison-editor')).toBeVisible();
-    await expect(sourceComparison.getByText('Synthetic comparison record for source A.', { exact: true })).toBeVisible();
+    await expect(page.locator('.correction-form')).toBeVisible();
+    await expect(page.getByLabel('修正後の指示')).toHaveValue('Synthetic latest source A record.');
     assert.deepEqual(adviceCalls, []);
-    await sourceComparison.getByLabel('特に確認したいこと（任意）', { exact: true }).fill('synthetic user question');
-    await sourceComparison.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
-    await sourceComparison.getByRole('button', { name: '直接比較の詳細・変更案を見る', exact: true }).click();
-    await expect(sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true })).toBeEnabled();
+    await page.getByLabel('特に確認したいこと（任意）').fill('synthetic user question');
+    await page.getByRole('button', { name: 'AI参考案を作成', exact: true }).click();
+    await page.getByRole('button', { name: '直接比較の詳細・変更案を見る', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'この案を入力欄に反映', exact: true })).toBeEnabled();
     const workspaceContext = adviceCalls[0];
     assert.equal(workspaceContext.ledgerVersionId, latestId);
     assert.equal(workspaceContext.sourceProjectId, 'fictional-source-a');
@@ -413,19 +457,19 @@ test('local catalog preview defaults to latest, switches versions, and saves cor
     assert.equal(workspaceContext.workspaceId, 'fictional-workspace-local-1');
     assert.equal(workspaceContext.question, 'synthetic user question');
     const beforeAdopt = revision;
-    await sourceComparison.getByRole('button', { name: 'この案で修正フォームを開く', exact: true }).click();
-    await expect(sourceComparison.getByLabel('修正後の指示')).toHaveValue('Synthetic proposal text for workspace target.');
-    await expect(sourceComparison.getByLabel('適用範囲')).toHaveValue('Synthetic proposal scope');
-    await expect(sourceComparison.getByLabel('キーワード')).toHaveValue('synthetic');
-    await expect(sourceComparison.getByLabel('修正理由')).toHaveValue('Synthetic proposal reason.\n\n[AI参考案：直接比較 / 設定済みモデル / synthetic-workspace-advice]');
+    await page.getByRole('button', { name: 'この案を入力欄に反映', exact: true }).click();
+    await expect(page.getByLabel('修正後の指示')).toHaveValue('Synthetic proposal text for workspace target.');
+    await expect(page.getByLabel('適用範囲')).toHaveValue('Synthetic proposal scope');
+    await expect(page.getByRole('textbox', { name: 'キーワード', exact: true })).toHaveValue('synthetic');
+    await expect(page.getByLabel('修正理由')).toHaveValue('Synthetic proposal reason.\n\n[AI参考案：直接比較 / 設定済みモデル / synthetic-workspace-advice]');
     assert.equal(revision, beforeAdopt, 'adopting a proposal only changes form values');
-    await sourceComparison.getByLabel('修正後の指示').fill('Synthetic correction saved only to the selected latest workspace.');
-    await sourceComparison.getByLabel('適用範囲').fill('Synthetic correction scope');
-    await sourceComparison.getByLabel('修正理由').fill('Synthetic version isolation browser test.');
-    await expect(sourceComparison.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toBeEnabled();
+    await page.getByLabel('修正後の指示').fill('Synthetic correction saved only to the selected latest workspace.');
+    await page.getByLabel('適用範囲').fill('Synthetic correction scope');
+    await page.getByLabel('修正理由').fill('Synthetic version isolation browser test.');
+    await expect(page.getByRole('button', { name: '保存して承認タスクを開く', exact: true })).toBeEnabled();
     await expect(page.locator('.detail-title')).toHaveCount(0);
     await expect(page.locator('.approval-setup')).toHaveCount(0);
-    await sourceComparison.getByRole('button', { name: '保存して承認タスクを開く', exact: true }).click();
+    await page.getByRole('button', { name: '保存して承認タスクを開く', exact: true }).click();
     await expect(page.getByRole('heading', { name: '承認経路を設定して申請', exact: true })).toBeVisible();
     await expect(page.locator('.detail-title')).toContainText('Synthetic latest source A record.');
     await expect(page.locator('.approval-setup')).toContainText('修正案を保存しました。次に担当者を選択');

@@ -24,6 +24,7 @@ export default function LedgerVersions({
     const [confirming, setConfirming] = useState(false), [confirmed, setConfirmed] = useState(false);
     const [workspaceCreated, setWorkspaceCreated] = useState(null), [diff, setDiff] = useState(null), [diffLoading, setDiffLoading] = useState(false), [diffError, setDiffError] = useState('');
     const [workspace, setWorkspace] = useState(null), [workspaceActive, setWorkspaceActive] = useState(false), [workspaceError, setWorkspaceError] = useState('');
+    const [comparisonFormDrafts, setComparisonFormDrafts] = useState({}), [comparisonQuestionDrafts, setComparisonQuestionDrafts] = useState({}), [comparisonAdviceStates, setComparisonAdviceStates] = useState({}), [comparisonTarget, setComparisonTarget] = useState(null);
     const [compareVersionId, setCompareVersionId] = useState('');
     const [sourceFilter, setSourceFilter] = useState('all');
     const versionInfo = useRef(null);
@@ -266,14 +267,19 @@ export default function LedgerVersions({
         {graphReady && <KnowledgeGraph
             hideHeading hideBatchFilter={!registered || imports.length < 2}
             toolbarStart={toolbarStart} toolbarEnd={toolbarEnd}
-            cards={displayedCards} user={user} readOnly={source}
+            cards={displayedCards} user={user} readOnly={source} agentRequest={request} busy={busy}
+            comparisonFormDrafts={comparisonFormDrafts} onComparisonFormDraftsChange={setComparisonFormDrafts}
+            comparisonQuestionDrafts={comparisonQuestionDrafts} onComparisonQuestionDraftsChange={setComparisonQuestionDrafts}
+            comparisonAdviceStates={comparisonAdviceStates} onComparisonAdviceStatesChange={setComparisonAdviceStates}
+            comparisonTarget={comparisonTarget} onComparisonTargetChange={setComparisonTarget}
             {...(!source ? {
                 agentRequest: request, command, busy, open, commandError, onCorrectionSaved,
                 imports, raw, directiveIds: registered ? directiveIds : null, clearFilter
             } : workspaceMode ? { workspaceCorrection: true, localPreviewApprovalMode: Boolean(snapshot?.localPreview), agentRequest: request,
                 onWorkspaceCorrectionSave: saveWorkspaceCorrection, onCorrectionSaved, busy, commandError: workspaceError }
                 : snapshot?.localPreview ? { agentRequest: request, localPreviewCorrection: true, onWorkspaceConfirm: confirmLocalWorkspace,
-                    onWorkspaceCorrectionSave: saveWorkspaceCorrection, onCorrectionSaved, busy, commandError: workspaceError } : {})}
+                    onWorkspaceCorrectionSave: saveWorkspaceCorrection, onCorrectionSaved, busy, commandError: workspaceError }
+                : snapshot?.v2 ? { agentRequest: request, busy } : {})}
         />}
     </section>;
 }
