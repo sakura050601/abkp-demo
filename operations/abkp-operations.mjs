@@ -14,6 +14,8 @@ const LOG_DIR = resolve(ROOT, '.data/operations');
 const CONFIG_FILE = resolve(LOG_DIR, 'config.json');
 let RUNTIME_CONFIG = {};
 try { RUNTIME_CONFIG = JSON.parse(readFileSync(CONFIG_FILE,'utf8')); } catch { /* validated before any cloud operation */ }
+let INVOCATION_STARTED_AT = null;
+let INVOCATION = { changed: null, deploymentAttempted: false, deployed: false };
 const REGION = RUNTIME_CONFIG.region;
 const ACCOUNT = RUNTIME_CONFIG.accountId;
 const REPO = RUNTIME_CONFIG.ecrRepository;
@@ -142,7 +144,9 @@ function taskPayload(td, image) {
   const c = appImage(p); c.image = image; return p;
 }
 async function writeReceipt(status, fields = {}) {
-  const receipt = { operation: 'ABKP-Operations', status, applicationCommit: APP_COMMIT, at: new Date().toISOString(), ...fields };
+  const completedAt = new Date().toISOString();
+  const startedAt = INVOCATION_STARTED_AT || completedAt;
+  const receipt = { operation: 'ABKP-Operations', status, applicationCommit: APP_COMMIT, at: completedAt, startedAt, completedAt, durationMs: Math.max(0, Date.parse(completedAt)-Date.parse(startedAt)), ...INVOCATION, ...fields };
   await safeWrite(resolve(LOG_DIR, 'latest.json'), receipt);
   await safeWrite(resolve(LOG_DIR, `run-${receipt.at.replace(/[:.]/g,'-')}-${process.pid}.json`), receipt);
   return receipt;
@@ -273,6 +277,7 @@ async function writeTaskTemp(payload) {
 }
 async function main() {
   const [mode,arg]=process.argv.slice(2);
+  INVOCATION_STARTED_AT = new Date().toISOString();
   try {
     if(mode==='check') { console.log(JSON.stringify(await check(),null,2)); return; }
     if(mode==='precheck') { const c=await check(); console.log(JSON.stringify(c)); if(!c.dockerConfigured || !c.projectBindingPresent || !c.v2MapPresent || !c.v2DataDirPresent || !c.mappingMatches) throw new Error('A required Docker, stable ECS, or authorized ledger-map prerequisite is unavailable; scheduled run skipped.'); return; }
@@ -287,9 +292,12 @@ async function main() {
     if(mode!=='run'&&mode!=='retry') throw new Error('Usage: node operations/abkp-operations.mjs <run|check|dry-run|status|retry|rollback <task-definition-arn>>');
     await withRunLock(async()=>{
       const synced=await sync();
+      INVOCATION.changed=Boolean(synced.changed);
       // A failed deployment is retried idempotently on the next run; old snapshots are never removed.
+      INVOCATION.deploymentAttempted=true;
       const released=await deploy(synced);
-      console.log(JSON.stringify(await writeReceipt(released.status,{...synced,...released}),null,2));
+      INVOCATION.deployed=released.status==='deployed';
+      console.log(JSON.stringify(await writeReceipt(released.status,{...synced,...released,deployed:INVOCATION.deployed}),null,2));
     });
   } catch(error) {
     const result=await writeReceipt('failed',{errorCategory:error.name||'Error',reason:String(error.message||'operation failed').slice(0,500)}).catch(()=>null);
