@@ -4,7 +4,7 @@
 
 ## 前置检查
 
-Orca 计划执行前运行 `node operations/abkp-operations.mjs precheck`。只有固定 app worktree、V2 catalog/mapping、当前 ECS 1/1 稳定且授权 mapping 一致、Docker Engine、GitHub 只读读取可用时继续。该命令不构建、不推送、不更新 ECS。预检失败写入 Orca skipped-precheck 记录并等待下一次计划。
+Orca计划执行前运行 `node operations/abkp-operations.mjs precheck`。只有批准app commit对象、V2 catalog/mapping、当前ECS服务稳定、授权mapping一致、Docker Engine和GitHub只读读取可用时继续。预检不构建、不推送、不更新ECS。预检失败会在Orca执行记录中显示并等待下一计划。
 
 ## 幂等与发布
 

@@ -15,7 +15,7 @@ node operations/abkp-operations.mjs rollback <完整的旧task-definition-ARN>
 
 首次部署前，将 `operations/runtime-config.example.json` 复制为 `.data/operations/config.json`，填写本机批准的环境值及现有持久 ledger/mapping路径，并限制文件权限为当前用户可读写。该配置只用于定位环境，不存AWS凭证；脚本会拒绝缺项或不匹配的mapping。不要将本机config复制到Git、镜像或公开工单。
 
-运行顺序：检查批准应用 worktree；通过本机 Git credential helper 只读获取固定上游 main；用明确 mapping 校验并更新 V2 不可变快照；以内容版本指纹判重；如尚无对应镜像，使用固定应用 commit 加本地完整 V2 版本库构建；离线校验 manifest、每份快照 hash 和条目数；推送现有私有 ECR；基于当前稳定 task definition 仅替换镜像；有界轮询 ECS Canary 主部署的完成状态和任务数；检查 `/api/health/ready`。失败后请求回滚到之前 task definition；下次 `retry` 从已有 manifest/ECR tag 继续。ECS 可能在 Canary 完成后短暂保留已完成的旧 task set，脚本会接受所有部署均完成的状态，不要求部署列表瞬时只有一项。
+运行顺序：校验批准应用commit对象；从本地Git对象库导出固定commit归档作为构建源，不依赖其他Worktree；通过本机 Git credential helper 只读获取固定上游main；用明确mapping校验并更新V2不可变快照；以内容版本指纹判重；如尚无对应镜像，从固定应用commit归档和本地完整V2版本库构建；离线校验manifest、每份快照hash和条目数；推送现有私有ECR；基于当前稳定task definition仅替换镜像；有界轮询ECS Canary主部署完成状态和任务数；检查 `/api/health/ready`。失败后请求回滚到之前task definition；下次 `retry` 从已有manifest/ECR tag继续。Canary可能短暂保留已完成的旧task set，脚本接受所有部署完成的状态。
 
 不要清理快照、锁或 `.data/operations` 来绕过错误。遇到活动锁先确认没有运行中的同步进程。不要执行 `seed:demo`、数据库迁移、台账覆盖或跨项目授权变更。
 

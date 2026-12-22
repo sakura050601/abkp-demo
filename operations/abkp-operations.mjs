@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cp, mkdir, mkdtemp, open, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -31,6 +31,17 @@ function assertRuntimeConfig() {
   }
 }
 
+function safeFailure(cmd, operation, stderr, code) {
+  const text=String(stderr||'');
+  if(cmd==='aws'&&/expiredtoken|expired credentials|security token.+expired|token.+expired|expired/i.test(text)) return {name:'credentials-expired',message:'The existing cloud credential session has expired; refresh it through the approved sign-in flow.'};
+  if(/unable to locate credentials|no credentials/i.test(text)) return {name:'credentials-unavailable',message:'The existing credential provider is unavailable.'};
+  if(/accessdenied|not authorized|unauthorized/i.test(text)) return {name:'permission-denied',message:`${cmd} ${operation||''} was denied by the existing permission boundary.`.trim()};
+  if(/operation not permitted|permission denied/i.test(text)) return {name:'runtime-permission-blocked',message:`${cmd} ${operation||''} was blocked by the current runtime permissions.`.trim()};
+  if(/could not connect|timed out|name or service not known|resolve endpoint|connection reset/i.test(text)) return {name:'network-unavailable',message:`${cmd} ${operation||''} could not reach its configured service.`.trim()};
+  if(cmd==='docker'&&/cannot connect|daemon.+not running/i.test(text)) return {name:'docker-unavailable',message:'The configured Docker daemon is unavailable.'};
+  return {name:`${cmd}-failed`,message:`${cmd} ${operation||''} failed (${code}).`.trim()};
+}
+
 function run(cmd, args, { cwd = ROOT, input, quiet = false } = {}) {
   return new Promise((resolvePromise, reject) => {
     const child = spawn(cmd, args, { cwd, env: process.env, shell: false, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -38,20 +49,23 @@ function run(cmd, args, { cwd = ROOT, input, quiet = false } = {}) {
     child.stdout.on('data', b => { stdout.push(Buffer.from(b)); }); child.stderr.on('data', b => { stderr.push(Buffer.from(b)); });
     child.on('error', reject);
     child.on('close', code => { const outBytes=Buffer.concat(stdout),errBytes=Buffer.concat(stderr); const out=outBytes.toString('utf8'),err=errBytes.toString('utf8');
-      code === 0 ? resolvePromise({ out, outBytes, err }) : reject(new Error(`${cmd} ${args[0] || ''} failed (${code})`));
+      if(code===0) resolvePromise({out,outBytes,err});
+      else {const failure=safeFailure(cmd,args[0],err,code),error=new Error(failure.message);error.name=failure.name;reject(error);}
     });
     child.stdin.end(input || '');
   });
 }
-async function approvedWorktree() {
-  if(process.env.ABKP_STABLE_WORKTREE){
-    const p=resolve(process.env.ABKP_STABLE_WORKTREE); const {out}=await run('git',['rev-parse','HEAD'],{cwd:p});
-    if(out.trim()!==APP_COMMIT) throw new Error('Configured stable worktree is not at the approved application commit.');
-    return p;
-  }
-  const {out}=await run('git',['worktree','list','--porcelain']); const blocks=out.trim().split(/\n\s*\n/);
-  for(const block of blocks){const path=block.match(/^worktree (.+)$/m)?.[1],head=block.match(/^HEAD ([a-f0-9]+)$/m)?.[1];if(path&&head===APP_COMMIT)return path;}
-  throw new Error('The approved application commit has no available worktree.');
+async function withApprovedSource(fn) {
+  const dir=await mkdtemp(resolve(tmpdir(),'abkp-approved-app-'));
+  try {
+    const archive=resolve(dir,'approved-app.tar'), source=resolve(dir,'source');
+    await mkdir(source);
+    await run('git',['cat-file','-e',`${APP_COMMIT}^{commit}`]);
+    await run('git',['archive','--output',archive,APP_COMMIT]);
+    await run('tar',['-xf',archive,'-C',source]);
+    await symlink(resolve(ROOT,'node_modules'),resolve(source,'node_modules'),'dir');
+    return await fn(source);
+  } finally { await rm(dir,{recursive:true,force:true}); }
 }
 async function aws(args) {
   const { out } = await run('aws', [...args, '--region', REGION, '--profile', PROFILE, '--no-cli-pager', '--output', 'json']);
@@ -170,7 +184,7 @@ async function waitForStableService(timeoutMs=12*60*1000) {
 }
 async function check() {
   assertRuntimeConfig();
-  await approvedWorktree();
+  await run('git',['cat-file','-e',`${APP_COMMIT}^{commit}`]);
   const manifest = JSON.parse(await readFile(resolve(DATA,'index.json'),'utf8'));
   const mapping = JSON.parse(await readFile(MAP,'utf8'));
   if (!manifest.projects?.length || !mapping.allowSharedTarget || !mapping.mappings?.length) throw new Error('V2 catalog or explicit shared-target mapping is unavailable.');
@@ -186,20 +200,20 @@ async function check() {
 async function dryRun() {
   // The committed V2 sync suite uses isolated synthetic fixtures, including content-changed and
   // unchanged reruns. It does not call GitHub, Docker, ECR, ECS, or touch the real ledger store.
-  const worktree=await approvedWorktree();
-  const { out } = await run('node',['--test',resolve(worktree,'tests/ledger-sync-v2.test.js')],{ cwd: worktree });
+  const {out}=await withApprovedSource(source=>run('node',['--test',resolve(source,'tests/ledger-sync-v2.test.js')],{cwd:source}));
   const summary = out.match(/# tests (\d+)\n# suites (\d+)\n# pass (\d+)\n# fail (\d+)\n# cancelled (\d+)\n# skipped (\d+)/);
   if (!summary || Number(summary[4]) !== 0) throw new Error('Synthetic V2 sync changed/no-change suite did not pass.');
   return await writeReceipt('dry-run-passed',{ testFile:'tests/ledger-sync-v2.test.js', tests:Number(summary[1]), passed:Number(summary[3]), failed:Number(summary[4]), skipped:Number(summary[6]), isolatedSyntheticData:true, productionWrites:false });
 }
 async function sync() {
   assertRuntimeConfig();
-  const worktree=await approvedWorktree();
-  const mod = await import(`${pathToFileURL(resolve(worktree,'scripts/ledger-sync.mjs')).href}?ops=${APP_COMMIT}`);
   const mapping = JSON.parse(await readFile(MAP,'utf8'));
-  return withGitSource(async ({fetchImpl})=>{
-    const result = await mod.syncLedgerV2({ mappings:mapping, outputDir:DATA, token:'git-helper-read-only', fetchImpl });
-    return { changed:result.changed, versionId:result.version?.id, directiveCount:result.version?.directiveCount, catalogHash:result.manifest?.catalogHash, releaseDataHash:releaseDataHash(result.manifest), sourceCommit:result.sourceCheck?.commitSha, sourceBlobSha:result.sourceCheck?.blobSha };
+  return withApprovedSource(async source=>{
+    const mod=await import(`${pathToFileURL(resolve(source,'scripts/ledger-sync.mjs')).href}?ops=${APP_COMMIT}`);
+    return withGitSource(async ({fetchImpl})=>{
+      const result=await mod.syncLedgerV2({mappings:mapping,outputDir:DATA,token:'git-helper-read-only',fetchImpl});
+      return {changed:result.changed,versionId:result.version?.id,directiveCount:result.version?.directiveCount,catalogHash:result.manifest?.catalogHash,releaseDataHash:releaseDataHash(result.manifest),sourceCommit:result.sourceCheck?.commitSha,sourceBlobSha:result.sourceCheck?.blobSha};
+    });
   });
 }
 async function deploy(catalog) {
