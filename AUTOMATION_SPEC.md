@@ -10,7 +10,7 @@ Orca计划执行前运行 `node operations/abkp-operations.mjs precheck`。只�
 
 固定上游 `abist-co-ltd/catia-agent-pipeline/main:resources/expert_directives.json`。V2 synchronizer 校验源 blob、schema、project mapping，使用持久锁和 CAS；仅内容变化创建新不可变版本。部署指纹排除无内容变化的源 commit/抓取时间，只包括完整历史版本 hash、mapping revision 与固定应用 SHA。对应 digest 已在 ECS 时不构建、不更新服务；第一次见到数据指纹时才打包完整历史到现有 ECR。
 
-每次记录：源 commit/blob SHA、latest version ID/count、总历史版本数、release data hash、应用 commit、镜像 digest、旧/新 ECS revision、ready 检查、结果和脱敏失败原因。
+每次 receipt 记录开始/完成时间、耗时、是否变化、是否尝试/完成部署、源 commit/blob SHA、latest version ID/count、总历史版本数、release data hash、应用 commit、镜像 digest、旧/新 ECS revision、ready 检查、结果和脱敏失败原因。Orca run history另保留调度/手动触发时间及任务输出。
 
 ## 离线/漏跑
 

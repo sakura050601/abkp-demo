@@ -6,7 +6,7 @@
 
 ## Automation 与结果
 
-本机Orca是唯一调度器，每日08:00 Asia/Tokyo。Automation由固定脚本执行，不依赖监督对话，也不会启动Worker。手动隔离dry-run、完整发布路径和重复运行路径均已验证。当前最新结果以 `node operations/abkp-operations.mjs status` 及Orca Automation run history为准；详细receipt只写入被Git忽略的 `.data/operations/`。
+本机Orca是唯一调度器，每日08:00 Asia/Tokyo。Automation由固定脚本执行，不依赖监督对话，也不会启动Worker。手动隔离dry-run、完整发布路径和重复运行路径均已验证。receipt及Orca run history提供开始/完成时间、结果与脱敏失败信息；`status`可查看最新receipt，历史receipt只写入被Git忽略的 `.data/operations/`。日常脚本从批准应用commit的Git archive运行，不依赖其他Worktree的未提交内容。
 
 ## 本地配置
 
