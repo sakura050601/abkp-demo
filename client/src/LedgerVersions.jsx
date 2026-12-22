@@ -8,8 +8,10 @@ const capturedTime = new Intl.DateTimeFormat('ja-JP', {
     hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
 });
 const WORKING = 'working', REGISTERED = 'registered';
-const compactVersionLabel = version => version?.sequence
-    ? `v${String(version.sequence).padStart(4, '0')} · ${version.date || new Date(version.capturedAt).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo' })}`
+const compactVersionLabel = version => version?.captureKind === 'historical-local-archive'
+    ? `初期データ（${version.directiveCount}件）`
+    : version?.sequence
+        ? `v${String(version.sequence).padStart(4, '0')} · ${version.date || new Date(version.capturedAt).toLocaleDateString('ja-JP', { timeZone: 'Asia/Tokyo' })}（${version.directiveCount}件）`
     : String(version?.label || '').replace(/\s*（ローカルファイル）$/, '');
 
 // One graph workspace. Selecting a source version never changes the separately

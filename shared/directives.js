@@ -18,7 +18,8 @@ const record = (idLimit, v2 = false) => z.object({
     ...(v2 ? {
         status: z.string().max(32).optional(),
         superseded_by: z.string().max(120).optional(),
-        superseded_note: z.string().max(2000).optional()
+        superseded_note: z.string().max(2000).optional(),
+        sourceProjectId: z.string().min(1).max(200).regex(/^(?:[A-Za-z0-9._-]{1,120}|\*)$/).optional()
     } : {})
 }).strict();
 const descriptions = z.record(z.string().max(100), z.string().max(6000));

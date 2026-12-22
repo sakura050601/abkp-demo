@@ -21,3 +21,11 @@
 **/*.pem
 **/*.key
 **/.DS_Store
+
+# Production V2 catalog and immutable snapshots are private image data.
+!resources/ledgers/v2/
+!resources/ledgers/v2/index.json
+!resources/ledgers/v2/snapshots/
+!resources/ledgers/v2/snapshots/**/*.json
+!resources/ledgers/v2/metadata/
+!resources/ledgers/v2/metadata/project-mapping.json

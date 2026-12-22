@@ -113,11 +113,14 @@ const v2GitSha = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const v2SafeId = z.string().min(1).max(120).regex(/^[A-Za-z0-9._-]+$/);
 const v2VersionSchema = z.object({
     id: z.string().regex(v2VersionId), sequence: z.number().int().min(1).max(99999999),
-    capturedAt: z.string().datetime({ offset: true }), sourceCommit: v2GitSha, sourceBlobSha: v2GitSha,
+    capturedAt: z.string().datetime({ offset: true }), sourceCommit: v2GitSha.optional(), sourceBlobSha: v2GitSha.optional(), captureKind: z.enum(['upstream', 'historical-local-archive']).optional(),
     contentSha256: v2Sha, sha256: v2Sha, directiveCount: z.number().int().min(1).max(10000),
     bytes: z.number().int().min(1).max(MAX_LEDGER_V2_BYTES),
     snapshotKey: z.string().regex(/^snapshots\/[A-Za-z0-9._-]+\/lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}\.json$/)
-}).strict();
+}).strict().superRefine((version, context) => {
+    const historical = version.captureKind === 'historical-local-archive';
+    if (historical ? (version.sourceCommit !== undefined || version.sourceBlobSha !== undefined) : (!version.sourceCommit || !version.sourceBlobSha || (version.captureKind !== undefined && version.captureKind !== 'upstream'))) context.addIssue({ code: 'custom', message: 'version provenance is invalid' });
+});
 const v2ProjectSchema = z.object({
     projectId: v2SafeId, mappingRevision: v2Sha, latestVersionId: z.string().regex(v2VersionId),
     versions: z.array(v2VersionSchema).min(1).max(10000)
@@ -132,13 +135,14 @@ const canonicalJson = value => Array.isArray(value) ? `[${value.map(canonicalJso
         : JSON.stringify(value);
 const digest = value => createHash('sha256').update(value).digest('hex');
 const safeLocalId = value => typeof value === 'string' && /^[A-Za-z0-9._-]{1,120}$/.test(value);
+const safeSourceMappingId = value => typeof value === 'string' && /^(?:[A-Za-z0-9._-]{1,120}|\*)$/.test(value);
 
 function normalizeLedgerProjectMap(sourceToInternalProject) {
     if (!Array.isArray(sourceToInternalProject) || !sourceToInternalProject.length) throw new Error('An explicit source-to-internal project mapping is required');
     if (sourceToInternalProject.some(item => !item || typeof item !== 'object' || Array.isArray(item)
         || Object.keys(item).length !== 2 || !Object.hasOwn(item, 'sourceProjectId') || !Object.hasOwn(item, 'internalProjectId'))) throw new Error('The local v2 project mapping is invalid');
     const entries = sourceToInternalProject.map(item => [item?.sourceProjectId, item?.internalProjectId]);
-    if (entries.some(([source, target]) => !safeLocalId(source) || !safeLocalId(target))) throw new Error('The local v2 project mapping is invalid');
+    if (entries.some(([source, target]) => !safeSourceMappingId(source) || !safeLocalId(target))) throw new Error('The local v2 project mapping is invalid');
     if (new Set(entries.map(([source]) => source)).size !== entries.length) throw new Error('The local v2 project mapping has duplicate source IDs');
     const targets = new Map();
     for (const [source, target] of entries) targets.set(target, [...(targets.get(target) || []), source]);
@@ -179,7 +183,7 @@ export function createLocalLedgerV2Provider({ directory, sourceToInternalProject
             if (sequences.at(-1) !== 1 || sequences.some((sequence, index) => index > 0 && sequence !== sequences[index - 1] - 1)) throw new Error('Local v2 version sequence is invalid');
             for (const version of project.versions) {
                 const expectedId = `lv2_${digest(project.projectId).slice(0, 12)}_${String(version.sequence).padStart(8, '0')}_${version.contentSha256.slice(0, 16)}`;
-                if (versionIds.has(version.id) || version.id !== expectedId || version.sourceCommit !== manifest.source.commitSha || version.sourceBlobSha !== manifest.source.blobSha
+                if (versionIds.has(version.id) || version.id !== expectedId || (version.captureKind === 'historical-local-archive' ? (version.sourceCommit !== undefined || version.sourceBlobSha !== undefined) : (version.sourceCommit !== manifest.source.commitSha || version.sourceBlobSha !== manifest.source.blobSha))
                     || version.snapshotKey !== `snapshots/${digest(project.projectId).slice(0, 12)}/${version.id}.json`) throw new Error('Local v2 version metadata is invalid');
                 versionIds.add(version.id);
             }
@@ -537,8 +541,8 @@ export function createLedgerV2Api({ provider, now = () => new Date().toISOString
         const allowed = new Set(project?.authorizedSourceProjectIds || []);
         const directives = loaded.directives.map(directive => {
             const sourceProjectId = typeof directive.sourceProjectId === 'string' && allowed.has(directive.sourceProjectId) ? directive.sourceProjectId : null;
-            const sourceProjectAttribution = sourceProjectId && ['source', 'inferred'].includes(directive.sourceProjectAttribution)
-                ? directive.sourceProjectAttribution : 'unclassified';
+            const sourceProjectAttribution = sourceProjectId
+                ? (directive.sourceProjectAttribution === 'inferred' ? 'inferred' : 'source') : 'unclassified';
             return { ...directive, sourceProjectId, sourceProjectAttribution };
         });
         return { ...loaded, directives };
@@ -555,8 +559,8 @@ export function createLedgerV2Api({ provider, now = () => new Date().toISOString
                 const loaded = await projectDirectives(projectId, version.id, project);
                 const sourceProjectIds = [...new Set((loaded?.directives || []).filter(item => item.sourceProjectId).map(item => item.sourceProjectId))].sort();
                 const unclassifiedCount = (loaded?.directives || []).filter(item => item.sourceProjectAttribution === 'unclassified').length;
-                const { id, sequence, capturedAt, sourceCommit, directiveCount, bytes, contentSha256 } = version;
-                return { id, sequence, capturedAt, sourceCommit, directiveCount, bytes, contentSha256, sourceProjectIds, unclassifiedCount };
+                const { id, sequence, capturedAt, sourceCommit, captureKind, directiveCount, bytes, contentSha256 } = version;
+                return { id, sequence, capturedAt, ...(sourceCommit ? { sourceCommit } : {}), ...(captureKind ? { captureKind } : {}), directiveCount, bytes, contentSha256, sourceProjectIds, unclassifiedCount };
             }));
             const nextOffset = offset + selected.length;
             return {
@@ -585,9 +589,9 @@ export function createLedgerV2Api({ provider, now = () => new Date().toISOString
                 : classification === 'unclassified' ? directive.sourceProjectAttribution === 'unclassified' : true);
             const directives = filtered.slice(offset, offset + parsedLimit);
             const nextOffset = offset + directives.length;
-            const { id, sequence, capturedAt, sourceCommit, sourceBlobSha, contentSha256, sha256, directiveCount, bytes } = version.version;
+            const { id, sequence, capturedAt, sourceCommit, sourceBlobSha, captureKind, contentSha256, sha256, directiveCount, bytes } = version.version;
             return {
-                version: { id, sequence, capturedAt, sourceCommit, ...(sourceBlobSha ? { sourceBlobSha } : {}), contentSha256, sha256, directiveCount, bytes },
+                version: { id, sequence, capturedAt, ...(sourceCommit ? { sourceCommit } : {}), ...(sourceBlobSha ? { sourceBlobSha } : {}), ...(captureKind ? { captureKind } : {}), contentSha256, sha256, directiveCount, bytes },
                 directives,
                 nextCursor: nextOffset < filtered.length ? cursorEncode({ versionId, offset: nextOffset, ...filter }) : null
             };

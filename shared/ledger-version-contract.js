@@ -25,6 +25,7 @@ export const versionIdFor = (projectId, sequence, contentHash) => {
 const gitSha = value => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value || '');
 const isoDate = value => typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(value) && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 const idPattern = /^lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}$/;
+const sourceProjectIdPattern = /^(?:[A-Za-z0-9._-]{1,120}|\*)$/;
 const safeKey = /^snapshots\/[A-Za-z0-9._-]+\/lv2_[a-f0-9]{12}_[0-9]{8}_[a-f0-9]{16}\.json$/;
 
 const sourceEnvelopeKeys = new Set(['directives', 'incomplete', 'incomplete_reason', 'kinds', 'match_note', 'note', 'sources']);
@@ -83,8 +84,10 @@ export function validateManifestV2(manifest, { readSnapshot } = {}) {
     let previousSequence = Infinity;
     const seenSequences = new Set();
     for (const version of project.versions) {
-      const fields = ['id', 'sequence', 'capturedAt', 'sourceCommit', 'sourceBlobSha', 'contentSha256', 'sha256', 'directiveCount', 'bytes', 'snapshotKey'];
-      if (!version || Object.keys(version).length !== fields.length || fields.some(key => !(key in version)) || !idPattern.test(version.id || '') || versionIds.has(version.id) || !Number.isInteger(version.sequence) || version.sequence < 1 || version.sequence > 99999999 || (previousSequence !== Infinity && version.sequence !== previousSequence - 1) || seenSequences.has(version.sequence) || !isoDate(version.capturedAt) || !gitSha(version.sourceCommit) || !gitSha(version.sourceBlobSha) || !/^[a-f0-9]{64}$/.test(version.contentSha256 || '') || !/^[a-f0-9]{64}$/.test(version.sha256 || '') || !Number.isInteger(version.directiveCount) || version.directiveCount < 1 || version.directiveCount > 10000 || !Number.isInteger(version.bytes) || version.bytes < 1 || !safeKey.test(version.snapshotKey || '')) fail('version fields/order');
+      const fields = ['id', 'sequence', 'capturedAt', 'contentSha256', 'sha256', 'directiveCount', 'bytes', 'snapshotKey'];
+      const allowedVersionFields = new Set([...fields, 'sourceCommit', 'sourceBlobSha', 'captureKind']);
+      const historical = version?.captureKind === 'historical-local-archive';
+      if (!version || Object.keys(version).some(key => !allowedVersionFields.has(key)) || fields.some(key => !(key in version)) || (historical ? ('sourceCommit' in version || 'sourceBlobSha' in version) : (!gitSha(version.sourceCommit) || !gitSha(version.sourceBlobSha) || (version.captureKind !== undefined && version.captureKind !== 'upstream'))) || !idPattern.test(version.id || '') || versionIds.has(version.id) || !Number.isInteger(version.sequence) || version.sequence < 1 || version.sequence > 99999999 || (previousSequence !== Infinity && version.sequence !== previousSequence - 1) || seenSequences.has(version.sequence) || !isoDate(version.capturedAt) || !/^[a-f0-9]{64}$/.test(version.contentSha256 || '') || !/^[a-f0-9]{64}$/.test(version.sha256 || '') || !Number.isInteger(version.directiveCount) || version.directiveCount < 1 || version.directiveCount > 10000 || !Number.isInteger(version.bytes) || version.bytes < 1 || !safeKey.test(version.snapshotKey || '')) fail('version fields/order');
       if (version.id !== versionIdFor(project.projectId, version.sequence, version.contentSha256) || version.snapshotKey !== `snapshots/${sha256(project.projectId).slice(0, 12)}/${version.id}.json`) fail('version identity');
       previousSequence = version.sequence; seenSequences.add(version.sequence); versionIds.add(version.id);
       if (readSnapshot) {
@@ -106,7 +109,7 @@ export function validateManifestV2(manifest, { readSnapshot } = {}) {
   return manifest;
 }
 
-export function projectDirectivesFromSource(ledger, mapping, sourceProjectIdField) {
+export function projectDirectivesFromSource(ledger, mapping, sourceProjectIdField, { allowSharedTarget = false } = {}) {
   if (!(mapping instanceof Map) || mapping.size === 0) throw new Error('Approved project mapping is required; refusing v2 publication.');
   if (sourceProjectIdField !== 'project_id') throw new Error('Fixed source project ID field must be project_id; refusing v2 publication.');
   validateFixedSourceEnvelope(ledger);
@@ -115,11 +118,12 @@ export function projectDirectivesFromSource(ledger, mapping, sourceProjectIdFiel
   for (const sourceRecord of ledger.directives) {
     if (!sourceRecord || typeof sourceRecord !== 'object' || Array.isArray(sourceRecord)) throw new Error('Invalid source directive; refusing v2 publication.');
     const sourceProjectId = sourceRecord[sourceProjectIdField];
-    if (typeof sourceProjectId !== 'string' || !sourceProjectId.trim()) throw new Error('Missing source project_id on directive; refusing v2 publication.');
+    if (typeof sourceProjectId !== 'string' || !sourceProjectId.trim() || !sourceProjectIdPattern.test(sourceProjectId)) throw new Error('Missing or invalid source project_id on directive; refusing v2 publication.');
     const internalProjectId = mapping.get(sourceProjectId);
-    if (!internalProjectId || [...mapping.values()].filter(value => value === internalProjectId).length !== 1) throw new Error('Unknown or ambiguous project mapping; refusing v2 publication.');
-    if (Object.keys(sourceRecord).some(key => key !== sourceProjectIdField && !directiveSourceKeys.has(key) && !['id', 'kind', 'text', 'scope', 'source', 'topics', 'match', 'reconfirmed', 'violated_by', 'note'].includes(key))) throw new Error('Unsupported source directive field; refusing v2 publication.');
+    if (!internalProjectId || (allowSharedTarget !== true && [...mapping.values()].filter(value => value === internalProjectId).length !== 1)) throw new Error('Unknown or ambiguous project mapping; refusing v2 publication.');
+    if (Object.keys(sourceRecord).some(key => key !== sourceProjectIdField && !directiveSourceKeys.has(key) && !['id', 'kind', 'text', 'scope', 'source', 'topics', 'match', 'reconfirmed', 'violated_by', 'note', 'sourceProjectId'].includes(key))) throw new Error('Unsupported source directive field; refusing v2 publication.');
     const { [sourceProjectIdField]: ignoredProjectId, ...record } = sourceRecord;
+    record.sourceProjectId = sourceProjectId;
     const records = partitions.get(internalProjectId) || [];
     records.push(record);
     partitions.set(internalProjectId, records);

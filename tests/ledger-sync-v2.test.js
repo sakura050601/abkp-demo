@@ -276,3 +276,28 @@ test('mapping, lock, corrupt history, and CAS failures leave the active manifest
   await assert.rejects(syncLedgerV2({ outputDir, token: 'fictional-test-token', mappings: mapping, fetchImpl }), /ENOENT|snapshot/i);
   assert.equal(await readFile(join(outputDir, 'index.json'), 'utf8'), before);
 });
+
+test('explicit grouped sync keeps 405 and 517 separate, denies unlisted sources and avoids duplicate versions', async t => {
+  const outputDir = await mkdtemp(join(tmpdir(), 'ledger-group-'));
+  t.after(() => rm(outputDir, { recursive: true, force: true }));
+  const pairs = Array.from({length: 8}, (_, i) => ({ sourceProjectId: 'src-' + i, internalProjectId: 'approved' }));
+  const config = {sourceProjectIdField: 'project_id', mappings: pairs, allowSharedTarget: true};
+  const run = (count, mappings = config) => {
+    const data = largeFixture(count, 0, 12);
+    data.directives.forEach((d,i) => { d.project_id = 'src-' + (i % 8); });
+    return syncLedgerV2({outputDir, token:'fictional-test-token', mappings, fetchImpl:mockFetchFor(data)});
+  };
+  await assert.rejects(run(405, {...config, allowSharedTarget:false}), /ambiguous/);
+  await assert.rejects(run(405, {...config, mappings:[...pairs,pairs[0]]}), /duplicate/);
+  await assert.rejects(run(405, {...config, mappings:pairs.slice(1)}), /Unknown/);
+  await run(405);
+  await run(517);
+  const result = await run(517);
+  assert.equal(result.changed, false);
+  assert.deepEqual(result.manifest.projects.map(p=>p.projectId), ['approved']);
+  assert.deepEqual(result.manifest.projects[0].versions.map(v=>v.directiveCount), [517,405]);
+  const latest = result.manifest.projects[0].versions[0];
+  const sourceSnapshot = JSON.parse(await readFile(join(outputDir, latest.snapshotKey), 'utf8'));
+  assert.equal(sourceSnapshot.directives.filter(record => typeof record.sourceProjectId === 'string').length, 517);
+  assert.deepEqual([...new Set(sourceSnapshot.directives.map(record => record.sourceProjectId))].sort(), pairs.map(pair => pair.sourceProjectId).sort());
+});

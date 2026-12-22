@@ -571,17 +571,18 @@ export function createLocalLedgerVersionStore(root) {
 function normalizeApprovedMappings(raw) {
   const sourceProjectIdField = raw?.sourceProjectIdField;
   const pairs = raw?.mappings;
-  if (!raw || Object.keys(raw).some(key => !['sourceProjectIdField', 'mappings'].includes(key))) throw new Error('Unsupported project mapping configuration; refusing v2 publication.');
+  if (!raw || Object.keys(raw).some(key => !['sourceProjectIdField', 'mappings', 'allowSharedTarget'].includes(key))) throw new Error('Unsupported project mapping configuration; refusing v2 publication.');
   if (sourceProjectIdField !== 'project_id') throw new Error('Fixed source project ID field must be project_id; refusing v2 publication.');
   if (!Array.isArray(pairs) || pairs.length === 0) throw new Error('Approved project mapping is required; refusing v2 publication.');
   const sourceIds = new Set(), internalIds = new Set(), map = new Map();
+  const validSourceId = value => typeof value === 'string' && /^(?:[A-Za-z0-9._-]{1,120}|\*)$/.test(value);
   for (const pair of pairs) {
-    if (!pair || !/^[A-Za-z0-9._-]{1,120}$/.test(pair.sourceProjectId || '') || !/^[A-Za-z0-9._-]{1,120}$/.test(pair.internalProjectId || '') || sourceIds.has(pair.sourceProjectId) || internalIds.has(pair.internalProjectId)) {
+    if (!pair || !validSourceId(pair.sourceProjectId) || !/^[A-Za-z0-9._-]{1,120}$/.test(pair.internalProjectId || '') || sourceIds.has(pair.sourceProjectId) || (raw.allowSharedTarget !== true && internalIds.has(pair.internalProjectId))) {
       throw new Error('Missing, invalid, duplicate, or ambiguous project mapping; refusing v2 publication.');
     }
     sourceIds.add(pair.sourceProjectId); internalIds.add(pair.internalProjectId); map.set(pair.sourceProjectId, pair.internalProjectId);
   }
-  return { map, sourceProjectIdField, revision: sha256(canonicalJson({ sourceProjectIdField, mappings: pairs.map(pair => ({ sourceProjectId: pair.sourceProjectId, internalProjectId: pair.internalProjectId })).sort((a, b) => a.sourceProjectId.localeCompare(b.sourceProjectId)) })) };
+  return { map, sourceProjectIdField, allowSharedTarget: raw.allowSharedTarget === true, revision: sha256(canonicalJson({ sourceProjectIdField, mappings: pairs.map(pair => ({ sourceProjectId: pair.sourceProjectId, internalProjectId: pair.internalProjectId })).sort((a, b) => a.sourceProjectId.localeCompare(b.sourceProjectId)) })) };
 }
 
 async function validateStoredManifest(store, manifest) {
@@ -595,7 +596,7 @@ async function validateStoredManifest(store, manifest) {
 export async function syncLedgerV2(input = {}) {
   const ref = input.ref || 'main';
   if (ref !== 'main') throw new Error('v2 source ref is fixed to main.');
-  const { map, sourceProjectIdField, revision } = normalizeApprovedMappings(typeof input.mappingProvider === 'function' ? await input.mappingProvider() : input.mappings);
+  const { map, sourceProjectIdField, revision, allowSharedTarget } = normalizeApprovedMappings(typeof input.mappingProvider === 'function' ? await input.mappingProvider() : input.mappings);
   if (typeof input.token !== 'string' || !input.token || /[\r\n]/.test(input.token)) throw new Error('A source read token must be injected by the caller.');
   const outputDir = resolve(input.outputDir || join(projectRoot, 'resources/ledgers/v2'));
   const store = input.store || createLocalLedgerVersionStore(outputDir);
@@ -617,7 +618,7 @@ export async function syncLedgerV2(input = {}) {
   try { rawLedger = JSON.parse(rawText.replace(/^\uFEFF/, '')); } catch { throw new Error('Fixed source is invalid JSON.'); }
   validateFixedSourceEnvelope(rawLedger);
   // Top-level metadata is deliberately not copied: ownership is not established by this contract.
-  const partitions = projectDirectivesFromSource(rawLedger, map, sourceProjectIdField).map(({ projectId, ledger }) => {
+  const partitions = projectDirectivesFromSource(rawLedger, map, sourceProjectIdField, { allowSharedTarget }).map(({ projectId, ledger }) => {
     const data = Buffer.from(JSON.stringify(ledger));
     const parsed = ledger;
     return { projectId, data, parsed, contentHash: contentSha256(parsed), snapshotHash: sha256(data), projectKey: sha256(projectId).slice(0, 12) };
