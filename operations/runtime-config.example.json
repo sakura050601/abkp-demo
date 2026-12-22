@@ -1,0 +1,11 @@
+{
+  "region": "",
+  "accountId": "",
+  "ecrRepository": "",
+  "ecsCluster": "",
+  "ecsService": "",
+  "awsProfile": "",
+  "productionUrl": "",
+  "ledgerDataDir": "",
+  "mappingFile": ""
+}
